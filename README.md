@@ -4,7 +4,11 @@ Vamos a dejar dos cosas claras. Aquí se viene llorado de casa. Y estamos aquí 
 Cualquier otro drama que tengas, ego herido y demás pataletas del kindergarten te los llevas a tuiter, que ahí, si
 quieres, nos embadurnamos los dos en aceite, nos tiramos al barro y ganamos views y elonbucks.
 
-## ¿Pero qué es esto?
+## No se lo que es, pero ¿donde puedo verlo?
+
+Aquí: [https://devruso-php-caca.github.io/pdf-arena/](https://devruso-php-caca.github.io/pdf-arena/)
+
+## Lo he visto, pero ¿qué es esto?
 
 Esto es el arena bench que vamos a usar para comparar los mejores lectores de PDF del mundo. Se aceptan PRs para añadir
 contrincantes. Si mandas uno, tu código entra bajo la [licencia MIT](LICENSE) del repo.
