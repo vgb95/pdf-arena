@@ -454,39 +454,27 @@ SESION_TEXTO = {
     'zoom': ('Página 2 (× 10^20)', 'La página 2 es la primera ampliada 10^20 veces sobre su centro.'),
 }
 
-TEXTO_LECTORES = (
-    'Para repetir las mediciones: `python3 generar.py todos --semilla {semilla}`, `python3 medir/arena.py compilar` '
-    'y `python3 medir/arena.py medir` (`--help` para elegir lectores y PDFs). `python3 medir/arena.py ronda` hace '
-    'una ronda completa con una semilla nueva. Los resultados se guardan en `medir/resultados.jsonl`; '
-    '`python3 medir/arena.py web` regenera los datos de la web (en `docs/`) y `python3 medir/arena.py tabla`, el '
-    'resumen del README. Cada lector tiene un adaptador en `medir/adaptadores/` que usa su librería directamente. '
-    'Los lectores se buscan en `lectores/`, fuera de git: binarios oficiales de '
-    '[PDFium](https://github.com/bblanchon/pdfium-binaries) y [Xpdf](https://www.xpdfreader.com/download.html), y '
-    'MuPDF y Ghostscript compilados desde su código fuente. SumatraPDF solo existe para Windows: aquí se mide su '
-    'motor, la copia modificada de MuPDF de su repositorio, compilada en macOS y con los mismos pasos que da la '
-    'aplicación al abrir (medidas de todas las páginas e índice) y al dibujar (extraer antes el texto y los '
-    'enlaces); no incluye su ventana, su caché ni las fuentes de Windows. Sioyek, igual: su versión publicada '
-    '(2.0.0) usa MuPDF 1.20.0, y se mide con los pasos que da la aplicación al abrir (la página central, el índice) '
-    'y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer '
-    'todo el texto, y calculan el MD5 del fichero. [El Puntillista](medir/adaptadores/puntillista/README.md) no es '
-    'un visor de uso general: reconoce las construcciones concretas de estos PDFs, tal como los escribía '
-    '`generar.py` antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los '
-    'PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF. [LaminaPDF](https://github.com/SecureCMD/laminapdf) '
-    'lo descarga y compila CMake desde su repositorio, en la versión fijada en su adaptador; dibuja con todos los '
-    'núcleos. [kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine), igual: motor propio en C11 (AGPL-3.0), '
-    'sin MuPDF ni PDFium, que también dibuja con todos los núcleos. [Quijote](medir/adaptadores/quijote/README.md) dibuja con motores propios lo que a un rasterizador '
-    'corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, '
-    'imágenes y mallas enormes) y deja el resto a MuPDF; también reparte el trabajo entre todos los núcleos. '
-    '[Churro](medir/adaptadores/churro/README.md) está escrito en PHP puro, sin librerías de dibujo (solo el zlib '
-    'de PHP): analizador, rasterizador e intérprete propios; se mide con PHP 8.6.0 compilado desde su código fuente, '
-    'con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`). '
-    'Ghostscript dibuja con suavizado (`-dGraphicsAlphaBits=4`), como en los visores. Xpdf no tiene librería: cada '
-    'paso es un proceso nuevo (`pdfinfo` para abrir y `pdftoppm` para cada página), que vuelve a abrir el documento. '
-    '[vibe-pdf](medir/adaptadores/vibepdf/README.md) usa MuPDF como motor, pero divide cada página en 62.500 '
-    'baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página '
-    'entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más '
-    'rápida, la de los guiones, le llevaría unos 47).'
-)
+TEXTO_LECTORES = """\
+**Para repetir las mediciones:**
+
+1. `python3 generar.py todos --semilla {semilla}` escribe los PDFs de esta ronda.
+2. `python3 medir/arena.py compilar` compila los adaptadores.
+3. `python3 medir/arena.py medir` mide (`--help` para elegir lectores y PDFs) y guarda los resultados en `medir/resultados.jsonl`.
+
+`python3 medir/arena.py ronda` hace una ronda completa con una semilla nueva. `python3 medir/arena.py web` regenera los datos de la web (en `docs/`) y `python3 medir/arena.py tabla`, el resumen del README.
+
+**Cómo se mide cada lector.** Cada uno tiene un adaptador en `medir/adaptadores/` que usa su librería directamente. Los lectores se buscan en `lectores/`, fuera de git.
+
+- **PDFium y Xpdf**: binarios oficiales ([PDFium](https://github.com/bblanchon/pdfium-binaries), [Xpdf](https://www.xpdfreader.com/download.html)). Xpdf no tiene librería: cada paso es un proceso nuevo (`pdfinfo` para abrir y `pdftoppm` para cada página), que vuelve a abrir el documento.
+- **MuPDF y Ghostscript**: compilados desde su código fuente. Ghostscript dibuja con suavizado (`-dGraphicsAlphaBits=4`), como en los visores.
+- **SumatraPDF**: solo existe para Windows. Se mide su motor, la copia modificada de MuPDF de su repositorio, compilada en macOS y con los mismos pasos que da la aplicación al abrir (medidas de todas las páginas e índice) y al dibujar (extraer antes el texto y los enlaces). No incluye su ventana, su caché ni las fuentes de Windows.
+- **Sioyek**: su versión publicada (2.0.0) usa MuPDF 1.20.0. Se mide con los pasos que da la aplicación al abrir (la página central, el índice) y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer todo el texto, y calculan el MD5 del fichero.
+- **[El Puntillista](medir/adaptadores/puntillista/README.md)**: no es un visor de uso general. Reconoce las construcciones concretas de estos PDFs, tal como los escribía `generar.py` antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF.
+- **[LaminaPDF](https://github.com/SecureCMD/laminapdf)** y **[kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine)**: motores propios (kret-pdf-engine, en C11 y sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Los dos dibujan con todos los núcleos.
+- **[Quijote](medir/adaptadores/quijote/README.md)**: dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
+- **[Churro](medir/adaptadores/churro/README.md)**: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`).
+- **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
+"""
 
 TEXTO_HOJA = (
     'Terminar sin error no es dibujar bien. Cada miniatura es lo que devolvió el lector: las marcadas en rojo son '
@@ -638,6 +626,20 @@ def md_html(texto):
     return re.sub(r'\[([^\]]+)\]\(([^)\s]+)\)', enlace, t)
 
 
+def md_bloques(texto):
+    """Como md_html, pero con párrafos (separados por una línea en blanco) y listas (- o 1.)."""
+    bloques = []
+    for b in texto.strip().split('\n\n'):
+        lineas = b.split('\n')
+        if all(re.match(r'(- |\d+\. )', l) for l in lineas):
+            tag = 'ol' if lineas[0][0].isdigit() else 'ul'
+            items = ''.join(f'<li>{md_html(re.sub(r"^(- |\d+\. )", "", l))}</li>' for l in lineas)
+            bloques.append(f'<{tag}>{items}</{tag}>')
+        else:
+            bloques.append(f'<p>{md_html(b)}</p>')
+    return '\n'.join(bloques)
+
+
 def miniatura(origen, destino, Image):
     """Imagen de out/medidas a WebP de 480 px como mucho, en docs/; devuelve la ruta relativa a docs/."""
     im = Image.fromarray(leer_ppm(origen))
@@ -713,7 +715,7 @@ def web(_args):
     datos = {
         'repo': REPO, 'maquina': r0['maquina'], 'lado': r0['lado'], 'limite': r0['limite'],
         'memoria_gb': MEMORIA_GB, 'semilla': comun, 'actualizado': max(r['fecha'] for r in reg.values())[:10],
-        'metodo': md_html(TEXTO_LECTORES.format(semilla=comun)),
+        'metodo': md_bloques(TEXTO_LECTORES.format(semilla=comun)),
         'lectores': [{'id': l, 'nombre': nombre_motor(reg, l), 'nota': LECTORES[l], 'autor': AUTORES.get(l),
                       'emoji': EMOJI.get(l), 'semilla': semillas.get(l)}
                      for l in lectores],

@@ -322,7 +322,7 @@ function seccionMetodo() {
       <p>En un ${esc(A.maquina)}. Cada prueba arranca el lector en un proceso nuevo, abre el PDF y dibuja una página con el lado mayor a ${A.lado} px. Si no ha terminado en ${fmtLim(A.limite).slice(2)}, se corta, y se conserva lo que haya dado tiempo a medir. También se corta si pasa de ${A.memoria_gb} GB de memoria. Se mide una prueba cada vez, sin nada más en paralelo. Con más zoom, todo empeora.</p>
       <p>Cada ronda usa PDFs recién escritos con una semilla nueva, que no se conoce hasta que se publican los resultados: la de esta ronda es <code>${A.semilla}</code>${distintas.length ? ` (medidos aparte: ${distintas.map(l => `${esc(l.nombre)}, ${l.semilla}`).join('; ')})` : ''}. El dibujo y la dificultad son siempre los mismos, pero cambian los nombres, el orden, los operadores y los números con los que está escrito. Adaptar un lector a una semilla concreta, o a la forma en que escribe <code>generar.py</code>, es hacer trampas.</p>
       <p>Un N/A significa que el lector falla o dibuja la página mal. Las páginas de un solo color se detectan solas; los dibujos erróneos se miran a ojo y se anotan, con el motivo, en <a href="${esc(A.repo)}/blob/main/medir/veredictos.json">medir/veredictos.json</a>. Donde se puede calcular la respuesta correcta, la columna «Diferencia» da la diferencia media por canal (de 0 a 255) con lo que dibujó cada lector.</p>
-      <p>${A.metodo}</p>
+      ${A.metodo}
     </div>`;
 }
 
