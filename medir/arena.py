@@ -101,6 +101,7 @@ LECTORES = {
     'quijote': 'MuPDF más motores propios contra los molinos de viento',
     'sioyek': 'su motor, MuPDF 1.20.0, con sus pasos',
     'churro': 'PHP puro: ni una extensión de dibujo, solo zlib',
+    'vibepdf': 'el mejor peor lector de PDFs del mundo',
 }
 
 
@@ -111,13 +112,14 @@ AUTORES = {
     'quijote': 'DVerdeV',
     'churro': 'williamgds',
     'kret-pdf-engine': 'no0bie',
+    'vibepdf': 'vgb95',
 }
 
 def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'quijote', 'sioyek'):
+                  'kret-pdf-engine', 'quijote', 'sioyek', 'vibepdf'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -171,6 +173,13 @@ def compilar(_args):
                                      os.path.join(rel, 'libmupdf.a'), '-lz',
                                      os.path.join(rel, 'libmupdf-third.a'), '-lm',
                                      '-o', os.path.join(BIN, 'quijote')]))
+        # vibe-pdf: un proceso por baldosa de 4x4 píxeles; ver adaptadores/vibepdf/README.md.
+        trabajos.append(('vibepdf', ['cc', '-O2', '-Wall', '-I', ADAPT,
+                                     '-I', os.path.join(mupdf, 'include'),
+                                     os.path.join(ADAPT, 'vibepdf', 'vibepdf.c'),
+                                     os.path.join(rel, 'libmupdf.a'),
+                                     os.path.join(rel, 'libmupdf-third.a'), '-lm',
+                                     '-o', os.path.join(BIN, 'vibepdf')]))
     # El MuPDF modificado que va en el repositorio de SumatraPDF (la versión sale del nombre de la carpeta).
     sumatra = primero('sumatrapdf/sumatrapdf-*')
     rel = os.path.join(LECT, 'sumatrapdf', 'motor', 'build/release')
@@ -460,7 +469,10 @@ TEXTO_LECTORES = (
     'de PHP): analizador, rasterizador e intérprete propios; se mide con PHP 8.6.0 compilado desde su código fuente, '
     'con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`). '
     'Ghostscript dibuja con suavizado (`-dGraphicsAlphaBits=4`), como en los visores. Xpdf no tiene librería: cada '
-    'paso es un proceso nuevo (`pdfinfo` para abrir y `pdftoppm` para cada página), que vuelve a abrir el documento.'
+    'paso es un proceso nuevo (`pdfinfo` para abrir y `pdftoppm` para cada página), que vuelve a abrir el documento. '
+    '[vibe-pdf](medir/adaptadores/vibepdf/README.md) usa MuPDF como motor, pero divide cada página en 62.500 '
+    'baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página '
+    'entera y conserva su trozo; con el límite de 5 minutos no termina ninguna página.'
 )
 
 TEXTO_HOJA = (
