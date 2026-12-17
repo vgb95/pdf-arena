@@ -1,0 +1,781 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vibe-pdf — el mejor peor lector de PDFs del mundo</title>
+<style>
+  :root {
+    --bg: #0b0e1a;
+    --panel: #131829;
+    --panel2: #1a2138;
+    --borde: #2a3352;
+    --texto: #eef1ff;
+    --tenue: #98a2c3;
+    --lima: #c8ff4d;
+    --rosa: #ff4d9d;
+    --cian: #66e3ff;
+    --ambar: #ffc857;
+    --radio: 16px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: var(--sans);
+    color: var(--texto);
+    background:
+      radial-gradient(900px 500px at 85% -10%, rgba(255,77,157,.20), transparent 65%),
+      radial-gradient(800px 500px at 0% 105%, rgba(102,227,255,.15), transparent 60%),
+      var(--bg);
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 14px 22px 10px;
+    flex-wrap: wrap;
+  }
+  .logo {
+    font-family: var(--mono);
+    font-weight: 800;
+    font-size: 28px;
+    letter-spacing: -1.5px;
+    color: var(--lima);
+    text-shadow: 2px 2px 0 rgba(255,77,157,.65);
+    white-space: nowrap;
+  }
+  .logo span { color: var(--rosa); text-shadow: 2px 2px 0 rgba(200,255,77,.45); }
+  .lema {
+    color: var(--tenue);
+    font-size: 14px;
+    font-style: italic;
+  }
+  .badges { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border: 1px solid var(--borde);
+    border-radius: 999px;
+    color: var(--tenue);
+    background: rgba(19,24,41,.75);
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--lima); border-color: rgba(200,255,77,.35); }
+  .badge.caos { color: var(--rosa); border-color: rgba(255,77,157,.4); }
+
+  .barra {
+    margin: 0 18px;
+    background: linear-gradient(180deg, rgba(26,33,56,.96), rgba(19,24,41,.96));
+    border: 1px solid var(--borde);
+    border-radius: var(--radio);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 12px 34px rgba(0,0,0,.35);
+  }
+  .fila { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, input {
+    font: inherit;
+    color: var(--texto);
+  }
+  button {
+    background: var(--panel2);
+    border: 1px solid var(--borde);
+    border-radius: 10px;
+    padding: 8px 13px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 600;
+    transition: transform .08s ease, border-color .15s, background .15s;
+    white-space: nowrap;
+  }
+  button:hover { border-color: #4a5a8f; background: #202a47; }
+  button:active { transform: translateY(1px) scale(.985); }
+  button.primario {
+    background: var(--lima);
+    color: #10160a;
+    border-color: var(--lima);
+    box-shadow: 0 4px 0 #7fa62a;
+  }
+  button.primario:hover { background: #d6ff70; }
+  button.peligro { border-color: rgba(255,77,157,.5); color: #ffb3d4; }
+  button.peligro:hover { background: rgba(255,77,157,.16); }
+  button.activo { outline: 2px solid var(--lima); outline-offset: 1px; }
+  input[type=number], input[type=search] {
+    background: #0e1324;
+    border: 1px solid var(--borde);
+    border-radius: 10px;
+    padding: 8px 10px;
+    outline: none;
+  }
+  input:focus { border-color: var(--cian); box-shadow: 0 0 0 3px rgba(102,227,255,.15); }
+  .indicador {
+    font-family: var(--mono);
+    font-size: 14px;
+    padding: 7px 11px;
+    border-radius: 10px;
+    background: #0e1324;
+    border: 1px solid var(--borde);
+    color: var(--texto);
+  }
+  .indicador b { color: var(--ambar); }
+  .sep { flex: 1 1 10px; }
+  .zoom-caja { display: flex; align-items: center; gap: 6px; }
+  .zoom-caja button { padding: 7px 11px; min-width: 36px; }
+  #zoom-texto { font-family: var(--mono); font-size: 13px; color: var(--cian); min-width: 52px; text-align: center; }
+  #btn-modo { border-color: rgba(102,227,255,.35); }
+  body.aburrido #btn-modo { background: rgba(102,227,255,.16); color: var(--cian); }
+  body.aburrido #btn-zoom-loco { display: none; }
+  .etiqueta-peq { font-size: 12px; color: var(--tenue); }
+
+  .progreso-caja {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 2px;
+  }
+  .progreso-pista {
+    flex: 1;
+    height: 10px;
+    background: #0b1020;
+    border-radius: 999px;
+    border: 1px solid var(--borde);
+    overflow: hidden;
+  }
+  #progreso-relleno {
+    height: 100%;
+    width: 100%;
+    background: linear-gradient(90deg, var(--rosa), var(--ambar));
+    transition: width .35s cubic-bezier(.2,.8,.2,1), background .25s;
+  }
+  body.aburrido #progreso-relleno { background: linear-gradient(90deg, #44c7a5, var(--lima)); }
+  #progreso-texto { font-size: 12px; color: var(--tenue); font-family: var(--mono); white-space: nowrap; }
+  #progreso-pct { font-family: var(--mono); font-size: 13px; color: var(--ambar); min-width: 48px; text-align: right; }
+  body.aburrido #progreso-pct { color: var(--lima); }
+
+  main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 14px;
+    padding: 14px 18px 8px;
+  }
+  aside {
+    width: 224px;
+    flex: 0 0 auto;
+    background: rgba(19,24,41,.92);
+    border: 1px solid var(--borde);
+    border-radius: var(--radio);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  aside.oculto { display: none; }
+  .indice-cab {
+    padding: 11px 13px;
+    border-bottom: 1px solid var(--borde);
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .indice-cab small { color: var(--tenue); font-weight: 400; font-size: 11px; }
+  #indice { overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
+  .indice-item {
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 9px;
+    background: transparent;
+    border: 1px solid transparent;
+    font-weight: 500;
+    font-size: 13px;
+    color: var(--tenue);
+  }
+  .indice-item:hover { background: var(--panel2); border-color: var(--borde); }
+  .indice-item.actual { background: rgba(200,255,77,.12); border-color: rgba(200,255,77,.4); color: var(--texto); }
+  .indice-item .num {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--rosa);
+    min-width: 25px;
+    text-align: right;
+  }
+  .indice-item.actual .num { color: var(--lima); }
+  .indice-aviso { padding: 14px; font-size: 12px; color: var(--tenue); line-height: 1.5; }
+
+  .zona {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+  }
+  .lienzo-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    border-radius: var(--radio);
+    border: 1px solid var(--borde);
+    background:
+      linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px),
+      #0a0d18;
+    background-size: 22px 22px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 22px;
+  }
+  #lienzo {
+    display: block;
+    background: #f8f5ef;
+    border-radius: 4px;
+    box-shadow: 0 18px 60px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.08);
+    image-rendering: pixelated;
+    flex: 0 0 auto;
+    margin: auto;
+    transition: width .18s ease, height .18s ease;
+  }
+  #lienzo.oculto { display: none; }
+  .capa {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    background: rgba(8,11,22,.78);
+    backdrop-filter: blur(3px);
+    border-radius: var(--radio);
+    z-index: 3;
+    padding: 20px;
+    text-align: center;
+  }
+  .capa.oculta { display: none; }
+  .spinner {
+    width: 46px; height: 46px;
+    border-radius: 50%;
+    border: 5px solid rgba(200,255,77,.2);
+    border-top-color: var(--lima);
+    border-right-color: var(--rosa);
+    animation: girar .8s linear infinite;
+  }
+  @keyframes girar { to { transform: rotate(360deg); } }
+  #cargando-texto { font-family: var(--mono); font-size: 13px; color: var(--lima); }
+  #error-panel { background: rgba(36,10,22,.93); }
+  #error-panel h3 { margin: 0; color: var(--rosa); font-size: 19px; }
+  #error-texto { font-family: var(--mono); font-size: 13px; color: #ffd6e7; max-width: 620px; line-height: 1.5; }
+  .estado-pie {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--tenue);
+    padding: 0 2px 4px;
+    min-height: 20px;
+  }
+  .punto { width: 8px; height: 8px; border-radius: 50%; background: var(--lima); box-shadow: 0 0 8px var(--lima); flex: 0 0 auto; }
+  #estado { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 26px;
+    transform: translate(-50%, 24px);
+    opacity: 0;
+    pointer-events: none;
+    background: #f8f5ef;
+    color: #12162a;
+    padding: 11px 17px;
+    border-radius: 12px;
+    font-weight: 700;
+    font-size: 14px;
+    box-shadow: 0 10px 34px rgba(0,0,0,.5);
+    transition: opacity .2s, transform .2s;
+    z-index: 20;
+    max-width: min(86vw, 640px);
+    text-align: center;
+  }
+  #toast.visible { opacity: 1; transform: translate(-50%, 0); }
+
+  footer {
+    padding: 7px 22px 11px;
+    font-size: 11px;
+    color: #7580a3;
+    text-align: center;
+    line-height: 1.45;
+  }
+  footer b { color: var(--tenue); }
+
+  @media (max-width: 820px) {
+    body { overflow: auto; }
+    aside { position: absolute; z-index: 6; height: 70vh; box-shadow: 0 18px 50px rgba(0,0,0,.6); }
+    .lienzo-wrap { min-height: 56vh; }
+    .badges { width: 100%; margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">vibe<span>-pdf</span></div>
+  <div class="lema">el mejor peor lector de PDFs del mundo</div>
+  <div class="badges">
+    <span class="badge ok">dibuja de verdad</span>
+    <span class="badge">62.500 peones por página en la arena</span>
+    <span class="badge caos" id="badge-modo">experiencia aumentada</span>
+  </div>
+</header>
+
+<section class="barra">
+  <div class="fila">
+    <button id="btn-anterior" title="Volver sobre tus pasos, más o menos">◀ Anterior</button>
+    <button id="btn-siguiente" class="primario" title="Nunca sabes qué te espera en la siguiente página">Siguiente ▶</button>
+    <div class="indicador">Página <b id="pagina-actual">–</b> de <span id="pagina-total">–</span></div>
+    <span class="sep"></span>
+    <span class="etiqueta-peq">Ir a</span>
+    <input id="ir-pagina" type="number" min="1" step="1" placeholder="pág." style="width:78px">
+    <button id="btn-ir">Ir</button>
+    <button id="btn-indice" class="activo" title="Mostrar u ocultar el índice">Índice</button>
+    <button id="btn-modo" title="La vía honesta: navegación y zoom normales">Modo aburrido: OFF</button>
+  </div>
+  <div class="fila">
+    <div class="zoom-caja">
+      <button id="btn-menos" title="Reducir (o reinterpretar la escala)">−</button>
+      <span id="zoom-texto">100 %</span>
+      <button id="btn-mas" title="Ampliar (el resultado es una sorpresa)">+</button>
+      <button id="btn-zoom-loco" class="peligro" title="El caos siempre encuentra la escala">Zoom loco</button>
+      <button id="btn-ajustar" title="Ajustar la página a la ventana">Ajustar</button>
+    </div>
+    <span class="sep"></span>
+    <input id="buscar" type="search" placeholder="Buscar en el PDF… (mucha confianza)" style="min-width:220px; flex:0 1 290px">
+    <button id="btn-buscar">Buscar</button>
+  </div>
+  <div class="progreso-caja">
+    <span id="progreso-texto">Progreso de lectura</span>
+    <div class="progreso-pista"><div id="progreso-relleno"></div></div>
+    <span id="progreso-pct">–</span>
+  </div>
+</section>
+
+<main>
+  <aside id="panel-indice">
+    <div class="indice-cab">
+      <span>Índice</span>
+      <small id="indice-nota">orden editorial</small>
+    </div>
+    <div id="indice"></div>
+  </aside>
+  <section class="zona">
+    <div class="lienzo-wrap" id="lienzo-wrap">
+      <canvas id="lienzo" class="oculto"></canvas>
+      <div class="capa" id="cargando">
+        <div class="spinner"></div>
+        <div id="cargando-texto">Despertando a los peones…</div>
+      </div>
+      <div class="capa oculta" id="error-panel">
+        <h3>Esta página se ha negado a existir</h3>
+        <div id="error-texto"></div>
+        <button id="btn-error-siguiente" class="primario">Probar con otra</button>
+      </div>
+    </div>
+    <div class="estado-pie">
+      <span class="punto"></span>
+      <span id="estado">Abriendo el PDF…</span>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <b>vibe-pdf</b> dibuja de verdad: cada página sale de un render íntegro de MuPDF.
+  En la arena usa baldosas de 4 × 4 px y un proceso nuevo por baldosa; aquí, por compasión, una sola baldosa.
+</footer>
+
+<div id="toast"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const lienzo = $('lienzo');
+  const ctx = lienzo.getContext('2d');
+  const wrap = $('lienzo-wrap');
+
+  const estado = {
+    paginas: 0,
+    actual: 0,
+    zoom: 1,
+    naturalW: 0,
+    naturalH: 0,
+    aburrido: false,
+    indiceAbierto: true,
+    orden: [],
+    token: 0,
+    cargandoTimer: null,
+    cargandoIndice: 0,
+    listo: false,
+  };
+
+  const FRASES_CAOS = [
+    'Repartiendo 62.500 baldosas entre peones…',
+    'Despertando a los peones…',
+    'Abriendo el PDF por tercera vez, por si acaso…',
+    'Preguntándole a MuPDF si le apetece dibujar…',
+    'Calculando la huella FNV-1a de 64 bits…',
+    'Organizando 62.500 trocitos de 4 × 4…',
+    'Pidiendo paciencia al índice…',
+  ];
+  const FRASES_ABURRIDO = [
+    'Renderizando de verdad (una sola baldosa gigante)…',
+    'Pidiendo a MuPDF que dibuje la página entera…',
+  ];
+
+  function toast(texto, ms = 2600) {
+    const t = $('toast');
+    t.textContent = texto;
+    t.classList.add('visible');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => t.classList.remove('visible'), ms);
+  }
+
+  function fmtNum(n) {
+    return Number(n).toLocaleString('es-ES');
+  }
+
+  function esCaos() { return !estado.aburrido; }
+
+  function actualizarModoUI() {
+    document.body.classList.toggle('aburrido', estado.aburrido);
+    $('btn-modo').textContent = 'Modo aburrido: ' + (estado.aburrido ? 'ON' : 'OFF');
+    $('badge-modo').textContent = estado.aburrido ? 'modo aburrido (honesto)' : 'experiencia aumentada';
+    $('badge-modo').className = 'badge ' + (estado.aburrido ? 'ok' : 'caos');
+    $('indice-nota').textContent = estado.aburrido ? 'en orden' : 'orden editorial';
+  }
+
+  function actualizarProgreso() {
+    if (!estado.paginas) return;
+    let pct, texto;
+    if (esCaos()) {
+      pct = ((estado.paginas - estado.actual + 1) / estado.paginas) * 100;
+      texto = 'Progreso de lectura (optimista)';
+    } else {
+      pct = (estado.actual / estado.paginas) * 100;
+      texto = 'Progreso de lectura';
+    }
+    $('progreso-relleno').style.width = Math.max(2, Math.min(100, pct)) + '%';
+    $('progreso-pct').textContent = Math.round(pct) + ' %';
+    $('progreso-texto').textContent = texto;
+  }
+
+  function actualizarIndicador() {
+    $('pagina-actual').textContent = fmtNum(estado.actual);
+    $('pagina-total').textContent = fmtNum(estado.paginas);
+    $('ir-pagina').max = estado.paginas;
+    actualizarProgreso();
+    document.querySelectorAll('.indice-item').forEach((b) => {
+      b.classList.toggle('actual', Number(b.dataset.p) === estado.actual);
+    });
+  }
+
+  function aplicarZoom() {
+    $('zoom-texto').textContent = Math.round(estado.zoom * 100) + ' %';
+    if (!estado.naturalW) return;
+    lienzo.style.width = (estado.naturalW * estado.zoom) + 'px';
+    lienzo.style.height = (estado.naturalH * estado.zoom) + 'px';
+  }
+
+  function ajustar() {
+    if (!estado.naturalW) return;
+    const ancho = Math.max(120, wrap.clientWidth - 52);
+    const alto = Math.max(120, wrap.clientHeight - 52);
+    estado.zoom = Math.max(0.08, Math.min(6, Math.min(ancho / estado.naturalW, alto / estado.naturalH)));
+    aplicarZoom();
+  }
+
+  function ordenarIndice() {
+    const paginas = estado.paginas;
+    if (paginas > 300) {
+      $('indice').innerHTML = '<div class="indice-aviso">Índice demasiado grande (' +
+        fmtNum(paginas) + ' páginas). La navegación queda a su aire.</div>';
+      return;
+    }
+    const orden = [...Array(paginas).keys()].map((i) => i + 1);
+    if (esCaos()) {
+      for (let i = orden.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [orden[i], orden[j]] = [orden[j], orden[i]];
+      }
+    }
+    estado.orden = orden;
+    const cont = $('indice');
+    cont.innerHTML = '';
+    for (const p of orden) {
+      const b = document.createElement('button');
+      b.className = 'indice-item';
+      b.dataset.p = p;
+      b.innerHTML = '<span class="num">' + p + '</span><span>Página ' + p + '</span>';
+      b.addEventListener('click', () => irA(p));
+      cont.appendChild(b);
+    }
+    actualizarIndicador();
+  }
+
+  function iniciarCargando() {
+    clearInterval(estado.cargandoTimer);
+    const frases = estado.aburrido ? FRASES_ABURRIDO : FRASES_CAOS;
+    estado.cargandoIndice = Math.floor(Math.random() * frases.length);
+    const pintar = () => { $('cargando-texto').textContent = frases[estado.cargandoIndice % frases.length]; };
+    pintar();
+    estado.cargandoTimer = setInterval(() => {
+      estado.cargandoIndice++;
+      pintar();
+    }, 950);
+  }
+
+  function pararCargando() {
+    clearInterval(estado.cargandoTimer);
+    estado.cargandoTimer = null;
+    $('cargando').classList.add('oculta');
+  }
+
+  async function irA(n, opciones = {}) {
+    if (!estado.paginas) return;
+    n = Math.max(1, Math.min(estado.paginas, Math.round(Number(n) || 1)));
+    const token = ++estado.token;
+    estado.actual = n;
+    estado.listo = false;
+    document.body.dataset.listo = '0';
+    $('error-panel').classList.add('oculta');
+    actualizarIndicador();
+    $('cargando').classList.remove('oculta');
+    iniciarCargando();
+    $('estado').textContent = esCaos()
+      ? 'Pasando a la página ' + fmtNum(n) + ' con toda la intención…'
+      : 'Renderizando la página ' + fmtNum(n) + '…';
+    try {
+      const r = await fetch('/api/pagina?n=' + encodeURIComponent(n), { cache: 'no-store' });
+      const datos = await r.json();
+      if (token !== estado.token) return;
+      if (!r.ok) throw new Error(datos.error || ('error ' + r.status));
+      const img = new Image();
+      img.onload = () => {
+        if (token !== estado.token) return;
+        lienzo.width = img.naturalWidth;
+        lienzo.height = img.naturalHeight;
+        estado.naturalW = img.naturalWidth;
+        estado.naturalH = img.naturalHeight;
+        ctx.drawImage(img, 0, 0);
+        lienzo.classList.remove('oculto');
+        pararCargando();
+        if (opciones.inicial || opciones.ajustar) ajustar(); else aplicarZoom();
+        const s = Number(datos.s || 0).toFixed(2).replace('.', ',');
+        $('estado').textContent = (esCaos() ? 'Página ' + fmtNum(n) + ' lista' : 'Página ' + fmtNum(n) + ' lista') +
+          ' · ' + datos.motor + ' · ' + s + ' s · 1 baldosa de 2000 px (modo aburrido interno)';
+        estado.listo = true;
+        document.body.dataset.listo = '1';
+      };
+      img.onerror = () => fallo(token, 'No se pudo dibujar la imagen que llegó del servidor.');
+      img.src = 'data:image/png;base64,' + datos.png;
+    } catch (e) {
+      fallo(token, e && e.message ? e.message : String(e));
+    }
+  }
+
+  function fallo(token, mensaje) {
+    if (token !== estado.token) return;
+    pararCargando();
+    lienzo.classList.add('oculto');
+    estado.naturalW = 0;
+    estado.naturalH = 0;
+    $('error-texto').textContent = mensaje;
+    $('error-panel').classList.remove('oculta');
+    $('estado').textContent = 'La página ' + fmtNum(estado.actual) + ' no ha salido: ' + mensaje;
+    estado.listo = true;
+    document.body.dataset.listo = '1';
+  }
+
+  function paginaAleatoriaDistinta() {
+    if (estado.paginas <= 1) return 1;
+    let n;
+    do { n = 1 + Math.floor(Math.random() * estado.paginas); } while (n === estado.actual);
+    return n;
+  }
+
+  function siguiente() {
+    if (!estado.paginas) return;
+    if (esCaos()) {
+      const frases = [
+        'Nunca sabes qué te espera en la siguiente página…',
+        'La siguiente página es una caja de sorpresas.',
+        'Avanzando con fe en el índice.',
+        'El orden de las páginas es una construcción social.',
+      ];
+      toast(frases[Math.floor(Math.random() * frases.length)], 2800);
+      irA(paginaAleatoriaDistinta());
+    } else {
+      if (estado.actual >= estado.paginas) {
+        toast('Ya estás en la última página. Qué raro se siente el modo aburrido.');
+        return;
+      }
+      irA(estado.actual + 1);
+    }
+  }
+
+  function anterior() {
+    if (!estado.paginas) return;
+    if (esCaos()) {
+      const frases = [
+        'La memoria es un concepto flexible.',
+        'Volviendo sobre tus pasos, más o menos.',
+        'Anterior: la linealidad es un privilegio.',
+      ];
+      toast(frases[Math.floor(Math.random() * frases.length)], 2800);
+      irA(paginaAleatoriaDistinta());
+    } else {
+      if (estado.actual <= 1) {
+        toast('Ya estás en la primera página.');
+        return;
+      }
+      irA(estado.actual - 1);
+    }
+  }
+
+  function zoomPaso(delta) {
+    if (!estado.naturalW) return;
+    if (esCaos()) {
+      const factor = delta > 0
+        ? 1.35 + Math.random() * 1.35
+        : 0.38 + Math.random() * 0.27;
+      estado.zoom = Math.max(0.15, Math.min(6, estado.zoom * factor));
+    } else {
+      estado.zoom = Math.max(0.15, Math.min(6, estado.zoom + delta * 0.2));
+    }
+    aplicarZoom();
+  }
+
+  function zoomLoco() {
+    if (!estado.naturalW) return;
+    const opciones = [0.31, 0.46, 0.72, 1.38, 1.87, 2.64, 3.42, 4.25];
+    let z = estado.zoom;
+    do { z = opciones[Math.floor(Math.random() * opciones.length)]; }
+    while (Math.abs(z - estado.zoom) < 0.05);
+    estado.zoom = z;
+    aplicarZoom();
+    toast('Zoom loco: ' + Math.round(z * 100) + ' %. Los píxeles, pixelados.');
+  }
+
+  function alternarAburrido() {
+    estado.aburrido = !estado.aburrido;
+    actualizarModoUI();
+    ordenarIndice();
+    actualizarIndicador();
+    toast(estado.aburrido
+      ? 'Modo aburrido ON: ahora Siguiente es predecible. Disfruta de la linealidad.'
+      : 'Modo aburrido OFF: recupera el asombro.', 3400);
+  }
+
+  function irAInput() {
+    const n = Number($('ir-pagina').value);
+    if (!Number.isFinite(n) || n < 1) {
+      toast('Escribe un número de página (del 1 al ' + fmtNum(estado.paginas) + ').');
+      return;
+    }
+    const objetivo = Math.max(1, Math.min(estado.paginas, Math.round(n)));
+    if (objetivo !== n) toast('Esa página no existe; te dejo en la ' + fmtNum(objetivo) + '.');
+    else toast('Ir a la página ' + fmtNum(objetivo) + ': esta sí es literal.');
+    irA(objetivo, { ajustar: false });
+    $('ir-pagina').value = '';
+  }
+
+  function buscar() {
+    const q = $('buscar').value.trim();
+    if (!q) {
+      toast('Escribe algo para no encontrarlo.');
+      return;
+    }
+    $('estado').textContent = 'Buscando «' + q + '» en ' + fmtNum(estado.paginas) + ' páginas…';
+    setTimeout(() => {
+      const frase = esCaos()
+        ? 'Búsqueda de «' + q + '»: 0 resultados en ' + fmtNum(estado.paginas) +
+          ' páginas. Pero con mucha confianza.'
+        : 'Búsqueda de «' + q + '»: el modo aburrido tampoco implementa buscador. 0 resultados, ' +
+          'esta vez sin magia.';
+      toast(frase, 3200);
+      $('estado').textContent = 'Búsqueda de «' + q + '»: 0 resultados (con mucha confianza).';
+    }, 260);
+  }
+
+  function enlazar() {
+    $('btn-siguiente').addEventListener('click', siguiente);
+    $('btn-anterior').addEventListener('click', anterior);
+    $('btn-mas').addEventListener('click', () => zoomPaso(+1));
+    $('btn-menos').addEventListener('click', () => zoomPaso(-1));
+    $('btn-zoom-loco').addEventListener('click', zoomLoco);
+    $('btn-ajustar').addEventListener('click', () => { ajustar(); toast('Ajustado a la ventana.'); });
+    $('btn-modo').addEventListener('click', alternarAburrido);
+    $('btn-indice').addEventListener('click', () => {
+      estado.indiceAbierto = !estado.indiceAbierto;
+      $('panel-indice').classList.toggle('oculto', !estado.indiceAbierto);
+      $('btn-indice').classList.toggle('activo', estado.indiceAbierto);
+    });
+    $('btn-ir').addEventListener('click', irAInput);
+    $('ir-pagina').addEventListener('keydown', (e) => { if (e.key === 'Enter') irAInput(); });
+    $('btn-buscar').addEventListener('click', buscar);
+    $('buscar').addEventListener('keydown', (e) => { if (e.key === 'Enter') buscar(); });
+    $('btn-error-siguiente').addEventListener('click', () => {
+      if (esCaos()) irA(paginaAleatoriaDistinta());
+      else irA(estado.actual < estado.paginas ? estado.actual + 1 : 1);
+    });
+    document.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea') return;
+      if (e.key === 'ArrowRight') siguiente();
+      else if (e.key === 'ArrowLeft') anterior();
+    });
+    window.addEventListener('resize', () => {
+      if (!estado.naturalW) return;
+      // No reajustamos a la fuerza: solo mantenemos el tamaño en píxeles.
+      aplicarZoom();
+    });
+  }
+
+  async function iniciar() {
+    enlazar();
+    actualizarModoUI();
+    document.body.dataset.listo = '0';
+    try {
+      const r = await fetch('/api/info', { cache: 'no-store' });
+      const info = await r.json();
+      if (!r.ok) throw new Error(info.error || ('error ' + r.status));
+      estado.paginas = Number(info.paginas) || 0;
+      $('pagina-total').textContent = fmtNum(estado.paginas);
+      if (info.error_inicial) {
+        toast('La página 1 no ha salido: ' + info.error_inicial, 5000);
+      }
+      ordenarIndice();
+      await irA(1, { inicial: true });
+    } catch (e) {
+      fallo(++estado.token, e && e.message ? e.message : String(e));
+      $('estado').textContent = 'No se pudo abrir la interfaz: ' + (e && e.message ? e.message : e);
+    }
+  }
+
+  iniciar();
+})();
+</script>
+</body>
+</html>
