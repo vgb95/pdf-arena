@@ -44,6 +44,10 @@ const nombreLector = Object.fromEntries(A.lectores.map(l => [l.id, l.nombre]));
 // Nombre del lector y, si lo aportó alguien a la arena, su autor con enlace a GitHub.
 const conAutor = l => esc(l.nombre) + (l.autor
   ? ` <a class="autor" href="https://github.com/${encodeURIComponent(l.autor)}" target="_blank" rel="noopener">(${esc(l.autor)})</a>` : '');
+// Lectores con emoji (ver EMOJI en medir/arena.py): cada celda de resultados lleva el emoji, y el valor medido va en el título.
+const plano = h => { const e = document.createElement('div'); e.innerHTML = h; return e.textContent.trim(); };
+const celdaEmoji = (l, titulo = '', css = 'centro') =>
+  `<td class="${css} emoji" title="${esc(titulo === '—' ? 'sin medir' : titulo)}"><span role="img" aria-label="caca">${esc(l.emoji)}</span></td>`;
 const res = (l, pdf, ses) => A.resultados[`${l}:${pdf}:${ses}`];
 const titulo = s => (s.id === 'zoom' ? 'p. 2 × 10²⁰' : `p. ${miles(s.pagina)}`);
 
@@ -136,8 +140,9 @@ function seccionResumen() {
   }).join('');
   const cuerpo = ordenadas.map(f => `<tr>
       <td class="izq lector fija">${conAutor(f.l)}</td>
-      <td class="bien">${f.bien}/${SESIONES.length}</td>
+      ${f.l.emoji ? celdaEmoji(f.l, `${f.bien}/${SESIONES.length}`, 'bien') : `<td class="bien">${f.bien}/${SESIONES.length}</td>`}
       ${f.celdas.map((c, i) => {
+        if (f.l.emoji) return celdaEmoji(f.l, c.css === 'na' ? `N/A: ${c.motivo}` : plano(c.html));
         const v = c.s ?? c.v;
         const best = c.ok && mejor[i] != null && v === mejor[i] ? ' mejor' : '';
         // En la matriz, los N/A solo llevan la etiqueta: el motivo y el tiempo van en el título.
@@ -225,6 +230,15 @@ function seccionPrueba(p) {
     const lim = A.limite;
     const cuerpo = ordenadas.map(f => {
       const r = f.r;
+      if (f.l.emoji) {
+        const t = x => (x.motivo ? `${plano(x.html)}: ${x.motivo}` : plano(x.html));
+        return `<tr>
+        <td class="izq lector">${conAutor(f.l)}${f.l.nota ? `<small>${esc(f.l.nota)}</small>` : ''}</td>
+        ${celdaEmoji(f.l, !r ? 'sin medir' : r.imagen ? 'tiene imagen, pero no se enseña' : 'sin imagen')}
+        ${celdaEmoji(f.l, t(f.pag))}${celdaEmoji(f.l, t(f.abr))}${celdaEmoji(f.l, plano(f.cpu.html))}${celdaEmoji(f.l, plano(f.mem.html))}
+        ${conRef ? celdaEmoji(f.l, plano(fmtDif(f.dif))) : ''}
+      </tr>`;
+      }
       const celdaPag = f.pag.ok
         ? `<td class="${f.pag.s === mPag ? 'mejor' : ''}">${f.pag.html}${barraLog(Math.max(f.pag.s, 0.001), 0.001, lim)}</td>`
         : `<td class="${f.pag.css}">${f.pag.html}${f.pag.motivo ? `<span class="motivo">${esc(f.pag.motivo)}</span>` : ''}</td>`;
@@ -284,6 +298,7 @@ function seccionDibujos() {
     : '<span class="sin-imagen">no calculable</span>'}</td>`).join('');
   const filas = ls.map(l => `<tr><td class="izq lector fija">${conAutor(l)}</td>${SESIONES.map(s => {
     const r = res(l.id, s.pdf, s.id);
+    if (l.emoji) return celdaEmoji(l, !r ? 'sin medir' : r.clase === 'limite' ? fmtLim(r.limite) : r.clase === 'na' ? `N/A: ${r.motivo || ''}` : 'terminó');
     if (!r) return '<td><span class="sin-imagen">sin medir</span></td>';
     if (r.imagen) return `<td>${mini(r.imagen, r, l.id, s)}</td>`;
     const p = paso(r, 'pagina');
@@ -300,7 +315,7 @@ function seccionDibujos() {
 }
 
 function seccionMetodo() {
-  const distintas = A.lectores.filter(l => l.semilla !== A.semilla);
+  const distintas = A.lectores.filter(l => l.semilla != null && l.semilla !== A.semilla);
   return `
     <h1>Cómo se mide</h1>
     <div class="entrada">

@@ -115,6 +115,18 @@ AUTORES = {
     'vibepdf': 'vgb95',
 }
 
+# Lectores cuyas celdas de resultados se tapan con un emoji en la web y en la hoja (decisión del
+# mantenedor). Los valores medidos siguen en resultados.jsonl y en el título de cada celda de la web.
+EMOJI = {
+    'vibepdf': '\N{PILE OF POO}',
+}
+
+# Lectores que no se miden porque el resultado se sabe de antemano (y medirlos ocupa la máquina una
+# hora): `ronda` se los salta, y la web y la hoja los enseñan igual, con este nombre.
+SIN_MEDIR = {
+    'vibepdf': 'vibe-pdf 1.0',
+}
+
 def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
@@ -472,7 +484,8 @@ TEXTO_LECTORES = (
     'paso es un proceso nuevo (`pdfinfo` para abrir y `pdftoppm` para cada página), que vuelve a abrir el documento. '
     '[vibe-pdf](medir/adaptadores/vibepdf/README.md) usa MuPDF como motor, pero divide cada página en 62.500 '
     'baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página '
-    'entera y conserva su trozo; con el límite de 5 minutos no termina ninguna página.'
+    'entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más '
+    'rápida, la de los guiones, le llevaría unos 47).'
 )
 
 TEXTO_HOJA = (
@@ -552,6 +565,8 @@ def valor_paso(r, veredictos, paso, n=None):
 def nombre_motor(reg, lector):
     m = next((r['motor'] for k, r in reg.items() if k[0] == lector and r['motor'].get('nombre')), {})
     version = re.sub(r'^macOS Version (\S+).*', r'macOS \1', m.get('version', ''))
+    if not m and lector in SIN_MEDIR:
+        return SIN_MEDIR[lector]
     return f'{m.get("nombre", lector)} {version}'.strip()
 
 
@@ -562,6 +577,12 @@ def cargar_veredictos():
 
 def lectores_medidos(reg):
     return [l for l in LECTORES if any(k[0] == l for k in reg)]
+
+
+def lectores_a_mostrar(reg):
+    """Los medidos y, en su sitio, los de SIN_MEDIR."""
+    medidos = lectores_medidos(reg)
+    return [l for l in LECTORES if l in medidos or l in SIN_MEDIR]
 
 
 def semilla_comun(reg):
@@ -644,7 +665,7 @@ def web(_args):
     os.makedirs(os.path.join(DOCS, 'img'), exist_ok=True)
     for viejo in glob.glob(os.path.join(DOCS, 'img', '*.webp')):
         os.remove(viejo)
-    lectores = lectores_medidos(reg)
+    lectores = lectores_a_mostrar(reg)
     comun, semillas = semilla_comun(reg)
     r0 = next(iter(reg.values()))
 
@@ -694,7 +715,7 @@ def web(_args):
         'memoria_gb': MEMORIA_GB, 'semilla': comun, 'actualizado': max(r['fecha'] for r in reg.values())[:10],
         'metodo': md_html(TEXTO_LECTORES.format(semilla=comun)),
         'lectores': [{'id': l, 'nombre': nombre_motor(reg, l), 'nota': LECTORES[l], 'autor': AUTORES.get(l),
-                      'semilla': semillas[l]}
+                      'emoji': EMOJI.get(l), 'semilla': semillas.get(l)}
                      for l in lectores],
         'pruebas': pruebas, 'resultados': resultados,
     }
@@ -722,7 +743,7 @@ def hoja(_args):
     reg = ultimos()
     veredictos = cargar_veredictos()
     cols = [(pdf, ses, p) for pdf, ses, pags in SESIONES for p in pags]
-    lectores = lectores_medidos(reg)
+    lectores = lectores_a_mostrar(reg)
     M, BORDE, IZQ, CAB, SEP = 180, 4, 150, 46, 10  # miniatura, borde rojo, nombres, cabecera, separación
     im = Image.new('RGB', (IZQ + len(cols) * (M + SEP), CAB + (len(lectores) + 1) * (M + SEP)), (40, 40, 44))
     d = ImageDraw.Draw(im)
@@ -734,6 +755,18 @@ def hoja(_args):
                 return ImageFont.truetype(f, tam)
         return ImageFont.load_default()
     f_cab, f_txt = fuente(15), fuente(13)
+
+    def emoji(texto, x, y):
+        """El emoji del lector en el centro de la celda (fuente de color de Apple; si no, texto)."""
+        ruta = '/System/Library/Fonts/Apple Color Emoji.ttc'
+        try:
+            dibujo = Image.new('RGBA', (200, 200), (0, 0, 0, 0))
+            ImageDraw.Draw(dibujo).text((20, 20), texto, font=ImageFont.truetype(ruta, 160), embedded_color=True)
+            dibujo = dibujo.crop(dibujo.getbbox())
+            dibujo.thumbnail((M * 2 // 3, M * 2 // 3))
+            im.paste(dibujo, (x + (M - dibujo.width) // 2, y + (M - dibujo.height) // 2), dibujo)
+        except (OSError, ValueError, TypeError):
+            d.text((x + 10, y + 10), texto, font=f_txt, fill=(200, 200, 200))
 
     def envolver(texto, x, y, ancho_max, color, fnt=f_txt):
         linea = ''
@@ -766,6 +799,10 @@ def hoja(_args):
         envolver(nombre_motor(reg, l), 10, y + M // 2 - 18, IZQ - 20, 'white', f_cab)
         for j, (pdf, ses, p) in enumerate(cols):
             x = IZQ + j * (M + SEP)
+            if l in EMOJI:
+                d.rectangle([x, y, x + M - 1, y + M - 1], outline=(90, 90, 96), width=2)
+                emoji(EMOJI[l], x, y)
+                continue
             r = reg.get((l, pdf, ses))
             clase, s, motivo = valor_paso(r, veredictos, 'pagina', p)
             es_na = clase == 'na'
@@ -790,7 +827,7 @@ def hoja(_args):
 def ronda(args):
     """Una ronda completa y a ciegas: PDFs con semilla nueva, todos los lectores, respuestas correctas, web y README."""
     subprocess.run([sys.executable, os.path.join(RAIZ, 'generar.py'), 'todos'], check=True)
-    medir(argparse.Namespace(lectores=list(LECTORES), pdfs=PDFS, sesiones=None, limite=args.limite))
+    medir(argparse.Namespace(lectores=[l for l in LECTORES if l not in SIN_MEDIR], pdfs=PDFS, sesiones=None, limite=args.limite))
     subprocess.run([sys.executable, os.path.join(MEDIR, 'referencia.py')], check=True)
     hoja(args)
     web(args)
