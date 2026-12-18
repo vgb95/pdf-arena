@@ -1,0 +1,779 @@
+// test_contenido.c: pruebas del intérprete de contenido con un dispositivo
+// grabador que apunta lo que dibuja el intérprete.
+//
+// Casi todo el contenido se pasa como bytes sueltos, así que solo hacen falta
+// las cabeceras; la prueba del ExtGState necesita recursos de verdad y abre un
+// PDF mínimo desde un temporal. Devuelve 0 si todo pasa.
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "contenido.h"
+
+typedef struct {
+    int fallos;
+
+    int n_rellenar, n_trazar, n_recortar, n_texto, n_imagen, n_sombreado;
+    int n_patron;
+    const PdfObj *ultimo_patron;
+    Matriz ultima_matriz_patron;
+    Color ultimo_color_base;
+    int ultimo_sin_color;
+    int grupos_abiertos, grupos_max;
+
+    // Grupos recibidos, en orden: fusión y alfa.
+    int n_grupos;
+    char fusiones[8][32];
+    double alfas[8];
+
+    int ultima_regla;
+    Color ultimo_color;
+    double ultima_opacidad;
+    double ultimo_grosor;
+    int ultimo_n_guion;
+    double ultimo_guion[16];
+    double ultima_fase;
+
+    int ultimo_modo_render;
+    double ultimo_tamano;
+    char ultimo_texto[128];
+    size_t ultimo_texto_n;
+    Matriz ultima_matriz;
+    Matriz textos[8];
+    int n_textos;
+
+    int ultimo_ancho, ultimo_alto, ultimos_componentes, ultimo_bpc;
+
+    Segmento segmentos[256];
+    int n_segmentos;
+    Rect ultima_caja_ruta;
+
+    size_t ultimo_clip_n;
+    Rect ultimo_clip_caja;
+
+    // Clip de cada relleno, en orden: para ver lo que un Q restaura.
+    size_t clips[16];
+    Rect cajas_clip[16];
+    int n_clips;
+} Grabador;
+
+static void copia_ruta(Grabador *g, const RutaContenido *r) {
+    size_t k = r->n < 256 ? r->n : 256;
+    g->n_segmentos = (int)k;
+    if (k) memcpy(g->segmentos, r->seg, k * sizeof(Segmento));
+    g->ultima_caja_ruta = r->caja;
+}
+
+static void cb_rellenar(void *ctx, const RutaContenido *ruta, int regla, Color color,
+                        double opacidad, const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    g->n_rellenar++;
+    g->ultima_regla = regla;
+    g->ultimo_color = color;
+    g->ultima_opacidad = opacidad;
+    copia_ruta(g, ruta);
+    g->ultimo_clip_n = clip ? clip->n : 0;
+    g->ultimo_clip_caja = clip ? clip->caja : rect_vacio();
+    if (g->n_clips < 16) {
+        g->clips[g->n_clips] = clip ? clip->n : 0;
+        g->cajas_clip[g->n_clips] = clip ? clip->caja : rect_vacio();
+        g->n_clips++;
+    }
+}
+
+static void cb_trazar(void *ctx, const RutaContenido *ruta, Color color, double opacidad,
+                      double grosor, int extremo, int union_, double inglete,
+                      const double *guion, int n_guion, double fase,
+                      const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    (void)extremo;
+    (void)union_;
+    (void)inglete;
+    (void)clip;
+    g->n_trazar++;
+    g->ultimo_color = color;
+    g->ultima_opacidad = opacidad;
+    g->ultimo_grosor = grosor;
+    g->ultimo_n_guion = n_guion;
+    for (int i = 0; i < n_guion && i < 16; i++) g->ultimo_guion[i] = guion[i];
+    g->ultima_fase = fase;
+    copia_ruta(g, ruta);
+}
+
+static void cb_recortar(void *ctx, const RutaContenido *ruta, int regla) {
+    Grabador *g = (Grabador *)ctx;
+    (void)ruta;
+    g->n_recortar++;
+    g->ultima_regla = regla;
+}
+
+static void cb_texto(void *ctx, const Texto *texto, const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    (void)clip;
+    g->n_texto++;
+    g->ultimo_tamano = texto->tamano;
+    g->ultima_matriz = texto->matriz;
+    g->ultimo_modo_render = texto->modo_render;
+    g->ultimo_texto_n = texto->n < sizeof g->ultimo_texto - 1
+                            ? texto->n
+                            : sizeof g->ultimo_texto - 1;
+    memcpy(g->ultimo_texto, texto->cadena, g->ultimo_texto_n);
+    g->ultimo_texto[g->ultimo_texto_n] = 0;
+    if (g->n_textos < 8) g->textos[g->n_textos++] = texto->matriz;
+}
+
+static void cb_imagen(void *ctx, const ImagenPintada *imagen, const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    (void)clip;
+    g->n_imagen++;
+    g->ultimo_ancho = imagen->ancho;
+    g->ultimo_alto = imagen->alto;
+    g->ultimos_componentes = imagen->componentes;
+    g->ultimo_bpc = imagen->bpc;
+}
+
+static void cb_sombreado(void *ctx, const Sombreado *sombreado, const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    (void)sombreado;
+    (void)clip;
+    g->n_sombreado++;
+}
+
+static void cb_rellenar_patron(void *ctx, const RutaContenido *ruta, int regla,
+                               const PatronRelleno *patron, const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    (void)ruta;
+    (void)regla;
+    (void)clip;
+    g->n_patron++;
+    g->ultimo_patron = patron ? patron->objeto : NULL;
+    g->ultima_matriz_patron = patron ? patron->matriz : (Matriz){0, 0, 0, 0, 0, 0};
+    g->ultimo_color_base = patron ? patron->color_base : (Color){0, 0, 0, 0};
+    g->ultimo_sin_color = patron ? patron->sin_color : 0;
+}
+
+static void cb_grupo_inicio(void *ctx, const Grupo *grupo) {
+    Grabador *g = (Grabador *)ctx;
+    if (grupo && g->n_grupos < 8) {
+        snprintf(g->fusiones[g->n_grupos], sizeof g->fusiones[0], "%s",
+                 grupo->fusion ? grupo->fusion : "");
+        g->alfas[g->n_grupos] = grupo->alfa;
+        g->n_grupos++;
+    }
+    g->grupos_abiertos++;
+    if (g->grupos_abiertos > g->grupos_max) g->grupos_max = g->grupos_abiertos;
+}
+
+static void cb_grupo_fin(void *ctx) {
+    Grabador *g = (Grabador *)ctx;
+    g->grupos_abiertos--;
+}
+
+static Dispositivo dispositivo_grabador(void) {
+    Dispositivo d;
+    memset(&d, 0, sizeof d);
+    d.rellenar = cb_rellenar;
+    d.trazar = cb_trazar;
+    d.recortar = cb_recortar;
+    d.texto = cb_texto;
+    d.imagen = cb_imagen;
+    d.sombreado = cb_sombreado;
+    d.grupo_inicio = cb_grupo_inicio;
+    d.grupo_fin = cb_grupo_fin;
+    d.rellenar_patron = cb_rellenar_patron;
+    return d;
+}
+
+static int ejecuta(Grabador *g, const char *texto, const AjustesContenido *ajustes) {
+    Dispositivo d = dispositivo_grabador();
+    return (int)contenido_ejecutar_bytes(NULL, (const uint8_t *)texto, strlen(texto),
+                                         NULL, &d, g, ajustes);
+}
+
+static int ejecuta_datos(Grabador *g, const uint8_t *datos, size_t n,
+                         const AjustesContenido *ajustes) {
+    Dispositivo d = dispositivo_grabador();
+    return (int)contenido_ejecutar_bytes(NULL, datos, n, NULL, &d, g, ajustes);
+}
+
+static int fallos_totales;
+
+static void comprueba(Grabador *g, int condicion, const char *nombre) {
+    if (!condicion) {
+        printf("FALLO: %s\n", nombre);
+        g->fallos++;
+        fallos_totales++;
+    }
+}
+
+static int cerca(double a, double b) {
+    return fabs(a - b) < 1e-6;
+}
+
+static void prueba_camino(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    int r = ejecuta(&g, "10 20 m 30 40 l h S", NULL);
+    comprueba(&g, r == A_OK, "camino: estado");
+    comprueba(&g, g.n_trazar == 1, "camino: un trazo");
+    comprueba(&g, g.n_rellenar == 0, "camino: sin relleno");
+    comprueba(&g, g.n_segmentos == 3, "camino: tres segmentos");
+    comprueba(&g, g.segmentos[0].tipo == SEG_MOVER, "camino: mover");
+    comprueba(&g, cerca(g.segmentos[0].p0.x, 10) && cerca(g.segmentos[0].p0.y, 20),
+              "camino: punto del mover");
+    comprueba(&g, g.segmentos[1].tipo == SEG_LINEA, "camino: linea");
+    comprueba(&g, g.segmentos[2].tipo == SEG_CERRAR, "camino: cerrar");
+    comprueba(&g, cerca(g.segmentos[2].p0.x, 10) && cerca(g.segmentos[2].p0.y, 20),
+              "camino: cierre al inicio");
+}
+
+static void prueba_ctm(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "2 0 0 2 100 50 cm 0 0 m 10 0 l f", NULL);
+    comprueba(&g, g.n_rellenar == 1, "ctm: un relleno");
+    comprueba(&g, cerca(g.segmentos[0].p0.x, 100) && cerca(g.segmentos[0].p0.y, 50),
+              "ctm: origen transformado");
+    comprueba(&g, cerca(g.segmentos[1].p0.x, 120) && cerca(g.segmentos[1].p0.y, 50),
+              "ctm: escala y traslación");
+    ejecuta(&g, "q 1 0 0 1 5 5 cm Q 0 0 m f", NULL);
+    comprueba(&g, cerca(g.segmentos[0].p0.x, 0) && cerca(g.segmentos[0].p0.y, 0),
+              "ctm: Q restaura");
+}
+
+static void prueba_colores(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "1 0 0 rg 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0),
+              "color: rg rojo");
+    ejecuta(&g, "0.5 g 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 0.5) && cerca(g.ultimo_color.b, 0.5),
+              "color: g gris");
+    ejecuta(&g, "0 1 1 0 k 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0),
+              "color: k a rojo");
+    ejecuta(&g, "0 0 0 0.5 rg q 0 1 0 rg Q 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0),
+              "color: Q restaura el relleno");
+}
+
+static void prueba_texto(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    int r = ejecuta(&g, "BT /F1 12 Tf 10 20 Td (Hola) Tj ET", NULL);
+    comprueba(&g, r == A_OK, "texto: estado");
+    comprueba(&g, g.n_texto == 1, "texto: una llamada");
+    comprueba(&g, strcmp(g.ultimo_texto, "Hola") == 0, "texto: cadena");
+    comprueba(&g, cerca(g.ultimo_tamano, 12), "texto: tamaño");
+    comprueba(&g, cerca(g.ultima_matriz.a, 12) && cerca(g.ultima_matriz.d, 12),
+              "texto: escala de la matriz");
+    comprueba(&g, cerca(g.ultima_matriz.e, 10) && cerca(g.ultima_matriz.f, 20),
+              "texto: posición de la matriz");
+}
+
+static void prueba_tj(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "BT /F1 10 Tf 0 0 Td [(AB) -1000 (C)] TJ ET", NULL);
+    comprueba(&g, g.n_texto == 2, "TJ: dos cadenas");
+    comprueba(&g, g.n_textos == 2, "TJ: dos matrices");
+    comprueba(&g, cerca(g.textos[0].e, 0), "TJ: primera en el origen");
+    comprueba(&g, cerca(g.textos[1].e, 20), "TJ: avance más ajuste");
+}
+
+static void prueba_cadenas(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "(a(b)c) Tj", NULL);
+    comprueba(&g, strcmp(g.ultimo_texto, "a(b)c") == 0, "cadena: paréntesis anidados");
+    ejecuta(&g, "(a\\(b\\)) Tj", NULL);
+    comprueba(&g, strcmp(g.ultimo_texto, "a(b)") == 0, "cadena: escapes");
+    ejecuta(&g, "<48 65 6C 6C 6F> Tj", NULL);
+    comprueba(&g, strcmp(g.ultimo_texto, "Hello") == 0, "cadena: hexadecimal");
+    ejecuta(&g, "<414> Tj", NULL);
+    comprueba(&g, strcmp(g.ultimo_texto, "A@") == 0, "cadena: hexadecimal impar");
+    ejecuta(&g, "(linea\\\nseguida) Tj", NULL);
+    comprueba(&g, strcmp(g.ultimo_texto, "lineaseguida") == 0,
+              "cadena: continuación de línea");
+    ejecuta(&g, "(\\101\\102) Tj", NULL);
+    comprueba(&g, strcmp(g.ultimo_texto, "AB") == 0, "cadena: octal");
+}
+
+static void prueba_imagen_inline(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    static const uint8_t datos[] =
+        "BI /W 2 /H 2 /BPC 8 /CS /G ID \x01\x02\x03\x04 EI";
+    int r = ejecuta_datos(&g, datos, sizeof datos - 1, NULL);
+    comprueba(&g, r == A_OK, "inline: estado");
+    comprueba(&g, g.n_imagen == 1, "inline: una imagen");
+    comprueba(&g, g.ultimo_ancho == 2 && g.ultimo_alto == 2, "inline: tamaño");
+    comprueba(&g, g.ultimos_componentes == 1, "inline: componentes");
+    comprueba(&g, g.ultimo_bpc == 8, "inline: bits");
+}
+
+static void prueba_recorte(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 100 100 re W n 10 10 5 5 re f", NULL);
+    comprueba(&g, g.n_recortar == 1, "recorte: aviso");
+    comprueba(&g, g.n_rellenar == 1, "recorte: un relleno");
+    comprueba(&g, g.ultimo_clip_n == 1, "recorte: un clip acumulado");
+    comprueba(&g, cerca(g.ultimo_clip_caja.x0, 0) && cerca(g.ultimo_clip_caja.x1, 100) &&
+                      cerca(g.ultimo_clip_caja.y0, 0) && cerca(g.ultimo_clip_caja.y1, 100),
+              "recorte: caja del clip");
+}
+
+static void prueba_recorte_q(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // El clip instalado dentro de q no puede sobrevivir a Q.
+    ejecuta(&g, "q 0 0 10 10 re W n Q 0 0 m f", NULL);
+    comprueba(&g, g.ultimo_clip_n == 0, "recorte: Q descarta el clip");
+    comprueba(&g, g.ultimo_clip_caja.x0 == -INFINITY &&
+                      g.ultimo_clip_caja.y0 == -INFINITY &&
+                      g.ultimo_clip_caja.x1 == INFINITY &&
+                      g.ultimo_clip_caja.y1 == INFINITY,
+              "recorte: Q restaura la caja inicial");
+
+    // Un W sin pintar tampoco: Q restaura el estado anterior.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "q 0 0 10 10 re W Q 0 0 m f", NULL);
+    comprueba(&g, g.n_recortar == 0, "recorte: W sin pintar no se aplica");
+    comprueba(&g, g.ultimo_clip_n == 0, "recorte: W sin pintar no sobrevive a Q");
+
+    // Pero un W anterior a la q sí vuelve al salir de ella.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 10 10 re W q Q n 0 0 m f", NULL);
+    comprueba(&g, g.n_recortar == 1, "recorte: q/Q conserva el W anterior");
+    comprueba(&g, g.ultimo_clip_n == 1, "recorte: el W anterior sí se aplica");
+}
+
+static void prueba_recorte_anidado(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 100 100 re W n q 0 0 10 10 re W n Q 10 10 5 5 re f", NULL);
+    comprueba(&g, g.ultimo_clip_n == 1, "recorte: Q interno conserva el clip externo");
+    comprueba(&g, cerca(g.ultimo_clip_caja.x1, 100) && cerca(g.ultimo_clip_caja.y1, 100),
+              "recorte: caja externa intacta tras el Q interno");
+}
+
+static void prueba_texto_recorte(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // Texto grande en modo 4: solo recorta. Dentro de la q el relleno lleva el
+    // recorte del glifo; el Q lo descarta.
+    int r = ejecuta(&g,
+                    "q BT /F1 100 Tf 10 10 Td 4 Tr (W) Tj ET 0 0 200 200 re f Q "
+                    "0 0 200 200 re f",
+                    NULL);
+    comprueba(&g, r == A_OK, "texto recorte: estado");
+    comprueba(&g, g.n_rellenar == 2, "texto recorte: dos rellenos");
+    comprueba(&g, g.n_clips == 2, "texto recorte: dos clips anotados");
+    if (g.n_clips == 2) {
+        Rect c = g.cajas_clip[0];
+        comprueba(&g, g.clips[0] == 1, "texto recorte: el modo 4 recorta");
+        comprueba(&g, !rect_vacio_p(c) && isfinite(c.x0) && isfinite(c.y0) &&
+                          c.x0 >= 0 && c.x1 <= 200 && c.y0 >= -100 && c.y1 <= 200,
+                  "texto recorte: caja del glifo en la zona del texto");
+        comprueba(&g, g.clips[1] == 0, "texto recorte: Q descarta el recorte");
+        comprueba(&g, g.cajas_clip[1].x0 == -INFINITY && g.cajas_clip[1].x1 == INFINITY,
+                  "texto recorte: Q restaura la caja");
+    }
+
+    // Modo 0: el texto no recorta.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "BT /F1 100 Tf 10 10 Td (W) Tj ET 0 0 200 200 re f", NULL);
+    comprueba(&g, g.n_clips == 1 && g.clips[0] == 0,
+              "texto recorte: el modo 0 no recorta");
+}
+
+static void prueba_indexado(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // hival negativo se acota a 0: el índice 0 sí puede leer la primera entrada.
+    ejecuta(&g, "[/Indexed /DeviceRGB -1 <FF0000>] cs 0 sc 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0),
+              "indexado: hival negativo se acota");
+    // Un índice negativo no debe indexar la paleta (antes desbordaba el offset).
+    ejecuta(&g, "[/Indexed /DeviceRGB -1 <FF0000>] cs -1 sc 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0) &&
+                      cerca(g.ultimo_color.b, 0),
+              "indexado: índice negativo no toca la paleta");
+}
+
+static void prueba_indexado_hival_alto(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // Paleta de 257 entradas con la última en rojo: sin la cota de 255, el
+    // índice 256 llegaría a leerla.
+    static char texto[4096];
+    static const char hex[] = "0123456789ABCDEF";
+    size_t k = 0;
+    const char *pre = "[/Indexed /DeviceRGB 256 <";
+    memcpy(texto + k, pre, strlen(pre));
+    k += strlen(pre);
+    for (int i = 0; i < 257 * 3; i++) {
+        unsigned v = i == 256 * 3 ? 0xFFu : 0u;
+        texto[k++] = hex[v >> 4];
+        texto[k++] = hex[v & 15];
+    }
+    const char *pos = ">] cs 256 sc 0 0 m f";
+    memcpy(texto + k, pos, strlen(pos));
+    k += strlen(pos);
+    texto[k] = 0;
+    int r = ejecuta(&g, texto, NULL);
+    comprueba(&g, r == A_OK, "indexado: hival alto, estado");
+    comprueba(&g, g.n_rellenar == 1, "indexado: hival alto, un relleno");
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0),
+              "indexado: hival 256 se acota a 255");
+}
+
+static void prueba_camino_reutiliza(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 m 10 0 l f 0 0 m 20 0 l f", NULL);
+    comprueba(&g, g.n_rellenar == 2, "camino: dos rellenos");
+    comprueba(&g, g.n_segmentos == 2, "camino: el segundo path empieza limpio");
+    comprueba(&g, cerca(g.segmentos[1].p0.x, 20),
+              "camino: el segundo path no hereda el primero");
+}
+
+static void prueba_q_sin_suelo(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    int r = ejecuta(&g, "Q Q 0 0 m f", NULL);
+    comprueba(&g, r == A_OK, "Q: sin q no rompe");
+    comprueba(&g, g.n_rellenar == 1, "Q: sin q sigue dibujando");
+}
+
+static void prueba_guion(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "[3 2] 1 d 0 0 m 10 0 l S", NULL);
+    comprueba(&g, g.n_trazar == 1, "guion: un trazo");
+    comprueba(&g, g.ultimo_n_guion == 2, "guion: dos tramos");
+    comprueba(&g, cerca(g.ultimo_guion[0], 3) && cerca(g.ultimo_guion[1], 2),
+              "guion: valores");
+    comprueba(&g, cerca(g.ultima_fase, 1), "guion: fase");
+}
+
+static void prueba_grosor(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "5 w q 1 w Q 0 0 m 10 0 l S", NULL);
+    comprueba(&g, cerca(g.ultimo_grosor, 5), "grosor: Q restaura");
+}
+
+static void prueba_reglas(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 10 10 re f", NULL);
+    comprueba(&g, g.ultima_regla == REGLA_NO_CERO, "regla: f no cero");
+    ejecuta(&g, "0 0 10 10 re f*", NULL);
+    comprueba(&g, g.ultima_regla == REGLA_PAR, "regla: f* par");
+    ejecuta(&g, "0 0 10 10 re W* n", NULL);
+    comprueba(&g, g.ultima_regla == REGLA_PAR, "regla: W* par");
+}
+
+static void prueba_cierre_trazo(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 m 10 0 l s", NULL);
+    comprueba(&g, g.n_trazar == 1, "s: un trazo");
+    comprueba(&g, g.n_segmentos == 3, "s: cierra el camino");
+    comprueba(&g, g.segmentos[2].tipo == SEG_CERRAR, "s: segmento de cierre");
+}
+
+static void prueba_comilla(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "BT /F1 10 Tf 14 TL 0 0 Td (A) Tj (B) ' ET", NULL);
+    comprueba(&g, g.n_texto == 2, "comilla: dos cadenas");
+    comprueba(&g, cerca(g.textos[0].e, 0), "comilla: primera");
+    comprueba(&g, cerca(g.textos[1].e, 0) && cerca(g.textos[1].f, -14),
+              "comilla: baja una línea");
+}
+
+static void prueba_comentarios(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "% comentario\n0 0 m f", NULL);
+    comprueba(&g, g.n_rellenar == 1, "comentario: se ignora");
+}
+
+static void prueba_limite(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    AjustesContenido ajustes = {10, 0};
+    int r = ejecuta(&g, "0 0 m 0 0 m 0 0 m 0 0 m 0 0 m 0 0 m 0 0 m", &ajustes);
+    comprueba(&g, r == A_ERR_LIMITE, "límite: se corta");
+}
+
+static void prueba_vacia(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    int r = ejecuta(&g, "", NULL);
+    comprueba(&g, r == A_OK, "vacía: estado");
+    comprueba(&g, g.n_rellenar == 0 && g.n_trazar == 0 && g.n_texto == 0,
+              "vacía: sin operaciones");
+}
+
+// ------------------------------------------------------------------ ExtGState
+
+// El /BM y el /ca del ExtGState solo pueden llegar al dispositivo por
+// grupo_inicio, y para probarlo hacen falta recursos con PdfObj de verdad: se
+// arma un PDF mínimo en un temporal y se abre con pdf_abrir, como en
+// test_dispositivo.
+
+typedef struct {
+    char datos[16384];
+    size_t n;
+} Salida;
+
+static void salida_texto(Salida *s, const char *formato, ...) {
+    va_list ap;
+    va_start(ap, formato);
+    int r = vsnprintf(s->datos + s->n, sizeof s->datos - s->n, formato, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= sizeof s->datos - s->n) {
+        s->n = sizeof s->datos;  // marca de desbordamiento
+        return;
+    }
+    s->n += (size_t)r;
+}
+
+// Objetos: 1 catálogo, 2 árbol de páginas, 3 página, 4 contenido, 5 recursos,
+// 6 ExtGState con /BM /Hue, /ca 0.8 y /SMask, 7 ExtGState con /BM en array,
+// /ca 0.5 y /SMask /None, 8 ExtGState neutro, 9 sombreado y 10 formulario /G.
+static void escribe_pdf_extgstate(Salida *s, size_t *off) {
+    salida_texto(s, "%%PDF-1.7\n");
+    off[1] = s->n;
+    salida_texto(s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = s->n;
+    salida_texto(s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s->n;
+    salida_texto(s, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                    "/Resources 5 0 R /Contents 4 0 R >>\nendobj\n");
+    static const char contenido[] = "/GB gs /Sh1 sh /GS2 gs /Sh1 sh /GS3 gs /Sh1 sh";
+    off[4] = s->n;
+    salida_texto(s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof contenido - 1, contenido);
+    off[5] = s->n;
+    salida_texto(s, "5 0 obj\n<< /ExtGState << /GB 6 0 R /GS2 7 0 R /GS3 8 0 R >> "
+                    "/Shading << /Sh1 9 0 R >> >>\nendobj\n");
+    off[6] = s->n;
+    salida_texto(s, "6 0 obj\n<< /Type /ExtGState /BM /Hue /ca 0.8 "
+                    "/SMask << /S /Luminosity /G 10 0 R >> >>\nendobj\n");
+    off[7] = s->n;
+    salida_texto(s, "7 0 obj\n<< /Type /ExtGState /BM [/Hue] /ca 0.5 "
+                    "/SMask /None >>\nendobj\n");
+    off[8] = s->n;
+    salida_texto(s, "8 0 obj\n<< /Type /ExtGState /BM /Normal /ca 1 >>\nendobj\n");
+    off[9] = s->n;
+    salida_texto(s, "9 0 obj\n<< /ShadingType 2 /ColorSpace /DeviceRGB "
+                    "/Coords [0 0 100 0] /Extend [true true] >>\nendobj\n");
+    static const char mascara[] = "0.5 g 0 0 100 100 re f";
+    off[10] = s->n;
+    salida_texto(s, "10 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+                    "/Group << /S /Transparency /CS /DeviceGray >> /Resources << >> "
+                    "/Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof mascara - 1, mascara);
+    size_t inicio = s->n;
+    salida_texto(s, "xref\n0 11\n0000000000 65535 f \n");
+    for (int i = 1; i <= 10; i++) salida_texto(s, "%010zu 00000 n \n", off[i]);
+    salida_texto(s, "trailer\n<< /Size 11 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                 inicio);
+}
+
+// Escribe la salida en un temporal y devuelve su ruta (0 si falla).
+static int salida_temporal(const Salida *s, char *ruta, size_t cap) {
+    if (s->n >= sizeof s->datos) return 0;
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = ".";
+    int escrito = snprintf(ruta, cap, "%s/anacleto_contenido_XXXXXX", dir);
+    if (escrito < 0 || (size_t)escrito >= cap) return 0;
+    int fd = mkstemp(ruta);
+    if (fd < 0) return 0;
+    size_t puesto = 0;
+    while (puesto < s->n) {
+        ssize_t r = write(fd, s->datos + puesto, s->n - puesto);
+        if (r <= 0) {
+            close(fd);
+            unlink(ruta);
+            return 0;
+        }
+        puesto += (size_t)r;
+    }
+    if (close(fd) != 0) {
+        unlink(ruta);
+        return 0;
+    }
+    return 1;
+}
+
+static void prueba_extgstate_grupo(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[11] = {0};
+    escribe_pdf_extgstate(&s, off);
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "extgstate: no se pudo escribir el PDF temporal");
+    if (!listo) return;
+
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);  // el mmap sigue vivo
+    comprueba(&g, e == A_OK && doc != NULL, "extgstate: abre el PDF mínimo");
+    if (!doc) return;
+    PdfPagina *pagina = pdf_pagina(doc, 1);
+    comprueba(&g, pagina != NULL, "extgstate: página 1");
+    if (pagina) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pagina, &d, &g);
+        comprueba(&g, e == A_OK, "extgstate: ejecuta el contenido");
+        comprueba(&g, g.n_sombreado == 3, "extgstate: tres sombreados");
+        comprueba(&g, g.n_grupos == 2, "extgstate: dos grupos (máscara y sombreado)");
+        comprueba(&g, g.grupos_max == 1, "extgstate: los grupos no se solapan");
+        comprueba(&g, g.grupos_abiertos == 0, "extgstate: no queda ningún grupo abierto");
+        if (g.n_grupos >= 1) {
+            comprueba(&g, strcmp(g.fusiones[0], "Hue") == 0,
+                      "extgstate: el /BM de la máscara llega al grupo");
+            comprueba(&g, cerca(g.alfas[0], 0.8),
+                      "extgstate: el /ca de la máscara llega al grupo");
+        }
+        if (g.n_grupos >= 2) {
+            comprueba(&g, strcmp(g.fusiones[1], "Hue") == 0,
+                      "extgstate: el /BM en array llega al grupo del sombreado");
+            comprueba(&g, cerca(g.alfas[1], 0.5),
+                      "extgstate: el /ca llega al grupo del sombreado");
+        }
+        pdf_pagina_libre(pagina);
+    }
+    pdf_cerrar(doc);
+}
+
+// ------------------------------------------------------------------ patrón
+
+// PDF mínimo con un patrón de mosaico /P1 (/Matrix [1 0 0 1 10 20]). El
+// contenido, con una CTM de escala 2:
+//   /Pattern cs /P1 scn ... re f                              (coloreado)
+//   [/Pattern /DeviceRGB] cs 0 1 0 /P1 scn ... re f           (no coloreado)
+//   0 0 1 rg ... re f                                         (vuelve el plano)
+static void escribe_pdf_patron(Salida *s, size_t *off) {
+    salida_texto(s, "%%PDF-1.7\n");
+    off[1] = s->n;
+    salida_texto(s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = s->n;
+    salida_texto(s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s->n;
+    salida_texto(s, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                    "/Resources 5 0 R /Contents 4 0 R >>\nendobj\n");
+    static const char contenido[] =
+        "2 0 0 2 0 0 cm /Pattern cs /P1 scn 0 0 100 100 re f "
+        "[/Pattern /DeviceRGB] cs 0 1 0 /P1 scn 0 0 100 100 re f "
+        "0 0 1 rg 0 0 100 100 re f";
+    off[4] = s->n;
+    salida_texto(s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof contenido - 1, contenido);
+    off[5] = s->n;
+    salida_texto(s, "5 0 obj\n<< /Pattern << /P1 6 0 R >> >>\nendobj\n");
+    static const char celda[] = "1 0 0 rg 0 0 10 10 re f";
+    off[6] = s->n;
+    salida_texto(s, "6 0 obj\n<< /Type /Pattern /PatternType 1 /PaintType 1 "
+                    "/TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 "
+                    "/Matrix [1 0 0 1 10 20] /Resources << >> /Length %zu >>\n"
+                    "stream\n%s\nendstream\nendobj\n",
+                 sizeof celda - 1, celda);
+    size_t inicio = s->n;
+    salida_texto(s, "xref\n0 7\n0000000000 65535 f \n");
+    for (int i = 1; i <= 6; i++) salida_texto(s, "%010zu 00000 n \n", off[i]);
+    salida_texto(s, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                 inicio);
+}
+
+static void prueba_patron(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[7] = {0};
+    escribe_pdf_patron(&s, off);
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "patron: no se pudo escribir el PDF temporal");
+    if (!listo) return;
+
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);  // el mmap sigue vivo
+    comprueba(&g, e == A_OK && doc != NULL, "patron: abre el PDF mínimo");
+    if (!doc) return;
+    PdfPagina *pagina = pdf_pagina(doc, 1);
+    comprueba(&g, pagina != NULL, "patron: página 1");
+    if (pagina) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pagina, &d, &g);
+        comprueba(&g, e == A_OK, "patron: ejecuta el contenido");
+        // Dos rellenos con patrón (coloreado y no coloreado) y uno plano: el
+        // patrón no cae al relleno liso y el rg posterior sí vuelve a él.
+        comprueba(&g, g.n_patron == 2, "patron: dos rellenos con patrón");
+        comprueba(&g, g.n_rellenar == 1, "patron: el rg final rellena plano");
+        comprueba(&g, g.ultimo_patron != NULL &&
+                          pdf_tipo(g.ultimo_patron) == PDF_STREAM,
+                  "patron: llega el objeto del patrón");
+        // /Matrix [1 0 0 1 10 20] compuesta con la CTM escala 2: {2 0 0 2 20 40}.
+        comprueba(&g, cerca(g.ultima_matriz_patron.a, 2) &&
+                          cerca(g.ultima_matriz_patron.d, 2) &&
+                          cerca(g.ultima_matriz_patron.e, 20) &&
+                          cerca(g.ultima_matriz_patron.f, 40),
+                  "patron: matriz del diccionario por la CTM");
+        comprueba(&g, g.ultimo_sin_color == 1, "patron: el segundo es no coloreado");
+        comprueba(&g, cerca(g.ultimo_color_base.r, 0) &&
+                          cerca(g.ultimo_color_base.g, 1) &&
+                          cerca(g.ultimo_color_base.b, 0),
+                  "patron: componentes de la base consumidos como color");
+        pdf_pagina_libre(pagina);
+    }
+    pdf_cerrar(doc);
+}
+
+int main(void) {
+    prueba_camino();
+    prueba_ctm();
+    prueba_colores();
+    prueba_texto();
+    prueba_tj();
+    prueba_cadenas();
+    prueba_imagen_inline();
+    prueba_recorte();
+    prueba_recorte_q();
+    prueba_recorte_anidado();
+    prueba_texto_recorte();
+    prueba_indexado();
+    prueba_indexado_hival_alto();
+    prueba_camino_reutiliza();
+    prueba_q_sin_suelo();
+    prueba_guion();
+    prueba_grosor();
+    prueba_reglas();
+    prueba_cierre_trazo();
+    prueba_comilla();
+    prueba_comentarios();
+    prueba_limite();
+    prueba_vacia();
+    prueba_extgstate_grupo();
+    prueba_patron();
+    printf("pruebas de contenido: %d fallos\n", fallos_totales);
+    return fallos_totales ? 1 : 0;
+}

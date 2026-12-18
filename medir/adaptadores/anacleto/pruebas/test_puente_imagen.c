@@ -1,0 +1,619 @@
+// Pruebas del puente entre pdf.h y el módulo de imágenes (puente_imagen.c).
+//
+// PDFs minúsculos escritos a mano en memoria y abiertos desde un fichero
+// temporal, como en test_pdf: una imagen RGB con /Decode, una Indexed con
+// paleta (y otra con paleta más larga que las entradas), una ImageMask, una con
+// /SMask, otra con /Mask de flujo y otra con /Mask de array (clave de color),
+// filtros ya decodificados (Flate) y pendientes (DCT), longitudes reales de
+// /Decode y de la paleta, y rechazos. Devuelve 0 si todo pasa.
+
+#define _POSIX_C_SOURCE 200809L
+
+#include "imagen.h"
+#include "pdf.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static int fallos;
+static int comprobaciones;
+
+#define COMPROBAR(cond)                                                     \
+    do {                                                                    \
+        comprobaciones++;                                                   \
+        if (!(cond)) {                                                      \
+            fallos++;                                                       \
+            fprintf(stderr, "FALLO %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                   \
+    } while (0)
+
+#define COMPROBAR_IGUAL(a, b)                                                      \
+    do {                                                                           \
+        comprobaciones++;                                                          \
+        long long va = (long long)(a), vb = (long long)(b);                         \
+        if (va != vb) {                                                            \
+            fallos++;                                                              \
+            fprintf(stderr, "FALLO %s:%d: %s = %lld, se esperaba %lld\n", __FILE__, \
+                    __LINE__, #a, va, vb);                                          \
+        }                                                                          \
+    } while (0)
+
+// ------------------------------------------------------------------ búfer
+
+typedef struct {
+    uint8_t *p;
+    size_t n, cap;
+} Buf;
+
+static void b_reservar(Buf *b, size_t extra) {
+    if (extra > SIZE_MAX - b->n) {
+        fprintf(stderr, "prueba: desbordamiento\n");
+        exit(2);
+    }
+    size_t necesitado = b->n + extra;
+    if (necesitado <= b->cap) return;
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < necesitado) cap *= 2;
+    uint8_t *p = realloc(b->p, cap);
+    if (!p) {
+        fprintf(stderr, "prueba: sin memoria\n");
+        exit(2);
+    }
+    b->p = p;
+    b->cap = cap;
+}
+
+static void b_datos(Buf *b, const void *d, size_t n) {
+    b_reservar(b, n);
+    if (n) memcpy(b->p + b->n, d, n);
+    b->n += n;
+}
+
+static void b_texto(Buf *b, const char *s) { b_datos(b, s, strlen(s)); }
+
+static void b_printf(Buf *b, const char *formato, ...) {
+    va_list ap;
+    char tmp[512];
+    va_start(ap, formato);
+    int r = vsnprintf(tmp, sizeof tmp, formato, ap);
+    va_end(ap);
+    if (r < 0) exit(2);
+    if ((size_t)r < sizeof tmp) {
+        b_datos(b, tmp, (size_t)r);
+        return;
+    }
+    char *grande = malloc((size_t)r + 1);
+    if (!grande) exit(2);
+    va_start(ap, formato);
+    vsnprintf(grande, (size_t)r + 1, formato, ap);
+    va_end(ap);
+    b_datos(b, grande, (size_t)r);
+    free(grande);
+}
+
+static void b_liberar(Buf *b) {
+    free(b->p);
+    b->p = NULL;
+    b->n = b->cap = 0;
+}
+
+// ------------------------------------------------------------------ temporal
+
+typedef struct {
+    char ruta[4096];
+    int fd;
+} Temporal;
+
+static int temporal_crear(Temporal *t, const Buf *b) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = ".";
+    snprintf(t->ruta, sizeof t->ruta, "%s/anacleto_puente_XXXXXX", dir);
+    t->fd = mkstemp(t->ruta);
+    if (t->fd < 0) return 0;
+    size_t escrito = 0;
+    while (escrito < b->n) {
+        ssize_t r = write(t->fd, b->p + escrito, b->n - escrito);
+        if (r <= 0) {
+            close(t->fd);
+            unlink(t->ruta);
+            t->fd = -1;
+            t->ruta[0] = 0;
+            return 0;
+        }
+        escrito += (size_t)r;
+    }
+    close(t->fd);
+    t->fd = -1;
+    return 1;
+}
+
+static void temporal_borrar(Temporal *t) {
+    if (t->fd >= 0) {
+        close(t->fd);
+        t->fd = -1;
+    }
+    if (t->ruta[0]) {
+        unlink(t->ruta);
+        t->ruta[0] = 0;
+    }
+}
+
+// Abre el PDF del búfer con pdf_abrir y borra el temporal (el mmap sigue vivo).
+static PdfDoc *abrir_buf(const Buf *b, const char *que) {
+    Temporal t = {0};
+    if (!temporal_crear(&t, b)) {
+        COMPROBAR(0 && "no se pudo escribir el temporal");
+        return NULL;
+    }
+    PdfDoc *d = NULL;
+    AEstado e = pdf_abrir(t.ruta, &d);
+    temporal_borrar(&t);
+    if (e != A_OK || !d) {
+        fprintf(stderr, "FALLO abriendo %s (%d)\n", que, (int)e);
+        return NULL;
+    }
+    return d;
+}
+
+// ------------------------------------------------------------------ PDF de prueba
+
+// Tabla xref clásica con las entradas 0..n-1 (off[i] == 0: objeto libre).
+static void xref_clasica(Buf *b, const size_t *off, int n) {
+    size_t inicio = b->n;
+    b_texto(b, "xref\n0 ");
+    b_printf(b, "%d\n", n);
+    b_texto(b, "0000000000 65535 f \n");
+    for (int i = 1; i < n; i++) {
+        if (off[i]) b_printf(b, "%010zu 00000 n \n", off[i]);
+        else b_texto(b, "0000000000 00000 f \n");
+    }
+    b_texto(b, "trailer\n<< /Size ");
+    b_printf(b, "%d /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", n, inicio);
+}
+
+// PDF de una página cuyos recursos son /XObject << /Im1 4 0 R ... >>. Cada
+// `cuerpos[i]` es el cuerpo completo del objeto i+4 (ya con su stream).
+static PdfDoc *abrir_pdf(Buf *cuerpos, int n) {
+    Buf b = {0};
+    size_t off[16] = {0};
+    int total = n + 4;
+    if (n < 1 || total > 16) return NULL;
+
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b,
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 10 10] "
+            "/Resources << /XObject << ");
+    for (int i = 0; i < n; i++) b_printf(&b, "/Im%d %d 0 R ", i + 1, i + 4);
+    b_texto(&b, ">> >> >>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n");
+    for (int i = 0; i < n; i++) {
+        off[i + 4] = b.n;
+        b_printf(&b, "%d 0 obj\n", i + 4);
+        b_datos(&b, cuerpos[i].p, cuerpos[i].n);
+        b_texto(&b, "\nendobj\n");
+    }
+    xref_clasica(&b, off, total);
+
+    PdfDoc *d = abrir_buf(&b, "puente");
+    b_liberar(&b);
+    return d;
+}
+
+// Cuerpo de un XObject de imagen con su diccionario extra y sus datos.
+static void objeto_imagen(Buf *b, const char *dic, const uint8_t *datos, size_t n) {
+    b_printf(b, "<< /Type /XObject /Subtype /Image %s /Length %zu >>\nstream\n", dic, n);
+    b_datos(b, datos, n);
+    b_texto(b, "\nendstream");
+}
+
+static const PdfObj *imagen_de(PdfDoc *d, int i) {
+    PdfPagina *p = pdf_pagina(d, 1);
+    if (!p) return NULL;
+    const PdfObj *recursos = pdf_pagina_recursos(p);
+    const PdfObj *xobjetos = pdf_dict_get(recursos, "XObject");
+    char nombre[32];
+    snprintf(nombre, sizeof nombre, "Im%d", i);
+    const PdfObj *im = pdf_dict_get(xobjetos, nombre);
+    pdf_pagina_libre(p);
+    return im;
+}
+
+// ------------------------------------------------------------------ utilidades
+
+static uint32_t adler32(const uint8_t *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; i++) {
+        a = (a + p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+// Flujo zlib con bloques DEFLATE almacenados (válido y trivial de inflar).
+static void zlib_almacenado(Buf *b, const uint8_t *p, size_t n) {
+    static const uint8_t cabecera[2] = {0x78, 0x01};
+    b_datos(b, cabecera, 2);
+    size_t i = 0;
+    do {
+        size_t trozo = n - i > 65535 ? 65535 : n - i;
+        int final = i + trozo >= n;
+        uint8_t cab[5] = {
+            (uint8_t)(final ? 1 : 0),
+            (uint8_t)(trozo & 0xFF),
+            (uint8_t)((trozo >> 8) & 0xFF),
+            (uint8_t)(~trozo & 0xFF),
+            (uint8_t)(((~trozo) >> 8) & 0xFF),
+        };
+        b_datos(b, cab, 5);
+        b_datos(b, p + i, trozo);
+        i += trozo;
+    } while (i < n);
+    uint32_t a = adler32(p, n);
+    uint8_t fin[4] = {(uint8_t)(a >> 24), (uint8_t)(a >> 16), (uint8_t)(a >> 8), (uint8_t)a};
+    b_datos(b, fin, 4);
+}
+
+static void liberar_fuente(FuenteImagen *f) {
+    free((void *)f->datos);
+    if (f->smask) free((void *)f->smask->datos);
+    if (f->mascara_dura) free((void *)f->mascara_dura->datos);
+    f->datos = NULL;
+    f->smask = NULL;
+    f->mascara_dura = NULL;
+}
+
+// ------------------------------------------------------------------ pruebas
+
+static void prueba_rgb_decode(void) {
+    static const uint8_t datos[6] = {10, 20, 30, 40, 50, 60};
+    Buf c[1] = {{0}};
+    objeto_imagen(&c[0],
+                  "/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
+                  "/Decode [1 0 0 1 1 0]",
+                  datos, sizeof datos);
+    PdfDoc *d = abrir_pdf(c, 1);
+    b_liberar(&c[0]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    AEstado e = pdf_imagen_fuente(d, imagen_de(d, 1), &f);
+    COMPROBAR(e == A_OK);
+    COMPROBAR_IGUAL(f.ancho, 2);
+    COMPROBAR_IGUAL(f.alto, 1);
+    COMPROBAR_IGUAL(f.bpc, 8);
+    COMPROBAR_IGUAL(f.componentes, 3);
+    COMPROBAR(f.espacio == IM_ESPACIO_RGB);
+    COMPROBAR(!f.indexed && !f.mascara && f.smask == NULL);
+    COMPROBAR(f.datos != NULL && f.n_datos == sizeof datos);
+    if (f.datos) COMPROBAR(memcmp(f.datos, datos, sizeof datos) == 0);
+    COMPROBAR(f.decodifica != NULL);
+    COMPROBAR_IGUAL(f.n_decodifica, 6);
+    if (f.decodifica) {
+        COMPROBAR(f.decodifica[0] == 1.0 && f.decodifica[1] == 0.0);
+        COMPROBAR(f.decodifica[4] == 1.0 && f.decodifica[5] == 0.0);
+    }
+    COMPROBAR_IGUAL(f.n_filtros, 0);
+    COMPROBAR_IGUAL(f.predictor, 1);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+static void prueba_indexed(void) {
+    static const uint8_t datos[2] = {1, 0};
+    Buf c[1] = {{0}};
+    objeto_imagen(&c[0],
+                  "/Width 2 /Height 1 /BitsPerComponent 8 "
+                  "/ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF00>]",
+                  datos, sizeof datos);
+    PdfDoc *d = abrir_pdf(c, 1);
+    b_liberar(&c[0]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.indexed == 1);
+    COMPROBAR_IGUAL(f.n_entradas, 2);
+    COMPROBAR_IGUAL(f.componentes, 1);
+    COMPROBAR(f.espacio == IM_ESPACIO_RGB);
+    COMPROBAR(f.paleta != NULL);
+    COMPROBAR_IGUAL(f.n_paleta, 6);
+    if (f.paleta) {
+        COMPROBAR(f.paleta[0] == 255 && f.paleta[1] == 0 && f.paleta[2] == 0);
+        COMPROBAR(f.paleta[3] == 0 && f.paleta[4] == 255 && f.paleta[5] == 0);
+    }
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+// n_paleta es la longitud real de /Lookup, aunque sobre para las entradas.
+static void prueba_paleta_larga(void) {
+    static const uint8_t datos[1] = {0};
+    Buf c[1] = {{0}};
+    objeto_imagen(&c[0],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 "
+                  "/ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF000102>]",
+                  datos, sizeof datos);
+    PdfDoc *d = abrir_pdf(c, 1);
+    b_liberar(&c[0]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR_IGUAL(f.n_entradas, 2);
+    // La cadena tiene 8 bytes: sobran 2 para las 2 entradas RGB, y se declaran
+    // todos, no solo los que se usarían (2 x 3 = 6).
+    COMPROBAR_IGUAL(f.n_paleta, 8);
+    if (f.paleta) COMPROBAR(f.paleta[7] == 2);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+static void prueba_mascara(void) {
+    static const uint8_t datos[1] = {0xAA};
+    Buf c[1] = {{0}};
+    objeto_imagen(&c[0], "/Width 8 /Height 1 /ImageMask true /Decode [0 1]", datos,
+                  sizeof datos);
+    PdfDoc *d = abrir_pdf(c, 1);
+    b_liberar(&c[0]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.mascara == 1);
+    COMPROBAR_IGUAL(f.bpc, 1);
+    COMPROBAR_IGUAL(f.componentes, 1);
+    COMPROBAR(f.espacio == IM_ESPACIO_GRAY);
+    COMPROBAR_IGUAL(f.n_decodifica, 2);
+    COMPROBAR(f.relleno.a == 1.0f);
+    COMPROBAR(f.datos != NULL);
+    COMPROBAR_IGUAL(f.n_datos, 1);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+// La SMask se rellena en la ranura de al lado: su /Decode no pisa el del padre.
+static void prueba_smask(void) {
+    static const uint8_t rgb[3] = {255, 0, 0};
+    static const uint8_t gris[1] = {128};
+    Buf c[2] = {{0}, {0}};
+    objeto_imagen(&c[0],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
+                  "/SMask 5 0 R /Decode [1 0 0 1 1 0]",
+                  rgb, sizeof rgb);
+    objeto_imagen(&c[1],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray "
+                  "/Decode [0 1]",
+                  gris, sizeof gris);
+    PdfDoc *d = abrir_pdf(c, 2);
+    b_liberar(&c[0]);
+    b_liberar(&c[1]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.smask != NULL);
+    if (f.smask) {
+        COMPROBAR_IGUAL(f.smask->ancho, 1);
+        COMPROBAR_IGUAL(f.smask->bpc, 8);
+        COMPROBAR(f.smask->datos != NULL);
+        COMPROBAR_IGUAL(f.smask->n_datos, 1);
+        if (f.smask->datos) COMPROBAR(f.smask->datos[0] == 128);
+        COMPROBAR(f.smask->smask == NULL);
+        COMPROBAR(f.smask->decodifica != NULL && f.smask->decodifica[0] == 0.0);
+    }
+    COMPROBAR(f.decodifica != NULL && f.decodifica[0] == 1.0);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+// /Mask de flujo: máscara dura de 1 bit que multiplica el alfa. Aunque el
+// diccionario no declare /ImageMask, el puente la interpreta como esténcil y
+// respeta su /Decode.
+static void prueba_mask_flujo(void) {
+    static const uint8_t rgb[3] = {0, 255, 0};
+    static const uint8_t opaco[1] = {0x80};
+    Buf c[2] = {{0}, {0}};
+    objeto_imagen(&c[0],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
+                  "/Mask 5 0 R",
+                  rgb, sizeof rgb);
+    objeto_imagen(&c[1],
+                  "/Width 1 /Height 1 /BitsPerComponent 1 /ColorSpace /DeviceGray "
+                  "/Decode [1 0]",
+                  opaco, sizeof opaco);
+    PdfDoc *d = abrir_pdf(c, 2);
+    b_liberar(&c[0]);
+    b_liberar(&c[1]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.smask == NULL);
+    COMPROBAR(f.mascara_dura != NULL);
+    if (f.mascara_dura) {
+        COMPROBAR(f.mascara_dura->mascara == 1);
+        COMPROBAR_IGUAL(f.mascara_dura->bpc, 1);
+        COMPROBAR_IGUAL(f.mascara_dura->componentes, 1);
+        COMPROBAR_IGUAL(f.mascara_dura->ancho, 1);
+        COMPROBAR_IGUAL(f.mascara_dura->alto, 1);
+        COMPROBAR(f.mascara_dura->datos != NULL);
+        COMPROBAR_IGUAL(f.mascara_dura->n_datos, 1);
+        if (f.mascara_dura->datos) COMPROBAR(f.mascara_dura->datos[0] == 0x80);
+        COMPROBAR(f.mascara_dura->decodifica != NULL);
+        if (f.mascara_dura->decodifica) {
+            COMPROBAR(f.mascara_dura->decodifica[0] == 1.0);
+            COMPROBAR(f.mascara_dura->decodifica[1] == 0.0);
+        }
+    }
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+// /Mask de array: clave de color [min max] por componente. Va en su ranura sin
+// pisar el /Decode de la imagen.
+static void prueba_mask_clave(void) {
+    static const uint8_t rgb[6] = {255, 0, 0, 0, 255, 0};
+    Buf c[1] = {{0}};
+    objeto_imagen(&c[0],
+                  "/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
+                  "/Decode [1 0 0 1 1 0] /Mask [255 255 0 0 0 0]",
+                  rgb, sizeof rgb);
+    PdfDoc *d = abrir_pdf(c, 1);
+    b_liberar(&c[0]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.mascara_dura == NULL);
+    COMPROBAR(f.clave_color != NULL);
+    COMPROBAR_IGUAL(f.n_clave_color, 6);
+    if (f.clave_color) {
+        COMPROBAR(f.clave_color[0] == 255.0 && f.clave_color[1] == 255.0);
+        COMPROBAR(f.clave_color[2] == 0.0 && f.clave_color[3] == 0.0);
+        COMPROBAR(f.clave_color[4] == 0.0 && f.clave_color[5] == 0.0);
+    }
+    COMPROBAR(f.decodifica != NULL);
+    COMPROBAR_IGUAL(f.n_decodifica, 6);
+    if (f.decodifica) COMPROBAR(f.decodifica[0] == 1.0 && f.decodifica[1] == 0.0);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+static void prueba_filtros(void) {
+    static const uint8_t texto[] = "Hola mundo";
+    static const uint8_t jpeg[4] = {0xFF, 0xD8, 0xFF, 0xE0};
+    Buf z = {0};
+    zlib_almacenado(&z, texto, sizeof texto - 1);
+    Buf c[2] = {{0}, {0}};
+    objeto_imagen(&c[0],
+                  "/Width 10 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray "
+                  "/Filter /FlateDecode",
+                  z.p, z.n);
+    b_liberar(&z);
+    objeto_imagen(&c[1],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray "
+                  "/Filter /DCTDecode",
+                  jpeg, sizeof jpeg);
+    PdfDoc *d = abrir_pdf(c, 2);
+    b_liberar(&c[0]);
+    b_liberar(&c[1]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    // Flate ya lo decodificó pdf_stream: no queda filtro pendiente.
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR_IGUAL(f.n_filtros, 0);
+    COMPROBAR(f.datos != NULL && f.n_datos == sizeof texto - 1);
+    if (f.datos) COMPROBAR(memcmp(f.datos, texto, sizeof texto - 1) == 0);
+    liberar_fuente(&f);
+
+    // DCT queda pendiente y sus bytes llegan en bruto.
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 2), &f) == A_OK);
+    COMPROBAR_IGUAL(f.n_filtros, 1);
+    COMPROBAR(f.filtros[0] == IM_FILTRO_DCT);
+    COMPROBAR(f.datos != NULL && f.n_datos == sizeof jpeg);
+    if (f.datos) COMPROBAR(memcmp(f.datos, jpeg, sizeof jpeg) == 0);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+static void prueba_longitudes(void) {
+    static const uint8_t cuatro[4] = {0, 0, 0, 0};
+    static const uint8_t tres[3] = {0, 0, 0};
+    Buf c[3] = {{0}, {0}, {0}};
+    // /Decode corto: se declara lo que hay (2), no lo que haría falta (6).
+    objeto_imagen(&c[0],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
+                  "/Decode [0 1]",
+                  tres, sizeof tres);
+    // CMYK con los 8 valores.
+    objeto_imagen(&c[1],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceCMYK "
+                  "/Decode [1 0 1 0 1 0 1 0]",
+                  cuatro, sizeof cuatro);
+    // CalRGB se clasifica con color.h como RGB de 3 componentes.
+    objeto_imagen(&c[2],
+                  "/Width 1 /Height 1 /BitsPerComponent 8 "
+                  "/ColorSpace [/CalRGB << /WhitePoint [0.9505 1 1.089] >>]",
+                  tres, sizeof tres);
+    PdfDoc *d = abrir_pdf(c, 3);
+    b_liberar(&c[0]);
+    b_liberar(&c[1]);
+    b_liberar(&c[2]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR_IGUAL(f.n_decodifica, 2);
+    liberar_fuente(&f);
+
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 2), &f) == A_OK);
+    COMPROBAR_IGUAL(f.n_decodifica, 8);
+    COMPROBAR(f.espacio == IM_ESPACIO_CMYK);
+    COMPROBAR_IGUAL(f.componentes, 4);
+    liberar_fuente(&f);
+
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 3), &f) == A_OK);
+    COMPROBAR(f.espacio == IM_ESPACIO_RGB);
+    COMPROBAR_IGUAL(f.componentes, 3);
+    COMPROBAR_IGUAL(f.n_decodifica, 0);
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+static void prueba_rechazos(void) {
+    static const uint8_t datos[1] = {0};
+    Buf c[2] = {{0}, {0}};
+    // Sin /Width.
+    objeto_imagen(&c[0], "/Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray", datos,
+                  sizeof datos);
+    // Un lado que no cabe en 31 bits.
+    objeto_imagen(&c[1],
+                  "/Width 3000000000 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray",
+                  datos, sizeof datos);
+    PdfDoc *d = abrir_pdf(c, 2);
+    b_liberar(&c[0]);
+    b_liberar(&c[1]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    const PdfObj *im = imagen_de(d, 1);
+    COMPROBAR(pdf_imagen_fuente(d, im, &f) == A_ERR_FORMATO);
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 2), &f) == A_ERR_LIMITE);
+    COMPROBAR(pdf_imagen_fuente(d, pdf_catalogo(d), &f) == A_ERR_FORMATO);
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 99), &f) == A_ERR_FORMATO);
+    COMPROBAR(pdf_imagen_fuente(d, im, NULL) == A_ERR_FORMATO);
+    COMPROBAR(pdf_imagen_fuente(NULL, im, &f) == A_ERR_FORMATO);
+    pdf_cerrar(d);
+}
+
+int main(void) {
+    prueba_rgb_decode();
+    prueba_indexed();
+    prueba_paleta_larga();
+    prueba_mascara();
+    prueba_smask();
+    prueba_mask_flujo();
+    prueba_mask_clave();
+    prueba_filtros();
+    prueba_longitudes();
+    prueba_rechazos();
+    printf("%d comprobaciones, %d fallos\n", comprobaciones, fallos);
+    return fallos ? 1 : 0;
+}

@@ -107,6 +107,7 @@ LECTORES = {
     'quijote': 'MuPDF más motores propios contra los molinos de viento',
     'sioyek': 'su motor, MuPDF 1.20.0, con sus pasos',
     'churro': 'PHP puro: ni una extensión de dibujo, solo zlib',
+    'anacleto': 'motor propio, desde cero',
     'vibepdf': 'el mejor peor lector de PDFs del mundo',
     'pdfinitivo': 'motor propio en Rust',
 }
@@ -119,6 +120,7 @@ AUTORES = {
     'quijote': 'DVerdeV',
     'churro': 'williamgds',
     'kret-pdf-engine': 'no0bie',
+    'anacleto': 'vgb95',
     'boquitapdf': 'AlekJulM',
     'vibepdf': 'vgb95',
     'pdfinitivo': 'WinixRunFun',
@@ -140,7 +142,7 @@ def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'vibepdf', 'pdfinitivo'):
+                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -195,6 +197,14 @@ def compilar(_args):
                                      os.path.join(rel, 'libmupdf.a'),
                                      os.path.join(rel, 'libmupdf-third.a'), '-lm',
                                      '-o', os.path.join(BIN, 'vibepdf')]))
+    # Anacleto: motor propio en C11, sin MuPDF ni PDFium; el adaptador de la arena y todos los
+    # módulos de src/ se enlazan juntos.
+    fuentes = sorted(glob.glob(os.path.join(ADAPT, 'anacleto', 'src', '*.c')))
+    trabajos.append(('anacleto', ['cc', '-std=c11', '-O3', '-Wall', '-Wextra', '-pthread',
+                                  '-I', os.path.join(ADAPT, 'anacleto', 'include'),
+                                  '-I', os.path.join(ADAPT, 'anacleto', 'src'),
+                                  os.path.join(ADAPT, 'anacleto', 'anacleto.c'), *fuentes,
+                                  '-lm', '-o', os.path.join(BIN, 'anacleto')]))
     # El MuPDF modificado que va en el repositorio de SumatraPDF (la versión sale del nombre de la carpeta).
     sumatra = primero('sumatrapdf/sumatrapdf-*')
     rel = os.path.join(LECT, 'sumatrapdf', 'motor', 'build/release')
@@ -504,6 +514,7 @@ TEXTO_LECTORES = """\
 - **[LaminaPDF](https://github.com/SecureCMD/laminapdf)**, **[kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine)** y **[BoquitaPDF](https://github.com/AlekJulM/BoquitaPDF)**: motores propios (kret-pdf-engine y BoquitaPDF en C11 desde cero, sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Todos dibujan con todos los núcleos.
 - **[Quijote](https://github.com/DVerdeV/quijote)**: motor propio sobre MuPDF 1.28.7, que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
 - **[Churro](medir/adaptadores/churro/README.md)**: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`).
+- **[Anacleto](medir/adaptadores/anacleto/README.md)**: motor propio en C11 desde cero, sin MuPDF, sin PDFium y sin dependencias externas: analizador, intérprete, descompresor Inflate paralelo, rasterizador, sombreados, transparencia y pool de hilos propios; se compila con `cc -std=c11 -O3 -pthread` desde su código fuente.
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
 - **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.
 """
