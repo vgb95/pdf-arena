@@ -87,16 +87,25 @@ compilar_mupdf() {
 # lectores/bin/anacleto. Todavía puede fallar mientras falten módulos o el
 # dispositivo de dibujo: el llamador decide si sigue.
 compilar_anacleto() {
-    if [ -x "$bin/anacleto" ]; then
+    # ANACLETO_SANEAR=1 compila con ASan+UBSan para cazar corrupciones de
+    # montículo en el dibujo: el informe sale en el log del arnés.
+    sanear=${ANACLETO_SANEAR:-0}
+    if [ "$sanear" != 1 ] && [ -x "$bin/anacleto" ]; then
         echo "lectores/bin/anacleto ya existe; no se recompila."
         return 0
     fi
     echo "Anacleto: compilando lectores/bin/anacleto con $cc"
     mkdir -p "$bin"
     enlace="-lm $enlace_extra"
+    banderas_san=
+    if [ "$sanear" = 1 ]; then
+        banderas_san="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+        enlace="$enlace $banderas_san"
+        echo "  con ASan y UBSan (ANACLETO_SANEAR=1)"
+    fi
     # El adaptador y todos los módulos de src/ se enlazan juntos.
     # shellcheck disable=SC2086
-    $cc -std=c11 -O2 -Wall -Wextra $posix_extra \
+    $cc -std=c11 -O2 -Wall -Wextra $posix_extra $banderas_san \
         -I "$adaptadores" -I "$anacleto/include" -I "$anacleto/src" \
         "$anacleto/anacleto.c" "$anacleto"/src/*.c \
         -o "$bin/anacleto" $enlace
@@ -158,6 +167,8 @@ probar() {
         echo "  sistema: $(uname -s) $(uname -m), $trabajos trabajo(s)"
     } > "$resumen"
     estado=0
+    ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0} \
+    UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1} \
     "$python" "$raiz/medir/test_anacleto.py" --generar >> "$resumen" 2>&1 || estado=$?
     echo "Semillas de esta corrida (nuevas al azar en cada ejecución):" >> "$resumen"
     anotar_semillas >> "$resumen"

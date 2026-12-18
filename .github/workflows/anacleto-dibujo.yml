@@ -50,6 +50,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       PYTHON: python   # el que instala setup-python
+      ANACLETO_SANEAR: 1   # ASan+UBSan en el adaptador: el informe sale en el log del arnés
     steps:
       - name: Descargar el repositorio
         uses: actions/checkout@v4
@@ -65,16 +66,13 @@ jobs:
       - name: Compilar MuPDF 1.28.7 y lectores/bin/mupdf
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh mupdf
 
-      # TODO: quitar continue-on-error cuando Anacleto compile sin más y
-      # dibuje de verdad (falta conectar el dispositivo de dibujo: ver
-      # anacleto.c).
+      # TODO: quitar continue-on-error cuando el arnés deje de marcar fallos
+      # de dibujo (hoy Anacleto ya dibuja, pero quedan diferencias y caídas).
       - name: Compilar lectores/bin/anacleto
         continue-on-error: true
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh anacleto
 
-      # TODO: quitar continue-on-error cuando el adaptador dibuje de verdad
-      # (ahora escribe un PPM blanco y el arnés lo marcará como fallo). La
-      # semilla de cada variante se ve en el resumen del job.
+      # La semilla de cada variante se ve en el resumen del job.
       - name: Comparar el dibujo de Anacleto con el de MuPDF
         continue-on-error: true
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh probar

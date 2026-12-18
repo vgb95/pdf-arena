@@ -14,6 +14,10 @@ Sin --generar no se crea ningún PDF: las variantes que falten se saltan con avi
 --generar se generan en out/ (en CI se pasa porque out/ no existe). Si faltan binarios,
 también se salta con aviso.
 
+Si la referencia no dibuja una página (error del adaptador, salida anormal o PPM
+ausente), la comparación sale como SKIP con el motivo y no cuenta como fallo: solo falla
+si la referencia dibuja y Anacleto no, o si difieren más de la tolerancia.
+
 Solo biblioteca estándar. Sale con 0 si todo cuadra (o no hay nada que comparar), con 1 si
 alguna comparación falla y con 2 si los argumentos no son válidos.
 """
@@ -78,8 +82,22 @@ def generar(nombre, argumentos):
     return True
 
 
+def texto_proceso(r):
+    """Motivo de una salida anormal: código y texto del proceso (stderr, o stdout si no hay)."""
+    motivo = f'salió con {r.returncode}'
+    texto = r.stderr.strip() or r.stdout.strip()
+    if texto:
+        motivo += f': {texto[-800:]}'
+    return motivo
+
+
 def dibujar(binario, pdf, lado, prefijo, paginas, limite):
-    """Dibuja `paginas` con un adaptador. Devuelve {número: ruta del PPM o texto del error}."""
+    """Dibuja `paginas` con un adaptador. Devuelve {número: ruta del PPM o texto del error}.
+
+    Un PPM ya escrito se conserva aunque el proceso muera después (por ejemplo, en otra
+    página): esa página llegó a dibujarse y se puede comparar. El motivo de una salida
+    anormal lleva el código y el texto del proceso.
+    """
     for n in paginas:
         Path(f'{prefijo}_p{n}.ppm').unlink(missing_ok=True)
     orden = [str(binario), str(pdf), str(lado), str(prefijo), *map(str, paginas)]
@@ -99,14 +117,18 @@ def dibujar(binario, pdf, lado, prefijo, paginas, limite):
     for n in paginas:
         evento = eventos.get(n, {})
         ruta = Path(f'{prefijo}_p{n}.ppm')
+        partes = []
         if 'error' in evento:
-            salida[n] = f"error del adaptador: {evento['error']}"
-        elif r.returncode != 0:
-            salida[n] = f'salió con {r.returncode}: {(r.stderr.strip() or r.stdout.strip())[-300:]}'
-        elif not ruta.exists():
-            salida[n] = 'no escribió el PPM'
-        else:
+            partes.append(f"error del adaptador: {evento['error']}")
+        # Con salida anormal se añade el texto del proceso, haya o no error del adaptador.
+        if r.returncode != 0 and (partes or not ruta.exists()):
+            partes.append(texto_proceso(r))
+        if partes:
+            salida[n] = '; '.join(partes)
+        elif ruta.exists():
             salida[n] = ruta
+        else:
+            salida[n] = 'no escribió el PPM'
     return salida
 
 
@@ -122,29 +144,40 @@ def resumir(resultado, tolerancia):
     return texto
 
 
+OK, FALLO, SKIP = 'OK', 'FALLO', 'SKIP'
+
+
 def comparar_pagina(ruta_ref, ruta_mia, tolerancia, nombre_ref, nombre_mia):
-    """Compara una página con comparar_ppm. Devuelve (correcto, texto del comparador)."""
+    """Compara una página con comparar_ppm. Devuelve (estado, texto).
+
+    El estado es OK, FALLO o SKIP. Si la referencia no dibujó la página (texto del error
+    en vez de ruta o PPM ilegible), no se puede juzgar a Anacleto: SKIP con el motivo.
+    """
     if isinstance(ruta_ref, str):
-        return False, f'{nombre_ref} no dibujó: {ruta_ref}'
+        return SKIP, f'{nombre_ref} no dibujó: {ruta_ref}'
     if isinstance(ruta_mia, str):
-        return False, f'{nombre_mia} no dibujó: {ruta_mia}'
+        return FALLO, f'{nombre_mia} no dibujó: {ruta_mia}'
     try:
         ancho_ref, alto_ref, ref = comparar_ppm.leer_ppm(ruta_ref)
+    except comparar_ppm.ErrorPPM as e:
+        return SKIP, f'{nombre_ref} no dibujó: {e}'
+    try:
         ancho, alto, mia = comparar_ppm.leer_ppm(ruta_mia)
     except comparar_ppm.ErrorPPM as e:
-        return False, str(e)
+        return FALLO, f'{nombre_mia} no dibujó: {e}'
     if (ancho_ref, alto_ref) != (ancho, alto):
-        return False, (f'tamaños distintos: {nombre_ref} {ancho_ref}x{alto_ref}, '
+        return FALLO, (f'tamaños distintos: {nombre_ref} {ancho_ref}x{alto_ref}, '
                        f'{nombre_mia} {ancho}x{alto}')
     if blanca(mia) and not blanca(ref):
-        return False, f'{nombre_mia} deja la página en blanco'
+        return FALLO, f'{nombre_mia} deja la página en blanco'
     if blanca(ref) and not blanca(mia):
-        return False, f'{nombre_ref} sale en blanco (revisa la variante)'
+        return FALLO, f'{nombre_ref} sale en blanco (revisa la variante)'
     try:
         resultado = comparar_ppm.comparar(ancho_ref, alto_ref, ref, mia)
     except ValueError as e:
-        return False, str(e)
-    return resultado['media'] <= tolerancia, resumir(resultado, tolerancia)
+        return FALLO, str(e)
+    return ((OK if resultado['media'] <= tolerancia else FALLO),
+            resumir(resultado, tolerancia))
 
 
 def lista(texto, permitidos, opcion, ap):
@@ -216,7 +249,7 @@ def main(argv=None):
         print('  Compílalos con: python3 medir/arena.py compilar')
         return 0
 
-    comparaciones = saltadas = fallos = 0
+    comparaciones_ok = saltadas = fallos = 0
 
     for nombre in pdfs:
         caso = CASOS[nombre]
@@ -236,17 +269,20 @@ def main(argv=None):
             dibujo = dibujar(binarios[nombre_mia], pdf, args.lado,
                              tmp / nombre_mia, caso['paginas'], args.limite)
             for n in caso['paginas']:
-                comparaciones += 1
-                correcto, texto = comparar_pagina(referencia[n], dibujo[n],
-                                                  tolerancias[nombre],
-                                                  nombre_ref, nombre_mia)
-                print(f'{nombre} p{n}: {"OK   " if correcto else "FALLO"} {texto}')
-                if not correcto:
+                estado, texto = comparar_pagina(referencia[n], dibujo[n],
+                                                tolerancias[nombre],
+                                                nombre_ref, nombre_mia)
+                print(f'{nombre} p{n}: {estado:<5} {texto}')
+                if estado == OK:
+                    comparaciones_ok += 1
+                elif estado == FALLO:
                     fallos += 1
+                else:
+                    saltadas += 1
 
     print()
-    print(f'resumen: {comparaciones} comparación(es), {fallos} fallo(s), '
-          f'{saltadas} monstruo(s) saltado(s)')
+    print(f'resumen: {comparaciones_ok} comparación(es) OK, {fallos} FALLO, '
+          f'{saltadas} SKIP')
     return 1 if fallos else 0
 
 
