@@ -2232,8 +2232,8 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
                 }
             }
         }
-        // Renderizar la celda una vez sobre 128×128 con solo_media = 1.
-        const int L = 128;
+        // Renderizar la celda una vez sobre 64×64 con solo_media = 1.
+        const int L = 64;
         Lienzo *tmp = lienzo_nuevo(L, L);
         if (tmp) {
             Lienzo *dest_ant = d->destino;
@@ -2631,7 +2631,7 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
         rellenar(ctx, r, regla, patron_fondo_de(p), e->opacidad_relleno, clip);
         return;
     }
-    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 128.0) {
+    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 64.0) {
         int idx_p = patron_indice_de(d, patron->objeto, 0);
         if (idx_p >= 0 && d->patrones[idx_p].tex &&
             patron_pintar_tex(d, &d->patrones[idx_p], m_pat, r, regla, e->ctm,
