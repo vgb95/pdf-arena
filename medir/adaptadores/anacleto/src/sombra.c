@@ -221,8 +221,9 @@ typedef struct {
     const SombraDef *def;
     float *acum;  // 4 floats por píxel: r, g, b premultiplicados y peso
     int x0, y0, ancho, alto;
-    int muestras;  // 2x2 por píxel en lienzos pequeños; 1 (centro) en los grandes
-    int con_peso;
+    int muestras;    // 2x2 por píxel en lienzos pequeños; 1 (centro) en los grandes
+    int con_peso;    // el búfer de cobertura ya existe
+    int puede_pesar; // cabe en memoria si llega a hacer falta
 } Malla;
 
 static void malla_iniciar(Malla *m, Lienzo *l, const SombraDef *def,
@@ -238,11 +239,10 @@ static void malla_iniciar(Malla *m, Lienzo *l, const SombraDef *def,
     size_t n = (size_t)m->ancho * (size_t)m->alto;
     // 2x2 muestras solo si el lienzo es pequeño (pocos píxeles por triángulo).
     m->muestras = n <= ((size_t)1 << 20) ? 2 : 1;
-    // Hasta 512 MB de búfer: más allá se pinta directamente, sin acumular.
-    if (n <= (size_t)32 * 1024 * 1024) {
-        m->acum = a_calloc(n * 4, sizeof(float));
-        if (m->acum) m->con_peso = 1;
-    }
+    // El búfer de cobertura se crea solo si aparece una cobertura parcial:
+    // con muestreo en el centro no hace falta y ahorra cientos de MB.
+    // Hasta 512 MB: más allá se pinta directamente.
+    m->puede_pesar = n <= (size_t)32 * 1024 * 1024;
 }
 
 static void malla_terminar(Malla *m) {
@@ -265,7 +265,15 @@ static void malla_terminar(Malla *m) {
     free(m->acum);
 }
 
-static inline void malla_frag(Malla *m, int x, int y, float cob, const float rgb[3]) {
+static void malla_frag(Malla *m, int x, int y, float cob, const float rgb[3]) {
+    if (!m->con_peso && m->puede_pesar && cob < 0.999f) {
+        // Primera cobertura parcial: crear el búfer. Lo ya pintado sin
+        // cobertura parcial está en el lienzo y se lee como fondo al componer.
+        size_t n = (size_t)m->ancho * (size_t)m->alto;
+        m->acum = a_calloc(n * 4, sizeof(float));
+        if (m->acum) m->con_peso = 1;
+        else m->puede_pesar = 0;
+    }
     if (m->con_peso) {
         float *p = m->acum + 4 * ((size_t)(y - m->y0) * (size_t)m->ancho + (size_t)(x - m->x0));
         if (p[3] + cob <= 1.0f) {
@@ -438,7 +446,7 @@ static AEstado pintar_tipo1(Lienzo *l, const SombraDef *def, Matriz inv,
                         fn(fnctx, in, v[j * 3 + i]);
                         dentro++;
                     } else {
-                        v[j * 3 + i][0] = 0.0;
+                        for (int k = 0; k < ncomp; k++) v[j * 3 + i][k] = 0.0;
                     }
                 }
             }

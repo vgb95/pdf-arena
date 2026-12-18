@@ -17,9 +17,9 @@
 typedef struct PdfObj PdfObj;
 typedef struct PdfDoc PdfDoc;
 
-// Lienzo mínimo mientras no exista raster.h: RGB de 8 bits, filas de ancho*3.
-// En cuanto raster.h exista se incluye él y este bloque desaparece. El dibujo
-// solo usa los campos ancho, alto y datos.
+// Lienzo: si raster.h existe se usa el suyo (RGBA premultiplicado, U8 o F32,
+// con paso de fila). Si no, se declara aquí uno mínimo RGB de 8 bits para que
+// el módulo compile solo.
 #if defined(__has_include)
 #  if __has_include("raster.h")
 #    include "raster.h"

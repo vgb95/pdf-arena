@@ -108,20 +108,20 @@ static void prueba_estandar14(void) {
         comprueba(fuente_descendente(h) < 0, "descendente");
 
         Ruta g;
-        Rect gc;
+        Rect gc = rect_vacio();
         comprueba(fuente_glifo(h, 'A', &g, &gc) == 1, "glifo A dibujado");
         comprueba(!rect_vacio_p(gc), "caja del glifo A");
         comprueba(gc.x1 > 0 && gc.y1 > 0, "caja positiva");
         ruta_libre(&g);
 
         Ruta g2;
-        Rect gc2;
+        Rect gc2 = rect_vacio();
         comprueba(fuente_glifo_tam(h, 'A', 12.0, &g2, &gc2) == 1, "glifo A a 12 pt");
         casi_igual(gc2.x1, 12 * gc.x1, 0.5, "caja escalada");
         ruta_libre(&g2);
 
         Ruta g3;
-        Rect gc3;
+        Rect gc3 = rect_vacio();
         comprueba(fuente_glifo_tam(h, 'A', 12.0, &g3, &gc3) == 1, "caché de A a 12 pt");
         casi_igual(gc3.x1, gc2.x1, 1e-12, "la caché devuelve la misma caja");
         ruta_libre(&g3);
@@ -176,7 +176,7 @@ static void prueba_incrustada(void) {
         comprueba(fuente_avance(f, 'A') > 0, "avance de A incrustada");
 
         Ruta g;
-        Rect caja;
+        Rect caja = rect_vacio();
         comprueba(fuente_glifo(f, 'A', &g, &caja) == 1, "glifo A incrustado");
         comprueba(!rect_vacio_p(caja), "caja de A incrustada");
         comprueba(caja.x1 > 0 && caja.x1 < 1.5 && caja.y1 > 0 && caja.y1 < 1.5,
@@ -189,7 +189,7 @@ static void prueba_incrustada(void) {
         ruta_libre(&g);
 
         Ruta g2;
-        Rect caja2;
+        Rect caja2 = rect_vacio();
         comprueba(fuente_glifo_tam(f, 'A', 24.0, &g2, &caja2) == 1, "A incrustada a 24 pt");
         comprueba(caja2.x1 > 1.0, "caja a 24 pt");
         ruta_libre(&g2);

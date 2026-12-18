@@ -318,7 +318,7 @@ static void prueba_tipo5(void) {
     def.bits_comp = 8;
     def.columnas = 3;
     def.alinear_filas = 1;
-    const double dec[10] = {0, 100, 0, 100, 0, 1, 0, 1, 0, 1};
+    const double dec[10] = {0, 255, 0, 255, 0, 1, 0, 1, 0, 1};
     memcpy(def.decode, dec, sizeof dec);
     AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
     COMPROBAR(est == A_OK, "tipo 5 devolvió %d", (int)est);
@@ -389,12 +389,12 @@ static void prueba_tipo4(void) {
     def.bits_coord = 8;
     def.bits_comp = 8;
     def.bits_flag = 2;
-    const double dec[10] = {0, 100, 0, 100, 0, 1, 0, 1, 0, 1};
+    const double dec[10] = {0, 255, 0, 255, 0, 1, 0, 1, 0, 1};
     memcpy(def.decode, dec, sizeof dec);
     AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
     COMPROBAR(est == A_OK, "tipo 4 devolvió %d", (int)est);
     comprobar_pixel(l, 10, 10, 201, 27, 27, 3);
-    comprobar_pixel(l, 80, 80, 156, 156, 50, 3);
+    comprobar_pixel(l, 80, 80, 205, 156, 50, 3);
     lienzo_libre(l);
 }
 
@@ -417,7 +417,7 @@ static void prueba_pliegue(void) {
     def.bits_coord = 8;
     def.bits_comp = 8;
     def.bits_flag = 2;
-    const double dec[10] = {0, 100, 0, 100, 0, 1, 0, 1, 0, 1};
+    const double dec[10] = {0, 255, 0, 255, 0, 1, 0, 1, 0, 1};
     memcpy(def.decode, dec, sizeof dec);
     sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
     comprobar_pixel(l, 10, 10, 255, 255, 0, 1);

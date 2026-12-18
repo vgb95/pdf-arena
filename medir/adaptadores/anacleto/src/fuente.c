@@ -53,7 +53,10 @@ void ruta_libre(Ruta *r) {
 static int ruta_reserva(Ruta *r, size_t mas) {
     if (r->n + mas <= r->cap) return 0;
     size_t cap = r->cap ? r->cap : 16;
-    while (cap < r->n + mas) cap *= 2;
+    while (cap < r->n + mas) {
+        if (cap > SIZE_MAX / 2) return -1;
+        cap *= 2;
+    }
     RutaSegmento *s = (RutaSegmento *)realloc(r->segmentos, cap * sizeof *s);
     if (!s) return -1;
     r->segmentos = s;
@@ -761,7 +764,17 @@ static uint32_t cff_index(const uint8_t **p, const uint8_t *fin, const uint8_t *
     *tam = t;
     *p += cabecera;
     *datos = *p;
-    if (cff_offset(*offsets, t, cuenta) - 1 > (uint32_t)(fin - *p)) return 0;
+    {
+        // Los desplazamientos son crecientes y empiezan en 1; el último no
+        // puede pasar de la zona de datos.
+        uint32_t previo = 1;
+        for (uint32_t k = 0; k <= cuenta; k++) {
+            uint32_t v = cff_offset(*offsets, t, k);
+            if (v < previo) return 0;
+            previo = v;
+        }
+        if (previo - 1 > (uint32_t)(fin - *p)) return 0;
+    }
     return cuenta;
 }
 
@@ -1232,7 +1245,7 @@ static int cff_contorno(Fuente *f, int gid, Ruta *r) {
     memset(&t, 0, sizeof t);
     t.f = f;
     t.r = r;
-    return t2_ejecuta(t, p, fin);
+    return t2_ejecuta(&t, p, fin);
 }
 
 // ------------------------------------------------------------------ 14 estándar
@@ -1445,14 +1458,37 @@ static int ancho_helvetica(int u) {
         case 0x9E: return 500;   // ž
         case 0x9F: return 667;   // Ÿ
         case 0xA0: return 278;   // espacio duro
+        case 0xA1: return 333;   // exclamación invertida
+        case 0xA2: return 556;   // centavo
+        case 0xA3: return 556;   // libra
+        case 0xA4: return 556;   // moneda
+        case 0xA5: return 556;   // yen
         case 0xA6: return 260;   // barra partida
+        case 0xA7: return 556;   // sección
+        case 0xA8: return 333;   // diéresis
         case 0xA9: return 737;   // copyright
+        case 0xAA: return 370;   // ordinal femenino
+        case 0xAB: return 556;   // guillemet izquierdo
+        case 0xAC: return 584;   // negación
+        case 0xAD: return 333;   // guion
         case 0xAE: return 737;   // registrado
+        case 0xAF: return 333;   // macrón
         case 0xB0: return 400;   // grado
         case 0xB1: return 584;   // más-menos
+        case 0xB2: return 333;   // superíndice 2
+        case 0xB3: return 333;   // superíndice 3
+        case 0xB4: return 333;   // acento agudo
         case 0xB5: return 556;   // micro
         case 0xB6: return 537;   // párrafo
         case 0xB7: return 278;   // punto medio
+        case 0xB8: return 333;   // cedilla
+        case 0xB9: return 333;   // superíndice 1
+        case 0xBA: return 365;   // ordinal masculino
+        case 0xBB: return 556;   // guillemet derecho
+        case 0xBC: return 834;   // un cuarto
+        case 0xBD: return 834;   // un medio
+        case 0xBE: return 834;   // tres cuartos
+        case 0xBF: return 611;   // interrogación invertida
         case 0xD0: return 722;   // Ð
         case 0xD7: return 584;   // multiplicación
         case 0xD8: return 778;   // Ø
@@ -1502,21 +1538,37 @@ static int ancho_times(int u) {
         case 0x9E: return 444;
         case 0x9F: return 722;
         case 0xA0: return 250;
+        case 0xA1: return 333;
+        case 0xA2: return 500;
+        case 0xA3: return 500;
+        case 0xA4: return 500;
+        case 0xA5: return 500;
         case 0xA6: return 200;
+        case 0xA7: return 500;
+        case 0xA8: return 333;
         case 0xA9: return 760;
         case 0xAA: return 276;
+        case 0xAB: return 500;
+        case 0xAC: return 564;
+        case 0xAD: return 333;
         case 0xAE: return 760;
+        case 0xAF: return 333;
         case 0xB0: return 400;
+        case 0xB1: return 564;
         case 0xB2: return 300;
         case 0xB3: return 300;
+        case 0xB4: return 333;
         case 0xB5: return 500;
         case 0xB6: return 453;
         case 0xB7: return 250;
+        case 0xB8: return 333;
         case 0xB9: return 300;
         case 0xBA: return 310;
+        case 0xBB: return 500;
         case 0xBC: return 750;
         case 0xBD: return 750;
         case 0xBE: return 750;
+        case 0xBF: return 444;
         case 0xD0: return 722;
         case 0xD7: return 564;
         case 0xD8: return 722;
@@ -1716,6 +1768,7 @@ double fuente_avance(Fuente *f, int unicode) {
     if (!f) return 0;
     if (f->tipo == TIPO_TTF) {
         int gid = ttf_glifo_por_unicode(f, unicode);
+        if (gid <= 0) return 0;
         return f->upem > 0 ? (double)ttf_avance_gid(f, gid) / f->upem : 0;
     }
     int ancho = ancho_estandar(f->familia, unicode);

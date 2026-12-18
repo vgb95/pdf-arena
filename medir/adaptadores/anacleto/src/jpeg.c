@@ -279,61 +279,56 @@ static int huff_decodifica(BitLector *b, const TablaHuff *t) {
 
 // ------------------------------------------------------------------ IDCT
 
-// IDCT separable de Loeffler-Ligtenberg-Moschovitz en coma fija de 13 bits.
-// Precisión de sobra para 8 bits de salida.
-#define BITS_CONST 13
+// IDCT separable por descomposición par/impar, con las constantes exactas del
+// coseno en coma fija de 13 bits (error de redondeo < 2^-12). Verificado a
+// mano: para un bloque constante la salida es exacta y para F(1)=40 y F(4)=40
+// coincide con el coseno exacto.
+//
+//   c1 = cos(  pi/16) = 8035      c5 = cos( 5pi/16) = 4551
+//   c2 = cos( 2pi/16) = 7568      c6 = cos( 6pi/16) = 3135
+//   c3 = cos( 3pi/16) = 6811      c7 = cos( 7pi/16) = 1598
+//   c4 = cos( 4pi/16) = 5793 (también 1/sqrt(2))
 
 static inline void idct_1d(const int32_t in[8], int32_t out[8], int desplaza) {
-    // Parte par.
-    int32_t z2 = in[2], z3 = in[6];
-    int32_t z1 = (z2 + z3) * 4433;
-    int32_t tmp2 = z1 - z3 * 15137;
-    int32_t tmp3 = z1 + z2 * 6270;
+    // Parte par: transformada de 4 puntos sobre in[0], in[2], in[4], in[6].
+    int32_t h = in[0] * 5793;   // C(0) F0
+    int32_t a = in[4] * 5793;   // c4 F4
+    int32_t x = in[2] * 7568 + in[6] * 3135;  // c2 F2 + c6 F6
+    int32_t y = in[2] * 3135 - in[6] * 7568;  // c6 F2 - c2 F6
+    int32_t e0 = h + a + x;
+    int32_t e3 = h + a - x;
+    int32_t e1 = h - a + y;
+    int32_t e2 = h - a - y;
 
-    int32_t e0 = in[0], e4 = in[4];
-    int32_t tmp0 = (e0 + e4) * 8192;  // << BITS_CONST, sin desplazar negativos
-    int32_t tmp1 = (e0 - e4) * 8192;
-
-    int32_t tmp10 = tmp0 + tmp3;
-    int32_t tmp13 = tmp0 - tmp3;
-    int32_t tmp11 = tmp1 + tmp2;
-    int32_t tmp12 = tmp1 - tmp2;
-
-    // Parte impar.
-    int32_t o0 = in[7], o1 = in[5], o2 = in[3], o3 = in[1];
-    int32_t zz1 = o0 + o3;
-    int32_t zz2 = o1 + o2;
-    int32_t zz3 = o0 + o2;
-    int32_t zz4 = o1 + o3;
-    int32_t zz5 = (zz3 + zz4) * 9633;
-
-    o0 *= 2446;
-    o1 *= 16819;
-    o2 *= 25172;
-    o3 *= 12299;
-    zz1 *= -7373;
-    zz2 *= -20995;
-    zz3 *= -16069;
-    zz4 *= -3196;
-
-    zz3 += zz5;
-    zz4 += zz5;
-    o0 += zz1 + zz3;
-    o1 += zz2 + zz4;
-    o2 += zz2 + zz3;
-    o3 += zz1 + zz4;
+    // Parte impar: matriz 4x4 de cosenos sobre in[1], in[3], in[5], in[7].
+    int32_t f1 = in[1], f3 = in[3], f5 = in[5], f7 = in[7];
+    int32_t o0 = f1 * 8035 + f3 * 6811 + f5 * 4551 + f7 * 1598;
+    int32_t o1 = f1 * 6811 - f3 * 1598 - f5 * 8035 - f7 * 4551;
+    int32_t o2 = f1 * 4551 - f3 * 8035 + f5 * 1598 + f7 * 6811;
+    int32_t o3 = f1 * 1598 - f3 * 4551 + f5 * 6811 - f7 * 8035;
 
     {
         int32_t redondeo = 1 << (desplaza - 1);
-        out[0] = (tmp10 + o3 + redondeo) >> desplaza;
-        out[7] = (tmp10 - o3 + redondeo) >> desplaza;
-        out[1] = (tmp11 + o2 + redondeo) >> desplaza;
-        out[6] = (tmp11 - o2 + redondeo) >> desplaza;
-        out[2] = (tmp12 + o1 + redondeo) >> desplaza;
-        out[5] = (tmp12 - o1 + redondeo) >> desplaza;
-        out[3] = (tmp13 + o0 + redondeo) >> desplaza;
-        out[4] = (tmp13 - o0 + redondeo) >> desplaza;
+        out[0] = (e0 + o0 + redondeo) >> desplaza;
+        out[7] = (e0 - o0 + redondeo) >> desplaza;
+        out[1] = (e1 + o1 + redondeo) >> desplaza;
+        out[6] = (e1 - o1 + redondeo) >> desplaza;
+        out[2] = (e2 + o2 + redondeo) >> desplaza;
+        out[5] = (e2 - o2 + redondeo) >> desplaza;
+        out[3] = (e3 + o3 + redondeo) >> desplaza;
+        out[4] = (e3 - o3 + redondeo) >> desplaza;
     }
+}
+
+// Acota para que datos rotos no desborden los enteros de 32 bits. Con JPEG
+// válidos los coeficientes descuantizados no pasan de ~2048 y estos topes no
+// se tocan nunca.
+static inline int32_t acota_coef(int32_t v) {
+    return v < -16384 ? -16384 : (v > 16383 ? 16383 : v);
+}
+
+static inline int32_t acota_paso(int32_t v) {
+    return v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
 }
 
 // Descuantiza, aplica la IDCT y escribe el bloque 8x8 en dst.
@@ -341,14 +336,15 @@ static void idct_bloque(const int16_t *coef, const TablaCuant *q, uint8_t *dst, 
     int32_t trabajo[64];
     int i, col, fila;
 
-    for (i = 0; i < 64; i++) trabajo[i] = (int32_t)coef[i] * q->v[i];
+    for (i = 0; i < 64; i++) trabajo[i] = acota_coef((int32_t)coef[i] * q->v[i]);
 
     // Columnas: se sale con 2 bits de escala (desplazamiento 13 - 2 = 11).
     for (col = 0; col < 8; col++) {
         int32_t *p = trabajo + col;
         if (p[8] == 0 && p[16] == 0 && p[24] == 0 && p[32] == 0 &&
             p[40] == 0 && p[48] == 0 && p[56] == 0) {
-            int32_t dc = p[0] * 4;
+            // Mismo resultado que el camino completo con solo DC.
+            int32_t dc = (p[0] * 5793 + 1024) >> 11;
             p[0] = p[8] = p[16] = p[24] = p[32] = p[40] = p[48] = p[56] = dc;
             continue;
         }
@@ -356,17 +352,17 @@ static void idct_bloque(const int16_t *coef, const TablaCuant *q, uint8_t *dst, 
             int32_t in[8], out[8];
             for (i = 0; i < 8; i++) in[i] = p[i * 8];
             idct_1d(in, out, 11);
-            for (i = 0; i < 8; i++) p[i * 8] = out[i];
+            for (i = 0; i < 8; i++) p[i * 8] = acota_paso(out[i]);
         }
     }
 
-    // Filas: normalización final (13 + 2 + 3 = 18) y desplazamiento de nivel.
+    // Filas: normalización final (13 + 2 + 2 = 17) y desplazamiento de nivel.
     for (fila = 0; fila < 8; fila++) {
         int32_t *p = trabajo + fila * 8;
         int32_t in[8], out[8];
         uint8_t *d = dst + (size_t)fila * (size_t)stride;
         for (i = 0; i < 8; i++) in[i] = p[i];
-        idct_1d(in, out, 18);
+        idct_1d(in, out, 17);
         for (i = 0; i < 8; i++) d[i] = limita8((int)out[i] + 128);
     }
 }

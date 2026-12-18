@@ -310,7 +310,10 @@ ColorEspacio *color_indexado(ColorEspacio *base, int hival, const uint8_t *consu
     ColorEspacio *cs;
     size_t total;
     if (hival < 0) hival = 0;
-    if (hival > 255) hival = 255;  // ISO 32000-1: hival no pasa de 255
+    // Límite práctico de memoria: la consulta ocupa (hival + 1) * n_base
+    // bytes. La tabla rápida de 8 bits solo cubre los índices 0..255; el
+    // camino general atiende el resto.
+    if (hival > 65535) hival = 65535;
     cs = nuevo_espacio(CE_INDEXADO, 1);
     if (!cs) {
         color_espacio_libre(base);
@@ -492,7 +495,6 @@ static const uint8_t *obj_bytes(const PdfObj *o, size_t *n) {
     const uint8_t *datos;
     if (n) *n = 0;
     if (!o) return NULL;
-    o = pdf_resolver(d, o);
     if (pdf_tipo(o) == PDF_CADENA) datos = pdf_cadena(o, &largo);
     else if (pdf_tipo(o) == PDF_STREAM) datos = pdf_stream(o, &largo);
     else return NULL;
@@ -742,7 +744,7 @@ static int tinte_funcion(void *ctx, int n_in, const float *in, int n_out, float 
 static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad) {
     const PdfObj *familia;
     const char *nom;
-    if (!obj || profundidad > 8) return NULL;
+    if (!d || !obj || profundidad > 8) return NULL;
     obj = pdf_resolver(d, obj);
     if (!obj) return NULL;
     if (obj_nombre_p(obj)) {
@@ -835,7 +837,7 @@ static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad) 
 Transferencia *transferencia_pdf(PdfDoc *d, const PdfObj *decode, int n) {
     Transferencia *t;
     int i;
-    if (!decode || n <= 0) return NULL;
+    if (!d || !decode || n <= 0) return NULL;
     decode = pdf_resolver(d, decode);
     if (!obj_array_p(decode)) return NULL;
     t = calloc(1, sizeof *t);

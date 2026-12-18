@@ -149,8 +149,8 @@ void trans_fusion_color(ModoFusion modo, const float fondo[3], const float fuent
 // máscara y sin grupo aislado.
 Transparencia trans_estado(void);
 
-// Luminancia de un color de 8 bits: 0.3 R + 0.59 G + 0.11 B (77/150/29 en
-// enteros).
+// Luminancia de un color de 8 bits: 0.3 R + 0.59 G + 0.11 B (77/150/28 sobre
+// 255 en enteros).
 uint8_t trans_luminancia(uint8_t r, uint8_t g, uint8_t b);
 
 // ------------------------------------------------------------------ máscaras y opacidad

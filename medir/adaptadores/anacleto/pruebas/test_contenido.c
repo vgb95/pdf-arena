@@ -94,8 +94,9 @@ static void cb_texto(void *ctx, const Texto *texto, const Clip *clip) {
     g->ultimo_tamano = texto->tamano;
     g->ultima_matriz = texto->matriz;
     g->ultimo_modo_render = texto->modo_render;
-    g->ultimo_texto_n =
-        texto->n < sizeof g->ultimo_texto ? texto->n : sizeof g->ultimo_texto;
+    g->ultimo_texto_n = texto->n < sizeof g->ultimo_texto - 1
+                            ? texto->n
+                            : sizeof g->ultimo_texto - 1;
     memcpy(g->ultimo_texto, texto->cadena, g->ultimo_texto_n);
     g->ultimo_texto[g->ultimo_texto_n] = 0;
     if (g->n_textos < 8) g->textos[g->n_textos++] = texto->matriz;
@@ -156,10 +157,13 @@ static int ejecuta_datos(Grabador *g, const uint8_t *datos, size_t n,
     return (int)contenido_ejecutar_bytes(NULL, datos, n, NULL, &d, g, ajustes);
 }
 
+static int fallos_totales;
+
 static void comprueba(Grabador *g, int condicion, const char *nombre) {
     if (!condicion) {
         printf("FALLO: %s\n", nombre);
         g->fallos++;
+        fallos_totales++;
     }
 }
 
@@ -371,8 +375,6 @@ int main(void) {
     prueba_comentarios();
     prueba_limite();
     prueba_vacia();
-    // Cada prueba cuenta sus fallos en su propio grabador; se repiten aquí las
-    // que no pueden fallar sin avisar.
-    printf("pruebas de contenido terminadas\n");
-    return 0;
+    printf("pruebas de contenido: %d fallos\n", fallos_totales);
+    return fallos_totales ? 1 : 0;
 }

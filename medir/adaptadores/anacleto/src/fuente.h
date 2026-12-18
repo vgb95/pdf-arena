@@ -38,6 +38,8 @@ typedef struct {
     size_t n, cap;
 } Ruta;
 
+// Las funciones de salida inicializan la ruta: el llamante debe liberarla con
+// ruta_libre y no reutilizarla sin liberarla antes.
 void ruta_inicia(Ruta *r);
 void ruta_libre(Ruta *r);
 int ruta_mover(Ruta *r, Punto p);
@@ -73,8 +75,8 @@ void fuente_libre(Fuente *f);
 double fuente_avance(Fuente *f, int unicode);
 
 // Contorno del glifo en coordenadas de glifo normalizadas: 1.0 = em, y hacia
-// arriba. Devuelve 1 si hay contorno, 0 si el glifo no existe y -1 si falta
-// memoria. `caja` puede ser NULL.
+// arriba. Devuelve 1 si hay contorno, 0 si el glifo no existe o no tiene trazo
+// (un espacio) y -1 si falta memoria. `caja` puede ser NULL.
 int fuente_glifo(Fuente *f, int unicode, Ruta *salida, Rect *caja);
 
 // Igual, pero escalado a `tam` puntos y con las curvas aplanadas con una
@@ -83,7 +85,7 @@ int fuente_glifo(Fuente *f, int unicode, Ruta *salida, Rect *caja);
 int fuente_glifo_tam(Fuente *f, int unicode, double tam, Ruta *salida, Rect *caja);
 
 // Área de tinta aproximada del glifo a tamaño `tam` (puntos²). Para un glifo
-// menor que un píxel sirve de cobertura: área / (tam² · caja).
+// menor que un píxel sirve de cobertura: área / (tam² · ancho · alto de la caja).
 double fuente_area_tinta(Fuente *f, int unicode, double tam);
 
 // Métricas verticales en em (ascendente > 0, descendente < 0).

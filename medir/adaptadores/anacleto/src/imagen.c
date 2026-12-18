@@ -1205,16 +1205,38 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
             break;
         }
         fila_a_rgb(f, lf.fila, f->ancho, fila_rgb, fila_alfa, como_alfa, paleta_rgb);
-        for (int64_t tx = 0; tx < ancho_dst; tx++) {
-            uint64_t *a = acc + tx * 4;
-            for (int64_t x = x0[tx]; x < x1[tx]; x++) {
-                const uint8_t *p = fila_rgb + x * 3;
-                a[0] += p[0];
-                a[1] += p[1];
-                a[2] += p[2];
-                a[3] += fila_alfa[x];
+        if (alfa) {
+            for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                uint64_t *a = acc + tx * 4;
+                uint64_t sr = 0, sg = 0, sb = 0, sa = 0;
+                for (int64_t x = x0[tx]; x < x1[tx]; x++) {
+                    const uint8_t *p = fila_rgb + x * 3;
+                    sr += p[0];
+                    sg += p[1];
+                    sb += p[2];
+                    sa += fila_alfa[x];
+                }
+                a[0] += sr;
+                a[1] += sg;
+                a[2] += sb;
+                a[3] += sa;
+                ncelda[tx] += (uint64_t)(x1[tx] - x0[tx]);
             }
-            ncelda[tx] += (uint64_t)(x1[tx] - x0[tx]);
+        } else {
+            for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                uint64_t *a = acc + tx * 4;
+                uint64_t sr = 0, sg = 0, sb = 0;
+                for (int64_t x = x0[tx]; x < x1[tx]; x++) {
+                    const uint8_t *p = fila_rgb + x * 3;
+                    sr += p[0];
+                    sg += p[1];
+                    sb += p[2];
+                }
+                a[0] += sr;
+                a[1] += sg;
+                a[2] += sb;
+                ncelda[tx] += (uint64_t)(x1[tx] - x0[tx]);
+            }
         }
     }
     if (res == A_OK && fila_dst >= 0 &&
@@ -1370,7 +1392,10 @@ static void bilineal(const ImagenReducida *im, double sx, double sy, uint8_t *rg
 
 AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, Rect clip) {
     if (!im || !im->rgb || im->ancho < 1 || im->alto < 1) return A_ERR_FORMATO;
-    if (!l || !l->datos || l->ancho < 1 || l->alto < 1) return A_ERR_FORMATO;
+    if (!l) return A_ERR_FORMATO;
+    int destino_ancho = lienzo_ancho(l);
+    int destino_alto = lienzo_alto(l);
+    if (destino_ancho < 1 || destino_alto < 1) return A_ERR_FORMATO;
     Matriz inv;
     if (!matriz_inversa(m, &inv)) return A_OK;  // transformación degenerada: nada que dibujar
 
@@ -1383,17 +1408,23 @@ AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, R
         if (i == 0 || q.y < y0) y0 = q.y;
         if (i == 0 || q.y > y1) y1 = q.y;
     }
-    if (rect_vacio_p(clip)) clip = (Rect){0, 0, l->ancho, l->alto};
+    if (rect_vacio_p(clip)) clip = (Rect){0, 0, destino_ancho, destino_alto};
     Rect recorte = rect_interseca(rect_interseca((Rect){x0, y0, x1, y1}, clip),
-                                  (Rect){0, 0, l->ancho, l->alto});
+                                  (Rect){0, 0, destino_ancho, destino_alto});
     if (rect_vacio_p(recorte)) return A_OK;
 
     int px0 = (int)floor(recorte.x0), py0 = (int)floor(recorte.y0);
     int px1 = (int)ceil(recorte.x1), py1 = (int)ceil(recorte.y1);
     if (px0 < 0) px0 = 0;
     if (py0 < 0) py0 = 0;
-    if (px1 > l->ancho) px1 = l->ancho;
-    if (py1 > l->alto) py1 = l->alto;
+    if (px1 > destino_ancho) px1 = destino_ancho;
+    if (py1 > destino_alto) py1 = destino_alto;
+
+    LienzoFormato formato = lienzo_formato(l);
+    int paso = lienzo_paso(l);
+    uint8_t *datos8 = formato == LIENZO_U8 ? lienzo_datos(l) : NULL;
+    float *datosf = formato == LIENZO_F32 ? lienzo_datos_float(l) : NULL;
+    if (!datos8 && !datosf) return A_ERR_FORMATO;
 
     for (int py = py0; py < py1; py++) {
         for (int px = px0; px < px1; px++) {
@@ -1405,15 +1436,26 @@ AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, R
             int a;
             bilineal(im, sx, sy, src, &a);
             if (a <= 0) continue;
-            uint8_t *dst = l->datos + ((size_t)py * (size_t)l->ancho + (size_t)px) * 3;
-            if (a >= 255) {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
+            // Composición "over" con alfa premultiplicado, como el lienzo.
+            unsigned sa = (unsigned)a;
+            unsigned sr = ((unsigned)src[0] * sa + 127u) / 255u;
+            unsigned sg = ((unsigned)src[1] * sa + 127u) / 255u;
+            unsigned sb = ((unsigned)src[2] * sa + 127u) / 255u;
+            if (datos8) {
+                uint8_t *d = datos8 + (size_t)py * (size_t)paso + (size_t)px * 4;
+                unsigned inv = 255u - sa;
+                d[0] = (uint8_t)(sr + (d[0] * inv + 127u) / 255u);
+                d[1] = (uint8_t)(sg + (d[1] * inv + 127u) / 255u);
+                d[2] = (uint8_t)(sb + (d[2] * inv + 127u) / 255u);
+                d[3] = (uint8_t)(sa + (d[3] * inv + 127u) / 255u);
             } else {
-                dst[0] = (uint8_t)((src[0] * a + dst[0] * (255 - a) + 127) / 255);
-                dst[1] = (uint8_t)((src[1] * a + dst[1] * (255 - a) + 127) / 255);
-                dst[2] = (uint8_t)((src[2] * a + dst[2] * (255 - a) + 127) / 255);
+                float *d = datosf + (size_t)py * (size_t)(paso / 4) + (size_t)px * 4;
+                float fa = (float)sa / 255.0f;
+                float invf = 1.0f - fa;
+                d[0] = (float)sr / 255.0f + d[0] * invf;
+                d[1] = (float)sg / 255.0f + d[1] * invf;
+                d[2] = (float)sb / 255.0f + d[2] * invf;
+                d[3] = fa + d[3] * invf;
             }
         }
     }

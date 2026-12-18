@@ -1047,6 +1047,9 @@ static void clip_apunta(Interprete *it, const Ruta *r, int regla) {
         memcpy(seg, r->seg, r->n * sizeof(Segmento));
         c->seg = seg;
         c->cap = r->n;
+    } else {
+        c->seg = NULL;
+        c->cap = 0;
     }
     clip_registra(it, c, regla);
 }
@@ -1131,6 +1134,10 @@ static void camino_curva(Interprete *it, double x1, double y1, double x2, double
 
 static void camino_cerrar(Interprete *it) {
     if (it->camino.n == 0) return;
+    if (it->camino.seg[it->camino.n - 1].tipo == SEG_CERRAR) {
+        it->actual = it->inicio;
+        return;
+    }
     Segmento *s = camino_reserva(it);
     if (!s) return;
     Punto p = matriz_aplica(it->estado.ctm, it->inicio);
@@ -1269,6 +1276,8 @@ static void traslada_texto(Estado *e, double tx, double ty) {
 }
 
 static void mostrar(Interprete *it, const unsigned char *s, size_t n) {
+    // Los modos de recorte de texto (Tr 4 a 7) se avisan al dispositivo con el
+    // modo, pero no se acumulan en el clip del intérprete.
     Estado *e = &it->estado;
     if (n == 0) return;
     if (it->disp->texto) {
@@ -1396,6 +1405,9 @@ static void aplica_extgstate(Interprete *it, PdfObj *eg) {
     }
     o = dget(it, eg, "SMask");
     if (o && pdf_tipo(o) == PDF_DICT) {
+        // La máscara abre y cierra un grupo propio (ver reconciliar_mascara).
+        // El /BM del ExtGState no viaja en las operaciones sueltas: los modos
+        // de fusión llegan al dispositivo en grupo_inicio.
         e->smask = o;
         const char *s = nombre_de(dget(it, o, "S"));
         e->smask_lum = !s || strcmp(s, "Alpha") != 0;
@@ -1433,6 +1445,8 @@ static void op_color(Interprete *it, int trazo) {
     const Espacio *esp = trazo ? &e->esp_trazo : &e->esp_relleno;
     int nc = esp->componentes;
     if (nc <= 0) {
+        // Espacio /Pattern: el operando es el nombre del patrón y el color no
+        // cambia; los patrones no se pintan en este módulo.
         if (it->n_pila >= 1) it->n_pila--;
         return;
     }
@@ -1531,7 +1545,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     Estado *e = &it->estado;
     e->ctm = matriz_mul(matriz_de(dget(it, xo, "Matrix")), e->ctm);
 
-    Rect caja;
+    Rect caja = {0, 0, 0, 0};
     int hay_caja = rect_de(dget(it, xo, "BBox"), &caja);
     if (hay_caja) {
         Ruta ru;
@@ -1818,7 +1832,7 @@ static void ejecuta(Interprete *it, const Token *t) {
         op_cs(it, 1);
         break;
     case CLAVE2('s', 'c'):
-    case CLAVE2('s', 'n'):
+    case CLAVE3('s', 'c', 'n'):
         op_color(it, 0);
         break;
     case CLAVE2('S', 'C'):
@@ -2181,6 +2195,9 @@ static void termina(Interprete *it) {
 
 AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
                            const Dispositivo *dispositivo, void *ctx) {
+    // No se aplican aquí la rotación ni el /UserUnit de la página: las
+    // coordenadas salen en el espacio de usuario del PDF y el dispositivo
+    // decide la orientación y la escala final.
     if (!pagina) return A_ERR_PAGINA;
     if (!dispositivo) return A_ERR_FORMATO;
     Interprete it;

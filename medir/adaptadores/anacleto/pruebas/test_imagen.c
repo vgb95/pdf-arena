@@ -147,6 +147,93 @@ static size_t zlib_fijo(const uint8_t *texto, size_t n, uint8_t *salida) {
     return k;
 }
 
+// ------------------------------------------------------------------ lienzo falso
+//
+// Cada prueba se enlaza sola con su módulo, así que el rasterizador no está:
+// se completa el tipo opaco de raster.h y se imitan las funciones que usa el
+// dibujo, con la misma semántica (RGBA premultiplicado, paso en bytes).
+
+struct Lienzo {
+    int ancho, alto, paso;
+    LienzoFormato formato;
+    void *datos;
+};
+
+static Lienzo *crear_lienzo(int ancho, int alto, LienzoFormato formato) {
+    if (ancho <= 0 || alto <= 0) return NULL;
+    Lienzo *l = a_calloc(1, sizeof *l);
+    if (!l) return NULL;
+    l->ancho = ancho;
+    l->alto = alto;
+    l->formato = formato;
+    l->paso = ancho * (formato == LIENZO_U8 ? 4 : 16);
+    l->datos = a_calloc((size_t)l->paso, (size_t)alto);
+    if (!l->datos) {
+        free(l);
+        return NULL;
+    }
+    return l;
+}
+
+Lienzo *lienzo_nuevo(int ancho, int alto) { return crear_lienzo(ancho, alto, LIENZO_U8); }
+
+Lienzo *lienzo_nuevo_float(int ancho, int alto) { return crear_lienzo(ancho, alto, LIENZO_F32); }
+
+void lienzo_libre(Lienzo *l) {
+    if (!l) return;
+    free(l->datos);
+    free(l);
+}
+
+void lienzo_borrar(Lienzo *l) {
+    if (l) memset(l->datos, 0, (size_t)l->paso * (size_t)l->alto);
+}
+
+int lienzo_ancho(const Lienzo *l) { return l ? l->ancho : 0; }
+int lienzo_alto(const Lienzo *l) { return l ? l->alto : 0; }
+int lienzo_paso(const Lienzo *l) { return l ? l->paso : 0; }
+LienzoFormato lienzo_formato(const Lienzo *l) { return l ? l->formato : LIENZO_U8; }
+uint8_t *lienzo_datos(Lienzo *l) { return l ? (uint8_t *)l->datos : NULL; }
+float *lienzo_datos_float(Lienzo *l) { return l ? (float *)l->datos : NULL; }
+
+// Igual que el rasterizador: compone sobre blanco.
+void lienzo_a_rgb(const Lienzo *l, uint8_t *destino) {
+    if (!l || !destino) return;
+    for (int y = 0; y < l->alto; y++) {
+        if (l->formato == LIENZO_U8) {
+            const uint8_t *f = (const uint8_t *)l->datos + (size_t)y * (size_t)l->paso;
+            for (int x = 0; x < l->ancho; x++) {
+                int a = f[4 * x + 3];
+                int r = f[4 * x] + 255 - a;
+                int g = f[4 * x + 1] + 255 - a;
+                int b = f[4 * x + 2] + 255 - a;
+                destino[0] = (uint8_t)(r > 255 ? 255 : r);
+                destino[1] = (uint8_t)(g > 255 ? 255 : g);
+                destino[2] = (uint8_t)(b > 255 ? 255 : b);
+                destino += 3;
+            }
+        } else {
+            const float *f = (const float *)l->datos + (size_t)y * (size_t)(l->paso / 4);
+            for (int x = 0; x < l->ancho; x++) {
+                float a = f[4 * x + 3];
+                float r = (f[4 * x] + 1.0f - a) * 255.0f;
+                float g = (f[4 * x + 1] + 1.0f - a) * 255.0f;
+                float b = (f[4 * x + 2] + 1.0f - a) * 255.0f;
+                if (r < 0) r = 0;
+                if (r > 255) r = 255;
+                if (g < 0) g = 0;
+                if (g > 255) g = 255;
+                if (b < 0) b = 0;
+                if (b > 255) b = 255;
+                destino[0] = (uint8_t)(r + 0.5f);
+                destino[1] = (uint8_t)(g + 0.5f);
+                destino[2] = (uint8_t)(b + 0.5f);
+                destino += 3;
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ pruebas
 
 static void prueba_gris(void) {
@@ -395,16 +482,20 @@ static void prueba_predictor_png(void) {
 }
 
 static void prueba_predictor_tiff(void) {
-    // 3x1 en RGB con predictor TIFF (2): diferencia horizontal por componente.
-    static const uint8_t datos[3] = {10, 20, 30};
-    FuenteImagen f = fuente(3, 1, 8, IM_ESPACIO_RGB, 3, datos, 3);
+    // 2x1 en RGB con predictor TIFF (2): diferencia horizontal por componente.
+    // La fila codificada {10,20,30, 5,5,5} se convierte en {10,20,30, 15,25,35}.
+    static const uint8_t datos[6] = {10, 20, 30, 5, 5, 5};
+    FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_RGB, 3, datos, 6);
     f.predictor = 2;
     ImagenReducida im;
-    COMPROBAR(imagen_decodificar(&f, 3, 1, &im) == A_OK);
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
     if (im.rgb) {
         COMPROBAR_IGUAL(im.rgb[0], 10);
-        COMPROBAR_IGUAL(im.rgb[1], 30);
-        COMPROBAR_IGUAL(im.rgb[2], 60);
+        COMPROBAR_IGUAL(im.rgb[1], 20);
+        COMPROBAR_IGUAL(im.rgb[2], 30);
+        COMPROBAR_IGUAL(im.rgb[3], 15);
+        COMPROBAR_IGUAL(im.rgb[4], 25);
+        COMPROBAR_IGUAL(im.rgb[5], 35);
     }
     imagen_reducida_liberar(&im);
 }
@@ -499,32 +590,52 @@ static void prueba_flate(void) {
 static void prueba_dibujo(void) {
     uint8_t cuadro[12] = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
     ImagenReducida im = {2, 2, cuadro, NULL};
-    uint8_t lienzo[4 * 4 * 3];
-    memset(lienzo, 0, sizeof lienzo);
-    Lienzo l = {4, 4, lienzo};
+    Lienzo *l = lienzo_nuevo(4, 4);
+    COMPROBAR(l != NULL);
+    if (!l) return;
     Matriz m = {4, 0, 0, -4, 0, 4};  // el cuadrado unidad ocupa 4x4, y hacia abajo
+    uint8_t rgb[4 * 4 * 3];
 
-    COMPROBAR(imagen_dibujar_reducida(&im, &l, m, rect_vacio()) == A_OK);
-    COMPROBAR_IGUAL(lienzo[0], 255);  // arriba a la izquierda: rojo
-    COMPROBAR_IGUAL(lienzo[1], 0);
-    COMPROBAR_IGUAL(lienzo[2], 0);
-    COMPROBAR_IGUAL(lienzo[3 * 3 + 1], 255);          // arriba a la derecha: verde
-    COMPROBAR_IGUAL(lienzo[(3 * 4) * 3 + 2], 255);    // abajo a la izquierda: azul
-    COMPROBAR_IGUAL(lienzo[(3 * 4 + 3) * 3 + 0], 255);  // abajo a la derecha: blanco
+    COMPROBAR(imagen_dibujar_reducida(&im, l, m, rect_vacio()) == A_OK);
+    lienzo_a_rgb(l, rgb);
+    COMPROBAR_IGUAL(rgb[0], 255);  // arriba a la izquierda: rojo
+    COMPROBAR_IGUAL(rgb[1], 0);
+    COMPROBAR_IGUAL(rgb[2], 0);
+    COMPROBAR_IGUAL(rgb[3 * 3 + 1], 255);              // arriba a la derecha: verde
+    COMPROBAR_IGUAL(rgb[(3 * 4) * 3 + 2], 255);        // abajo a la izquierda: azul
+    COMPROBAR_IGUAL(rgb[(3 * 4 + 3) * 3], 255);        // abajo a la derecha: blanco
 
     // Con recorte no se toca lo que cae fuera.
-    memset(lienzo, 0, sizeof lienzo);
-    COMPROBAR(imagen_dibujar_reducida(&im, &l, m, (Rect){2, 2, 4, 4}) == A_OK);
-    COMPROBAR_IGUAL(lienzo[0], 0);
-    COMPROBAR_IGUAL(lienzo[(3 * 4 + 3) * 3 + 0], 255);
+    lienzo_borrar(l);
+    COMPROBAR(imagen_dibujar_reducida(&im, l, m, (Rect){2, 2, 4, 4}) == A_OK);
+    COMPROBAR_IGUAL(lienzo_datos(l)[0], 0);
+    lienzo_a_rgb(l, rgb);
+    COMPROBAR_IGUAL(rgb[(3 * 4 + 3) * 3], 255);
+
+    // Lienzo en coma flotante: alfa premultiplicado.
+    Lienzo *lf = lienzo_nuevo_float(4, 4);
+    COMPROBAR(lf != NULL);
+    if (lf) {
+        COMPROBAR(imagen_dibujar_reducida(&im, lf, m, rect_vacio()) == A_OK);
+        float *datosf = lienzo_datos_float(lf);
+        if (datosf) {
+            COMPROBAR(datosf[0] > 0.99f);  // rojo opaco en la esquina
+            COMPROBAR(datosf[3] > 0.99f);  // alfa
+        } else {
+            COMPROBAR(datosf != NULL);
+        }
+        lienzo_libre(lf);
+    }
 
     // Y a través del puente pdf_imagen_fuente.
     static const uint8_t rgb4[12] = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
     FuenteImagen f = fuente(2, 2, 8, IM_ESPACIO_RGB, 3, rgb4, 12);
-    memset(lienzo, 0, sizeof lienzo);
-    COMPROBAR(imagen_dibujar(NULL, (const PdfObj *)&f, &l, m, rect_vacio()) == A_OK);
-    COMPROBAR_IGUAL(lienzo[0], 255);
-    COMPROBAR_IGUAL(lienzo[(3 * 4 + 3) * 3 + 0], 255);
+    lienzo_borrar(l);
+    COMPROBAR(imagen_dibujar(NULL, (const PdfObj *)&f, l, m, rect_vacio()) == A_OK);
+    lienzo_a_rgb(l, rgb);
+    COMPROBAR_IGUAL(rgb[0], 255);
+    COMPROBAR_IGUAL(rgb[(3 * 4 + 3) * 3], 255);
+    lienzo_libre(l);
 }
 
 static void prueba_medir(void) {

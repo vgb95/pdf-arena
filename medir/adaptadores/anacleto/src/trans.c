@@ -511,8 +511,10 @@ void lienzof_a_8(const LienzoF *origen, Lienzo *destino) {
 // ------------------------------------------------------------------ opacidad y máscaras
 
 uint8_t trans_luminancia(uint8_t r, uint8_t g, uint8_t b) {
-    return (uint8_t)(((unsigned)r * 77u + (unsigned)g * 150u + (unsigned)b * 29u +
-                      128u) >> 8);
+    // Pesos de la especificación (0.3, 0.59 y 0.11) sobre 255:
+    // 77 + 150 + 28 = 255, así un gris se queda igual.
+    return (uint8_t)(((unsigned)r * 77u + (unsigned)g * 150u + (unsigned)b * 28u +
+                      127u) / 255u);
 }
 
 void trans_opacidad(Lienzo *l, float alfa) {

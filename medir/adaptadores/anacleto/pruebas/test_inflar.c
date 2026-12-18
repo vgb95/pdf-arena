@@ -1,0 +1,441 @@
+// Pruebas del inflador de Anacleto.
+//
+// Se compilan y ejecutan con:
+//   cc -std=c11 -Wall -Wextra -O2 -I include -I src pruebas/test_inflar.c src/inflar.c -pthread -o prueba_inflar
+//   ./prueba_inflar
+//
+// Los vectores "conocidos" van como cadenas de bits comentadas: el primer
+// carácter es el primer bit del stream y se empaqueta en el bit 0 de cada byte.
+// El stream grande lo genera un compresor de prueba propio (bloques fijos con
+// copias LZ77 y bloques almacenados) para comparar la versión secuencial con la
+// paralela.
+
+#include "inflar.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fallos;
+
+#define COMPROBAR(cond, ...)                            \
+    do {                                                \
+        if (!(cond)) {                                  \
+            fallos++;                                   \
+            printf("FALLO %s:%d: ", __FILE__, __LINE__); \
+            printf(__VA_ARGS__);                        \
+            printf("\n");                               \
+        }                                               \
+    } while (0)
+
+// ------------------------------------------------------------------ utilidades
+
+// Empaqueta una cadena de bits en bytes; devuelve el número de bytes.
+static size_t empaquetar(const char *bits, uint8_t *dst) {
+    size_t n = strlen(bits), i;
+    memset(dst, 0, (n + 7) / 8);
+    for (i = 0; i < n; i++)
+        if (bits[i] == '1') dst[i / 8] |= (uint8_t)(1u << (i % 8));
+    return (n + 7) / 8;
+}
+
+static uint32_t adler(const uint8_t *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        a = (a + p[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+// ------------------------------------------------------------------ vectores conocidos
+
+// Bloque almacenado: BFINAL=1, BTYPE=00, LEN=5, NLEN=~5, "Hola\n".
+static const uint8_t VEC_ALMACENADO[] = {0x01, 0x05, 0x00, 0xfa, 0xff, 'H', 'o', 'l', 'a', '\n'};
+
+// Bloque fijo: BFINAL=1, BTYPE=01, literal 'A' (01110001), fin de bloque (7 ceros).
+static const char VEC_FIJO_A[] = "1" "10" "01110001" "0000000";
+
+// Bloque fijo: 'A' y una copia de 5 bytes a distancia 1 (AAAAA), fin de bloque.
+static const char VEC_FIJO_AAAAAA[] = "1" "10" "01110001" "0000011" "00000" "0000000";
+
+// Bloque fijo con una distancia imposible: 'A' y copia de 3 a distancia 2.
+static const char VEC_FIJO_DIST_MALA[] = "1" "10" "01110001" "0000001" "00001" "0000000";
+
+// Bloque dinámico: HLIT=257, HDIST=1 y tabla de longitudes {18:1, 0:2, 1:2}.
+// Longitudes: 'A'=1 y fin de bloque=1 (las demás, 0). Datos: 'A' y fin de bloque.
+static const char VEC_DINAMICO_A[] =
+    "1" "01" "00000" "00000" "0111"
+    "000" "000" "100" "010" "000" "000" "000" "000" "000"
+    "000" "000" "000" "000" "000" "000" "000" "000" "010"
+    "0" "0110110"  // 18: 65 ceros
+    "11"           //  1: longitud de 'A'
+    "0" "1111111"  // 18: 138 ceros
+    "0" "1001010"  // 18: 52 ceros
+    "11"           //  1: longitud del fin de bloque
+    "10"           //  0: longitud sobrante del alfabeto de distancias
+    "0" "1";       // datos: 'A' y fin de bloque
+
+// Envoltorio zlib del bloque fijo anterior: cabecera 0x78 0x01 y adler de "A".
+static const uint8_t VEC_ZLIB_A[] = {0x78, 0x01, 0x73, 0x04, 0x00, 0x00, 0x42, 0x00, 0x42};
+
+// ------------------------------------------------------------------ pruebas
+
+static void prueba_vectores(void) {
+    uint8_t sal[64];
+    uint8_t bits[64];
+    size_t nb;
+    ptrdiff_t r;
+
+    r = inflar(VEC_ALMACENADO, sizeof VEC_ALMACENADO, sal, sizeof sal, 1);
+    COMPROBAR(r == 5 && memcmp(sal, "Hola\n", 5) == 0, "almacenado: %td", r);
+
+    nb = empaquetar(VEC_FIJO_A, bits);
+    r = inflar(bits, nb, sal, sizeof sal, 1);
+    COMPROBAR(r == 1 && sal[0] == 'A', "fijo literal: %td", r);
+
+    nb = empaquetar(VEC_FIJO_AAAAAA, bits);
+    r = inflar(bits, nb, sal, sizeof sal, 1);
+    COMPROBAR(r == 6 && memcmp(sal, "AAAAAA", 6) == 0, "fijo con copia: %td", r);
+
+    nb = empaquetar(VEC_DINAMICO_A, bits);
+    r = inflar(bits, nb, sal, sizeof sal, 1);
+    COMPROBAR(r == 1 && sal[0] == 'A', "dinámico: %td", r);
+
+    r = inflar(VEC_ZLIB_A, sizeof VEC_ZLIB_A, sal, sizeof sal, 0);
+    COMPROBAR(r == 1 && sal[0] == 'A', "zlib: %td", r);
+
+    // Stream pequeño por el camino paralelo: delega en el secuencial.
+    nb = empaquetar(VEC_FIJO_A, bits);
+    r = inflar_paralelo(bits, nb, sal, sizeof sal, 1, 8);
+    COMPROBAR(r == 1 && sal[0] == 'A', "paralelo pequeño: %td", r);
+}
+
+static void prueba_errores(void) {
+    uint8_t sal[64];
+    uint8_t env[16];
+    uint8_t bits[64];
+    size_t nb;
+
+    memcpy(env, VEC_ZLIB_A, sizeof VEC_ZLIB_A);
+    env[8] ^= 1;  // adler corrupto
+    COMPROBAR(inflar(env, sizeof VEC_ZLIB_A, sal, sizeof sal, 0) == -1, "adler corrupto");
+    env[8] ^= 1;
+    COMPROBAR(inflar(env, sizeof VEC_ZLIB_A - 1, sal, sizeof sal, 0) == -1, "truncado");
+    env[0] = 0x79;
+    COMPROBAR(inflar(env, sizeof VEC_ZLIB_A, sal, sizeof sal, 0) == -1, "CM inválido");
+    env[0] = 0x78;
+    env[1] = 0x20;  // FDICT
+    COMPROBAR(inflar(env, sizeof VEC_ZLIB_A, sal, sizeof sal, 0) == -1, "FDICT");
+
+    COMPROBAR(inflar(VEC_ALMACENADO, sizeof VEC_ALMACENADO, sal, 4, 1) == -1, "capacidad corta");
+
+    // LEN y NLEN no se complementan.
+    {
+        static const uint8_t malo[] = {0x01, 0x05, 0x00, 0x00, 0x00, 'H', 'o', 'l', 'a', '\n'};
+        COMPROBAR(inflar(malo, sizeof malo, sal, sizeof sal, 1) == -1, "LEN/NLEN");
+    }
+
+    // Distancia mayor que lo ya producido.
+    nb = empaquetar(VEC_FIJO_DIST_MALA, bits);
+    COMPROBAR(inflar(bits, nb, sal, sizeof sal, 1) == -1, "distancia imposible");
+
+    // Bloque fijo truncado.
+    nb = empaquetar(VEC_FIJO_A, bits);
+    COMPROBAR(inflar(bits, nb - 1, sal, sizeof sal, 1) == -1, "fijo truncado");
+}
+
+// ------------------------------------------------------------------ compresor de prueba
+
+typedef struct {
+    uint8_t *dst;
+    size_t n, cap;
+    uint64_t bits;
+    int nbits;
+    int desbordado;
+} Escritor;
+
+static void esc_bits(Escritor *e, uint32_t v, int n) {
+    e->bits |= (uint64_t)v << e->nbits;
+    e->nbits += n;
+    while (e->nbits >= 8) {
+        if (e->n < e->cap) e->dst[e->n++] = (uint8_t)e->bits;
+        else e->desbordado = 1;
+        e->bits >>= 8;
+        e->nbits -= 8;
+    }
+}
+
+// Código Huffman MSB-first.
+static void esc_huff(Escritor *e, uint32_t codigo, int n) {
+    int i;
+    for (i = n - 1; i >= 0; i--) esc_bits(e, (codigo >> i) & 1u, 1);
+}
+
+static void esc_cerrar(Escritor *e) {
+    if (e->nbits) {
+        if (e->n < e->cap) e->dst[e->n++] = (uint8_t)e->bits;
+        else e->desbordado = 1;
+        e->bits = 0;
+        e->nbits = 0;
+    }
+}
+
+static void esc_literal_fijo(Escritor *e, unsigned s) {
+    if (s < 144) esc_huff(e, 0x30 + s, 8);
+    else if (s < 256) esc_huff(e, 0x190 + (s - 144), 9);
+    else if (s < 280) esc_huff(e, s - 256, 7);
+    else esc_huff(e, 0xC0 + (s - 280), 8);
+}
+
+static const uint16_t LARGO_BASE[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27,
+    31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+};
+
+static const uint8_t LARGO_EXTRA[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+    2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+};
+
+static const uint16_t DIST_BASE[30] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+    193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+};
+
+static const uint8_t DIST_EXTRA[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+    6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+};
+
+static void esc_match(Escritor *e, unsigned largo, unsigned dist) {
+    int i;
+    for (i = 28; i >= 0; i--)
+        if ((unsigned)LARGO_BASE[i] <= largo) break;
+    esc_literal_fijo(e, 257 + (unsigned)i);
+    if (LARGO_EXTRA[i]) esc_bits(e, largo - LARGO_BASE[i], LARGO_EXTRA[i]);
+    for (i = 29; i >= 0; i--)
+        if ((unsigned)DIST_BASE[i] <= dist) break;
+    esc_huff(e, (uint32_t)i, 5);
+    if (DIST_EXTRA[i]) esc_bits(e, dist - DIST_BASE[i], DIST_EXTRA[i]);
+}
+
+static uint32_t hash3(const uint8_t *p) {
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    return (v * 2654435761u) >> 16;
+}
+
+// Comprime 'src' con bloques fijos (copias LZ77 por hash de 3 bytes) y un
+// bloque almacenado cada 32 KB: así el stream grande tiene fronteras fuertes
+// y copias que cruzan los tramos.
+static size_t comprimir_prueba(const uint8_t *src, size_t n, uint8_t *dst, size_t cap) {
+    Escritor e = {dst, 0, cap, 0, 0, 0};
+    int32_t *cabeza = malloc(((size_t)1 << 16) * sizeof *cabeza);
+    size_t i = 0, proximo_almacen = 0;
+    size_t j;
+    if (!cabeza) return 0;
+    for (j = 0; j < ((size_t)1 << 16); j++) cabeza[j] = -1;
+    while (i < n && !e.desbordado) {
+        if (i >= proximo_almacen) {
+            size_t m = n - i < 8192 ? n - i : 8192;
+            esc_bits(&e, 0, 1);
+            esc_bits(&e, 0, 2);
+            esc_cerrar(&e);
+            esc_bits(&e, (uint32_t)m, 16);
+            esc_bits(&e, (uint32_t)(~m) & 0xffffu, 16);
+            for (j = 0; j < m; j++) esc_bits(&e, src[i + j], 8);
+            i += m;
+            proximo_almacen = i + 32768;
+            continue;
+        }
+        {
+            size_t fin = i + 32768;
+            if (fin > n) fin = n;
+            esc_bits(&e, 0, 1);
+            esc_bits(&e, 1, 2);
+            while (i < fin) {
+                size_t mejor = 0;
+                unsigned mejor_dist = 0;
+                if (i + 3 <= n) {
+                    uint32_t h = hash3(src + i);
+                    int32_t cand = cabeza[h];
+                    if (cand >= 0 && i - (size_t)cand <= 32768) {
+                        size_t max = n - i < 258 ? n - i : 258;
+                        size_t k = 0;
+                        while (k < max && src[(size_t)cand + k] == src[i + k]) k++;
+                        if (k >= 3) {
+                            mejor = k;
+                            mejor_dist = (unsigned)(i - (size_t)cand);
+                        }
+                    }
+                    cabeza[h] = (int32_t)i;
+                }
+                if (mejor >= 3) {
+                    size_t k;
+                    esc_match(&e, (unsigned)mejor, mejor_dist);
+                    for (k = 1; k < mejor && i + k + 3 <= n; k++)
+                        cabeza[hash3(src + i + k)] = (int32_t)(i + k);
+                    i += mejor;
+                } else {
+                    esc_literal_fijo(&e, src[i]);
+                    i++;
+                }
+            }
+            esc_literal_fijo(&e, 256);
+        }
+    }
+    // Bloque final vacío.
+    esc_bits(&e, 1, 1);
+    esc_bits(&e, 1, 2);
+    esc_literal_fijo(&e, 256);
+    esc_cerrar(&e);
+    free(cabeza);
+    return e.desbordado ? 0 : e.n;
+}
+
+// Stream de solo bloques almacenados.
+static size_t comprimir_almacenado(const uint8_t *src, size_t n, uint8_t *dst, size_t cap) {
+    size_t i = 0, o = 0;
+    while (i < n) {
+        size_t m = n - i > 65535 ? 65535 : n - i;
+        int final = i + m == n;
+        if (o + 5 + m > cap) return 0;
+        dst[o++] = final ? 1 : 0;
+        dst[o++] = (uint8_t)m;
+        dst[o++] = (uint8_t)(m >> 8);
+        dst[o++] = (uint8_t)(~m & 0xff);
+        dst[o++] = (uint8_t)((~m >> 8) & 0xff);
+        memcpy(dst + o, src + i, m);
+        o += m;
+        i += m;
+    }
+    return o;
+}
+
+// Datos deterministas con repeticiones locales y lejanas.
+static void datos_prueba(uint8_t *p, size_t n) {
+    uint32_t x = 2463534242u;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if (i >= 4096 && (x & 7u) < 3u) p[i] = p[i - 1 - (x % 2048)];
+        else if (i >= 33000 && (x & 31u) == 0) p[i] = p[i - 32768 + (x % 64)];
+        else p[i] = (uint8_t)(x >> 13);
+    }
+}
+
+#define N_GRANDE (((size_t)8) << 20)
+
+static void prueba_grande(void) {
+    size_t n = N_GRANDE;
+    size_t cap = n + n / 4 + 65536;
+    uint8_t *datos = malloc(n);
+    uint8_t *comp = malloc(cap);
+    uint8_t *sal1 = malloc(n);
+    uint8_t *sal2 = malloc(n);
+    size_t nc;
+    ptrdiff_t r1;
+    int h;
+    if (!datos || !comp || !sal1 || !sal2) {
+        COMPROBAR(0, "sin memoria");
+        free(datos);
+        free(comp);
+        free(sal1);
+        free(sal2);
+        return;
+    }
+    datos_prueba(datos, n);
+    nc = comprimir_prueba(datos, n, comp, cap);
+    COMPROBAR(nc > 0 && nc < cap, "compresor de prueba: %zu", nc);
+    if (nc == 0) {
+        free(datos);
+        free(comp);
+        free(sal1);
+        free(sal2);
+        return;
+    }
+    r1 = inflar(comp, nc, sal1, n, 1);
+    COMPROBAR(r1 == (ptrdiff_t)n && memcmp(sal1, datos, n) == 0, "grande secuencial: %td", r1);
+    for (h = 2; h <= 8; h *= 2) {
+        memset(sal2, 0, n);
+        COMPROBAR(inflar_paralelo(comp, nc, sal2, n, 1, h) == r1 && memcmp(sal1, sal2, n) == 0,
+                  "grande paralelo con %d hilos", h);
+    }
+    // Con envoltorio zlib (y adler malo).
+    {
+        uint8_t *env = malloc(nc + 6);
+        if (env) {
+            uint32_t a = adler(datos, n);
+            env[0] = 0x78;
+            env[1] = 0x9c;
+            memcpy(env + 2, comp, nc);
+            env[2 + nc] = (uint8_t)(a >> 24);
+            env[3 + nc] = (uint8_t)(a >> 16);
+            env[4 + nc] = (uint8_t)(a >> 8);
+            env[5 + nc] = (uint8_t)a;
+            r1 = inflar(env, nc + 6, sal1, n, 0);
+            COMPROBAR(r1 == (ptrdiff_t)n && memcmp(sal1, datos, n) == 0, "grande zlib secuencial: %td", r1);
+            memset(sal2, 0, n);
+            COMPROBAR(inflar_paralelo(env, nc + 6, sal2, n, 0, 4) == r1 && memcmp(sal1, sal2, n) == 0,
+                      "grande zlib paralelo");
+            env[5 + nc] ^= 1;
+            COMPROBAR(inflar(env, nc + 6, sal1, n, 0) == -1, "grande zlib adler malo");
+            COMPROBAR(inflar_paralelo(env, nc + 6, sal1, n, 0, 4) == -1, "grande zlib paralelo adler malo");
+            free(env);
+        }
+    }
+    // Truncado y capacidad corta.
+    COMPROBAR(inflar(comp, nc / 2, sal1, n, 1) == -1, "grande truncado");
+    COMPROBAR(inflar_paralelo(comp, nc / 2, sal1, n, 1, 4) == -1, "grande truncado paralelo");
+    COMPROBAR(inflar_paralelo(comp, nc, sal1, n - 1, 1, 4) == -1, "grande capacidad corta");
+    free(datos);
+    free(comp);
+    free(sal1);
+    free(sal2);
+}
+
+static void prueba_almacenado_grande(void) {
+    size_t n = ((size_t)5) << 20;
+    size_t cap = n + 1024;
+    uint8_t *datos = malloc(n);
+    uint8_t *comp = malloc(cap);
+    uint8_t *sal = malloc(n);
+    size_t nc;
+    int h;
+    if (!datos || !comp || !sal) {
+        COMPROBAR(0, "sin memoria");
+        free(datos);
+        free(comp);
+        free(sal);
+        return;
+    }
+    datos_prueba(datos, n);
+    nc = comprimir_almacenado(datos, n, comp, cap);
+    COMPROBAR(nc > 0, "almacenado comprimido: %zu", nc);
+    COMPROBAR(inflar(comp, nc, sal, n, 1) == (ptrdiff_t)n && memcmp(sal, datos, n) == 0,
+              "almacenado grande");
+    for (h = 2; h <= 8; h *= 2) {
+        memset(sal, 0, n);
+        COMPROBAR(inflar_paralelo(comp, nc, sal, n, 1, h) == (ptrdiff_t)n && memcmp(sal, datos, n) == 0,
+                  "almacenado paralelo con %d hilos", h);
+    }
+    free(datos);
+    free(comp);
+    free(sal);
+}
+
+int main(void) {
+    prueba_vectores();
+    prueba_errores();
+    prueba_grande();
+    prueba_almacenado_grande();
+    if (fallos) {
+        printf("%d fallos\n", fallos);
+        return 1;
+    }
+    printf("todo bien\n");
+    return 0;
+}
