@@ -6,14 +6,15 @@ window.ARENA = {
  "limite": 300,
  "memoria_gb": 24,
  "semilla": 860008013,
- "actualizado": "2026-12-17",
- "metodo": "Para repetir las mediciones: <code>python3 generar.py todos --semilla 860008013</code>, <code>python3 medir/arena.py compilar</code> y <code>python3 medir/arena.py medir</code> (<code>--help</code> para elegir lectores y PDFs). <code>python3 medir/arena.py ronda</code> hace una ronda completa con una semilla nueva. Los resultados se guardan en <code>medir/resultados.jsonl</code>; <code>python3 medir/arena.py web</code> regenera los datos de la web (en <code>docs/</code>) y <code>python3 medir/arena.py tabla</code>, el resumen del README. Cada lector tiene un adaptador en <code>medir/adaptadores/</code> que usa su librería directamente. Los lectores se buscan en <code>lectores/</code>, fuera de git: binarios oficiales de <a href=\"https://github.com/bblanchon/pdfium-binaries\">PDFium</a> y <a href=\"https://www.xpdfreader.com/download.html\">Xpdf</a>, y MuPDF y Ghostscript compilados desde su código fuente. SumatraPDF solo existe para Windows: aquí se mide su motor, la copia modificada de MuPDF de su repositorio, compilada en macOS y con los mismos pasos que da la aplicación al abrir (medidas de todas las páginas e índice) y al dibujar (extraer antes el texto y los enlaces); no incluye su ventana, su caché ni las fuentes de Windows. Sioyek, igual: su versión publicada (2.0.0) usa MuPDF 1.20.0, y se mide con los pasos que da la aplicación al abrir (la página central, el índice) y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer todo el texto, y calculan el MD5 del fichero. <a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/puntillista/README.md\">El Puntillista</a> no es un visor de uso general: reconoce las construcciones concretas de estos PDFs, tal como los escribía <code>generar.py</code> antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF. <a href=\"https://github.com/SecureCMD/laminapdf\">LaminaPDF</a> lo descarga y compila CMake desde su repositorio, en la versión fijada en su adaptador; dibuja con todos los núcleos. <a href=\"https://github.com/no0bie/kret-pdf-engine\">kret-pdf-engine</a>, igual: motor propio en C11 (AGPL-3.0), sin MuPDF ni PDFium, que también dibuja con todos los núcleos. <a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/quijote/README.md\">Quijote</a> dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF; también reparte el trabajo entre todos los núcleos. <a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/churro/README.md\">Churro</a> está escrito en PHP puro, sin librerías de dibujo (solo el zlib de PHP): analizador, rasterizador e intérprete propios; se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (<code>pcntl_fork</code>). Ghostscript dibuja con suavizado (<code>-dGraphicsAlphaBits=4</code>), como en los visores. Xpdf no tiene librería: cada paso es un proceso nuevo (<code>pdfinfo</code> para abrir y <code>pdftoppm</code> para cada página), que vuelve a abrir el documento.",
+ "actualizado": "2026-12-18",
+ "metodo": "<p><strong>Para repetir las mediciones:</strong></p>\n<ol><li><code>python3 generar.py todos --semilla 860008013</code> escribe los PDFs de esta ronda.</li><li><code>python3 medir/arena.py compilar</code> compila los adaptadores.</li><li><code>python3 medir/arena.py medir</code> mide (<code>--help</code> para elegir lectores y PDFs) y guarda los resultados en <code>medir/resultados.jsonl</code>.</li></ol>\n<p><code>python3 medir/arena.py ronda</code> hace una ronda completa con una semilla nueva. <code>python3 medir/arena.py web</code> regenera los datos de la web (en <code>docs/</code>) y <code>python3 medir/arena.py tabla</code>, el resumen del README.</p>\n<p><strong>Cómo se mide cada lector.</strong> Cada uno tiene un adaptador en <code>medir/adaptadores/</code> que usa su librería directamente. Los lectores se buscan en <code>lectores/</code>, fuera de git.</p>\n<ul><li><strong>PDFium y Xpdf</strong>: binarios oficiales (<a href=\"https://github.com/bblanchon/pdfium-binaries\">PDFium</a>, <a href=\"https://www.xpdfreader.com/download.html\">Xpdf</a>). Xpdf no tiene librería: cada paso es un proceso nuevo (<code>pdfinfo</code> para abrir y <code>pdftoppm</code> para cada página), que vuelve a abrir el documento.</li><li><strong>MuPDF y Ghostscript</strong>: compilados desde su código fuente. Ghostscript dibuja con suavizado (<code>-dGraphicsAlphaBits=4</code>), como en los visores.</li><li><strong>SumatraPDF</strong>: solo existe para Windows. Se mide su motor, la copia modificada de MuPDF de su repositorio, compilada en macOS y con los mismos pasos que da la aplicación al abrir (medidas de todas las páginas e índice) y al dibujar (extraer antes el texto y los enlaces). No incluye su ventana, su caché ni las fuentes de Windows.</li><li><strong>Sioyek</strong>: su versión publicada (2.0.0) usa MuPDF 1.20.0. Se mide con los pasos que da la aplicación al abrir (la página central, el índice) y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer todo el texto, y calculan el MD5 del fichero.</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/puntillista/README.md\">El Puntillista</a></strong>: no es un visor de uso general. Reconoce las construcciones concretas de estos PDFs, tal como los escribía <code>generar.py</code> antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF.</li><li><strong><a href=\"https://github.com/SecureCMD/laminapdf\">LaminaPDF</a></strong>, <strong><a href=\"https://github.com/no0bie/kret-pdf-engine\">kret-pdf-engine</a></strong> y <strong><a href=\"https://github.com/AlekJulM/BoquitaPDF\">BoquitaPDF</a></strong>: motores propios (kret-pdf-engine y BoquitaPDF en C11 desde cero, sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Todos dibujan con todos los núcleos.</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/quijote/README.md\">Quijote</a></strong>: dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/churro/README.md\">Churro</a></strong>: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (<code>pcntl_fork</code>).</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/vibepdf/README.md\">vibe-pdf</a></strong>: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).</li></ul>",
  "lectores": [
   {
    "id": "pdfium",
    "nombre": "PDFium 8206",
    "nota": "Chrome, Edge",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -21,6 +22,7 @@ window.ARENA = {
    "nombre": "MuPDF 1.28.7",
    "nota": "zathura",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -28,6 +30,7 @@ window.ARENA = {
    "nombre": "SumatraPDF 3.6.1",
    "nota": "su motor, compilado en macOS",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -35,6 +38,7 @@ window.ARENA = {
    "nombre": "pdf.js 6.5.438",
    "nota": "Firefox; medido en Node",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -42,6 +46,7 @@ window.ARENA = {
    "nombre": "PDFKit macOS 26.6.2",
    "nota": "Vista Previa, Safari",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -49,6 +54,7 @@ window.ARENA = {
    "nombre": "Poppler 24.04.0",
    "nota": "Evince, Okular",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -56,6 +62,7 @@ window.ARENA = {
    "nombre": "Ghostscript 10.08.1",
    "nota": "",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -63,6 +70,7 @@ window.ARENA = {
    "nombre": "Xpdf 4.06",
    "nota": "un proceso nuevo por paso",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -70,6 +78,7 @@ window.ARENA = {
    "nombre": "El Puntillista 4 + MuPDF 1.28.7",
    "nota": "hecho a medida para la arena",
    "autor": "felipebasurto",
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -77,6 +86,7 @@ window.ARENA = {
    "nombre": "LaminaPDF 0.1.0",
    "nota": "",
    "autor": "NachE",
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -84,6 +94,15 @@ window.ARENA = {
    "nombre": "kret-pdf-engine 0.1.0",
    "nota": "",
    "autor": "no0bie",
+   "emoji": null,
+   "semilla": 860008013
+  },
+  {
+   "id": "boquitapdf",
+   "nombre": "BoquitaPDF 1.1.0",
+   "nota": "",
+   "autor": "AlekJulM",
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -91,6 +110,7 @@ window.ARENA = {
    "nombre": "Quijote 1 + MuPDF 1.28.7",
    "nota": "MuPDF más motores propios contra los molinos de viento",
    "autor": "DVerdeV",
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -98,6 +118,7 @@ window.ARENA = {
    "nombre": "Sioyek 2.0.0",
    "nota": "su motor, MuPDF 1.20.0, con sus pasos",
    "autor": null,
+   "emoji": null,
    "semilla": 860008013
   },
   {
@@ -105,7 +126,16 @@ window.ARENA = {
    "nombre": "Churro 1 (PHP 8.6.0)",
    "nota": "PHP puro: ni una extensión de dibujo, solo zlib",
    "autor": "williamgds",
+   "emoji": null,
    "semilla": 860008013
+  },
+  {
+   "id": "vibepdf",
+   "nombre": "vibe-pdf 1.0",
+   "nota": "el mejor peor lector de PDFs del mundo",
+   "autor": "vgb95",
+   "emoji": "💩",
+   "semilla": null
   }
  ],
  "pruebas": [
@@ -2246,6 +2276,186 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 0.067,
    "imagen": "img/kret-pdf-engine_babel_p2.webp"
+  },
+  "boquitapdf:fractal:portada": {
+   "clase": "ok",
+   "pagina": 0.050975,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.001077,
+   "motivo_abrir": null,
+   "cpu": 0.088,
+   "rss_mb": 38.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_fractal_p1.webp"
+  },
+  "boquitapdf:gigapixel:portada": {
+   "clase": "ok",
+   "pagina": 3.535392,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000488,
+   "motivo_abrir": null,
+   "cpu": 15.864,
+   "rss_mb": 265.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_gigapixel_p1.webp"
+  },
+  "boquitapdf:abismo:portada": {
+   "clase": "ok",
+   "pagina": 0.748259,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000472,
+   "motivo_abrir": null,
+   "cpu": 1.25,
+   "rss_mb": 89.3,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_abismo_p1.webp"
+  },
+  "boquitapdf:malla:portada": {
+   "clase": "ok",
+   "pagina": 0.324145,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000386,
+   "motivo_abrir": null,
+   "cpu": 1.605,
+   "rss_mb": 173.2,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_malla_p1.webp"
+  },
+  "boquitapdf:infinito:portada": {
+   "clase": "ok",
+   "pagina": 0.016539,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.05909,
+   "motivo_abrir": null,
+   "cpu": 0.104,
+   "rss_mb": 75.2,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_infinito_p1.webp"
+  },
+  "boquitapdf:babel:portada": {
+   "clase": "ok",
+   "pagina": 0.015775,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000153,
+   "motivo_abrir": null,
+   "cpu": 0.084,
+   "rss_mb": 13.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 3.191,
+   "imagen": "img/boquitapdf_babel_p1.webp"
+  },
+  "boquitapdf:oraculo:portada": {
+   "clase": "ok",
+   "pagina": 0.075317,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000353,
+   "motivo_abrir": null,
+   "cpu": 0.474,
+   "rss_mb": 27.3,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 0.037,
+   "imagen": "img/boquitapdf_oraculo_p1.webp"
+  },
+  "boquitapdf:guiones:portada": {
+   "clase": "ok",
+   "pagina": 0.005628,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000339,
+   "motivo_abrir": null,
+   "cpu": 0.028,
+   "rss_mb": 9.8,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 2.82,
+   "imagen": "img/boquitapdf_guiones_p1.webp"
+  },
+  "boquitapdf:ovillo:portada": {
+   "clase": "ok",
+   "pagina": 0.08478,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000358,
+   "motivo_abrir": null,
+   "cpu": 0.367,
+   "rss_mb": 44.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 0.835,
+   "imagen": "img/boquitapdf_ovillo_p1.webp"
+  },
+  "boquitapdf:infinito:aleatoria": {
+   "clase": "ok",
+   "pagina": 0.266714,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.054132,
+   "motivo_abrir": null,
+   "cpu": 1.179,
+   "rss_mb": 123.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_infinito_p982335.webp"
+  },
+  "boquitapdf:infinito:honda": {
+   "clase": "ok",
+   "pagina": 0.263461,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.055905,
+   "motivo_abrir": null,
+   "cpu": 1.138,
+   "rss_mb": 123.4,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": "img/boquitapdf_infinito_p999999.webp"
+  },
+  "boquitapdf:babel:zoom": {
+   "clase": "ok",
+   "pagina": 0.016679,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 5.3e-05,
+   "motivo_abrir": null,
+   "cpu": 0.105,
+   "rss_mb": 13.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 2.679,
+   "imagen": "img/boquitapdf_babel_p2.webp"
   },
   "quijote:fractal:portada": {
    "clase": "ok",

@@ -136,6 +136,8 @@ th a { color: var(--texto); font-family: ui-monospace, SFMono-Regular, Menlo, mo
 
 td.lector { font-weight: 500; white-space: normal; min-width: 150px; }
 td.lector .autor { font-weight: 400; font-size: 12.5px; white-space: nowrap; }
+td.emoji { text-align: center; font-size: 22px; line-height: 1; cursor: help; }
+table.galeria td.emoji { font-size: 64px; }
 td.lector small { display: block; font-weight: 400; color: var(--suave); font-size: 12px; }
 .fija { position: sticky; left: 0; background: var(--fondo); z-index: 1; }
 thead .fija { background: var(--panel); z-index: 2; }
