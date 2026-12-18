@@ -188,12 +188,6 @@ def compilar(_args):
                                          os.path.join(rel, 'libmupdf.a'), '-lz',
                                          os.path.join(rel, 'libmupdf-third.a'), '-lm',
                                          '-o', os.path.join(BIN, 'puntillista')]))
-        fuentes = sorted(glob.glob(os.path.join(ADAPT, 'quijote', '*.c')))
-        trabajos.append(('quijote', ['cc', '-std=c11', '-O3', '-Wall', '-Wextra',
-                                     '-I', os.path.join(mupdf, 'include'), *fuentes,
-                                     os.path.join(rel, 'libmupdf.a'), '-lz',
-                                     os.path.join(rel, 'libmupdf-third.a'), '-lm',
-                                     '-o', os.path.join(BIN, 'quijote')]))
         # vibe-pdf: un proceso por baldosa de 4x4 píxeles; ver adaptadores/vibepdf/README.md.
         trabajos.append(('vibepdf', ['cc', '-O2', '-Wall', '-I', ADAPT,
                                      '-I', os.path.join(mupdf, 'include'),
@@ -246,6 +240,13 @@ def compilar(_args):
             cmake, '-S', os.path.join(ADAPT, 'boquitapdf'), '-B', dir_boquita, '-DCMAKE_BUILD_TYPE=Release',
             f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
             cmake, '--build', dir_boquita, '--parallel'])]))
+        if mupdf and os.path.exists(os.path.join(mupdf, 'build/release/libmupdf.a')):
+            dir_quijote = os.path.join(LECT, 'quijote')
+            trabajos.append(('quijote', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
+                cmake, '-S', os.path.join(ADAPT, 'quijote'), '-B', dir_quijote, '-DCMAKE_BUILD_TYPE=Release',
+                f'-DQUIJOTE_MUPDF_DIR={mupdf}',
+                f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
+                cmake, '--build', dir_quijote, '--parallel'])]))
     # PDFinitivo: Cargo descarga el motor de su repositorio, en la etiqueta fijada aquí, y lo compila.
     # Su caché (CARGO_HOME) va dentro de lectores/rust, no en ~/.cargo.
     cargo = cargo_bin()
@@ -501,7 +502,7 @@ TEXTO_LECTORES = """\
 - **Sioyek**: su versión publicada (2.0.0) usa MuPDF 1.20.0. Se mide con los pasos que da la aplicación al abrir (la página central, el índice) y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer todo el texto, y calculan el MD5 del fichero.
 - **[El Puntillista](medir/adaptadores/puntillista/README.md)**: no es un visor de uso general. Reconoce las construcciones concretas de estos PDFs, tal como los escribía `generar.py` antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF.
 - **[LaminaPDF](https://github.com/SecureCMD/laminapdf)**, **[kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine)** y **[BoquitaPDF](https://github.com/AlekJulM/BoquitaPDF)**: motores propios (kret-pdf-engine y BoquitaPDF en C11 desde cero, sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Todos dibujan con todos los núcleos.
-- **[Quijote](medir/adaptadores/quijote/README.md)**: dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
+- **[Quijote](https://github.com/DVerdeV/quijote)**: motor propio sobre MuPDF 1.28.7, que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
 - **[Churro](medir/adaptadores/churro/README.md)**: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`).
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
 - **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.

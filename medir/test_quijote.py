@@ -4,7 +4,8 @@
 
 Cubren: las respuestas correctas de medir/referencia.py, los monstruos reescritos con `mutool clean -s`,
 parámetros de generar.py distintos de los de por defecto, páginas con contenido mezclado, comparaciones con
-MuPDF en documentos de control, y sesiones de varias páginas y casos límite. QUIJOTE_TRAZA=1 hace que el lector
+MuPDF en documentos de control, sesiones de varias páginas y casos límite, y lo que cambió en la versión 2 (la tubería de
+Deflate, el compositor de cascadas, el código nativo y la xref en paralelo). QUIJOTE_TRAZA=1 hace que el lector
 cuente por stderr qué ruta sigue cada página; varias pruebas lo usan para comprobar que no hay atajos ni caídas.
 """
 import json
@@ -937,6 +938,400 @@ class Limites(Quijote):
         self.vectorial()
         esperado = np.full((40, 80, 3), [255, int(round(255 * 0.7)), int(round(255 * 0.7))], np.uint8)
         np.testing.assert_allclose(im, esperado, atol=1)
+
+
+# ----------------------------------------------------------------------------------------- Quijote II
+
+MODOS = ['Normal', 'Multiply', 'Screen', 'Overlay', 'Darken', 'Lighten', 'ColorDodge', 'ColorBurn', 'HardLight',
+         'SoftLight', 'Difference', 'Exclusion', 'Hue', 'Saturation', 'Color', 'Luminosity']
+
+
+class Segunda(Quijote):
+    """Lo que cambió en la versión 2: la tubería de Deflate, el compositor de cascadas, el JIT y la xref en paralelo."""
+
+    def test_version(self):
+        documento(self.ruta, ['0 0 1 rg 0 0 40 20 re f'])
+        self.ejecutar(self.ruta, 40)
+        self.assertEqual(self.eventos[0]['nombre'], 'Quijote')
+        self.assertRegex(self.eventos[0]['version'], r'^2 \+ MuPDF \d')
+
+    def pagina_con(self, dic, datos, caja=14400, recursos='<< >>', extra=()):
+        pdf = PDF(self.ruta)
+        catalogo, raiz, pagina, flujo = pdf.ids(4)
+        for cuerpo in extra:
+            num = pdf.alloc()
+            pdf.small_stream(num, cuerpo[0], cuerpo[1])
+        pdf.small_stream(flujo, dic, datos)
+        pdf.obj(pagina, f'<< /Type /Page /Parent {raiz} 0 R /MediaBox [0 0 {caja} {caja}] /Resources {recursos} '
+                        f'/Contents {flujo} 0 R >>')
+        pdf.obj(raiz, f'<< /Type /Pages /Kids [{pagina} 0 R] /Count 1 >>')
+        pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+        pdf.close(catalogo)
+
+    @staticmethod
+    def deflate_variantes(crudo):
+        """El mismo texto comprimido de todas las maneras que da zlib: cada una estresa algo distinto de la tubería."""
+        def con(nivel=6, bits=15, estrategia=zlib.Z_DEFAULT_STRATEGY, cada=0, modo=zlib.Z_FULL_FLUSH):
+            c = zlib.compressobj(nivel, zlib.DEFLATED, bits, 9, estrategia)
+            if not cada:
+                return c.compress(crudo) + c.flush()
+            partes = []
+            for i in range(0, len(crudo), cada):
+                partes.append(c.compress(crudo[i:i + cada]))
+                partes.append(c.flush(modo))  # deja un bloque almacenado vacío: frontera de byte
+            return b''.join(partes) + c.flush()
+        return {
+            'almacenado': con(0),
+            'nivel 1': con(1),
+            'nivel 9': con(9),
+            'Huffman fijo': con(9, estrategia=zlib.Z_FIXED),
+            'solo Huffman': con(6, estrategia=zlib.Z_HUFFMAN_ONLY),
+            'RLE (distancia 1)': con(6, estrategia=zlib.Z_RLE),
+            'ventana de 512': con(6, bits=9),
+            'bloques cortos': con(6, cada=3000),
+            'vaciados parciales': con(1, cada=70_001, modo=zlib.Z_SYNC_FLUSH),
+        }
+
+    def test_deflate_de_todas_las_maneras(self):
+        # Zonas que comprimen mil veces (el mismo rectángulo repetido) entre zonas que apenas comprimen (agujas
+        # con decimales): las partes de la tubería salen de tamaños muy distintos y algunas no caben en su ranura.
+        v = generar.ovillo_agujas(45_000).reshape(-1, 6)
+        agujas = ['%.4f %.4f m %.4f %.4f l %.4f %.4f l h\n' % tuple(r) for r in v.tolist()]
+        tercios = [''.join(agujas[i::3]) for i in range(3)]
+        texto = ('0.1 0.1 0.35 rg\n' + tercios[0] + 'f\n' + '0 0.6 0.2 rg 2000 3000 5000 900 re f\n' * 30_000 +
+                 '0.1 0.1 0.35 rg\n' + tercios[1] + 'f\n' + '0.9 0.1 0 rg 9000 9000 2500 2500 re f\n' * 40_000 +
+                 '0.1 0.1 0.35 rg\n' + tercios[2] + 'f\n')
+        crudo = texto.encode()
+        self.assertGreater(len(crudo), 4 << 20)
+        self.pagina_con('', crudo)
+        control, = self.ejecutar(self.ruta, 300)
+        self.vectorial()
+        self.assertGreater(control.std(), 20)
+        for nombre, datos in self.deflate_variantes(crudo).items():
+            self.pagina_con('/Filter /FlateDecode', datos)
+            im, = self.ejecutar(self.ruta, 300)
+            self.vectorial()
+            np.testing.assert_equal(im, control, nombre)
+        # Con el Adler-32 del final cambiado, el contenido no vale: nada de dibujarlo como si tal cosa.
+        roto = bytearray(zlib.compress(crudo, 6))
+        roto[-1] ^= 0x55
+        self.pagina_con('/Filter /FlateDecode', bytes(roto))
+        self.ejecutar(self.ruta, 300)
+        self.assertNotIn('ruta vectorial:', self.traza)
+
+    def test_imagen_de_todas_las_maneras(self):
+        # Una imagen de 17 Mpx con ruido, franjas lisas y un degradado, reducida por la tubería: mismos píxeles
+        # se comprima como se comprima, y la media exacta de cada caja.
+        w, h, lado = 5003, 3400, 211
+        rng = np.random.default_rng(11)
+        rgb = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        rgb[400:1300] = [200, 30, 90]
+        rgb[2000:2600, :, 1] = (np.arange(w) * 255 // w).astype(np.uint8)
+        crudo = rgb.tobytes()
+        dic = f'/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8'
+        variantes = {'sin filtro': crudo, **self.deflate_variantes(crudo)}
+        for nombre in ('nivel 9', 'solo Huffman', 'ventana de 512', 'bloques cortos'):  # lentas de generar y ya cubiertas
+            del variantes[nombre]
+        variantes['bloques de 1 MB'] = b''.join(
+            [(c := zlib.compressobj(1)).compress(b'')] +
+            [c.compress(crudo[i:i + (1 << 20)]) + c.flush(zlib.Z_FULL_FLUSH) for i in range(0, len(crudo), 1 << 20)] + [c.flush()])
+        control = None
+        for nombre, datos in variantes.items():
+            pdf = PDF(self.ruta)
+            catalogo, raiz, pagina, flujo, imagen = pdf.ids(5)
+            pdf.small_stream(imagen, dic + ('' if nombre == 'sin filtro' else ' /Filter /FlateDecode'), datos)
+            pdf.small_stream(flujo, '', f'q {w} 0 0 {h} 0 0 cm /Im Do Q')
+            pdf.obj(pagina, f'<< /Type /Page /Parent {raiz} 0 R /MediaBox [0 0 {w} {h}] '
+                            f'/Resources << /XObject << /Im {imagen} 0 R >> >> /Contents {flujo} 0 R >>')
+            pdf.obj(raiz, f'<< /Type /Pages /Kids [{pagina} 0 R] /Count 1 >>')
+            pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+            pdf.close(catalogo)
+            im, = self.ejecutar(self.ruta, lado)
+            self.assertIn('reducida', self.traza, nombre)
+            self.sin_mupdf_puro()
+            if control is None:
+                control = im
+                alto = im.shape[0]
+                bx = np.rint(np.arange(lado + 1) * w / lado).astype(int)
+                by = np.rint(np.arange(alto + 1) * h / alto).astype(int)
+                for j in range(0, alto, 7):
+                    for i in range(0, lado, 5):
+                        media = rgb[by[j]:by[j + 1], bx[i]:bx[i + 1]].mean((0, 1))
+                        self.assertLessEqual(abs(im[j, i] - media).max(), .50001, (i, j))
+            else:
+                np.testing.assert_equal(im, control, nombre)
+
+    def test_codigo_nativo_igual_que_interpretado(self):
+        # El bloque reenrollado compilado a ARM64 da exactamente lo mismo que el intérprete por carriles.
+        generar.gen_oraculo(self.ruta, iteraciones=400)
+        nativo, = self.ejecutar(self.ruta, 301)
+        if 'en código nativo' not in self.traza:
+            self.skipTest('sin JIT en esta máquina o en esta compilación')
+        with patch.dict(os.environ, {'QUIJOTE_SIN_JIT': '1'}):
+            interpretado, = self.ejecutar(self.ruta, 301)
+        self.assertNotIn('en código nativo', self.traza)
+        np.testing.assert_equal(nativo, interpretado)
+        self.assertGreater(nativo.std(), 20)
+
+    def test_xref_en_paralelo(self):
+        # Bastantes objetos como para que el stream de la xref pase de 1 MiB y se lea por partes.
+        generar.gen_infinito(self.ruta, paginas=160_000, objstm=1500, seed=21, fractal_pagina=0, marcadores=False)
+        paginas = (160_000, 1, 34_567)
+        ims = self.ejecutar(self.ruta, 150, paginas)
+        self.assertIn('tabla xref', self.traza)
+        self.assertIn('índice del árbol', self.traza)
+        self.sin_mupdf_puro()
+        self.assertEqual(self.eventos[1]['paginas'], 160_000)
+        controles = self.ejecutar(self.ruta, 150, paginas, motor='mupdf', limite=600)
+        for im, control in zip(ims, controles):
+            np.testing.assert_equal(im, control)
+
+    def cascada(self, mascara, extra_gs='', pagina='/F4 Do', hoja_con_grupo=False):
+        """Cuatro niveles de formularios aislados, cuatro usos por nivel: los 16 modos de mezcla, opacidades,
+        una máscara suave por nivel y, al fondo, una hoja sin grupo que rellena y traza."""
+        pdf = PDF(self.ruta)
+        catalogo, raiz, pag, cont, hoja, funcion, sombra, grupo_m = pdf.ids(8)
+        gs = [pdf.alloc() for _ in range(17)]
+        pdf.small_stream(hoja, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>' +
+                         (' /Group << /S /Transparency /I true /CS /DeviceRGB >>' if hoja_con_grupo else ''),
+                         '0.9 0.2 0.1 rg 8 8 70 60 re f 0 0.3 0.8 RG 9 w 1 j 15 85 m 85 70 l 60 15 l S '
+                         '0.2 0.7 0.3 rg 55 50 m 95 55 l 75 95 l h f')
+        pdf.obj(funcion, mascara[1])
+        pdf.obj(sombra, mascara[0].format(f=funcion))
+        pdf.small_stream(grupo_m, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] '
+                                  f'/Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /S {sombra} 0 R >> >>',
+                         'q /S sh Q')
+        for i, modo in enumerate(MODOS):
+            pdf.obj(gs[i], f'<< /Type /ExtGState /BM /{modo} /ca {0.55 + 0.03 * i:.2f} /CA {1 - 0.02 * i:.2f} >>')
+        pdf.obj(gs[16], f'<< /BM /Multiply /ca 0.9 /SMask << /Type /Mask /S /Luminosity /G {grupo_m} 0 R >> {extra_gs} >>')
+        previo = hoja
+        for nivel in range(4):
+            f = pdf.alloc()
+            usos = []
+            for j, (x, y, giro) in enumerate(((0, 0, 0.04), (38, 5, -0.07), (4, 36, 0.1), (40, 40, -0.02))):
+                estado = 16 if j == 2 else (4 * nivel + j) % 16
+                c, s = 0.6 * np.cos(giro), 0.6 * np.sin(giro)
+                usos.append(f'q /G{estado} gs {c:.5f} {s:.5f} {-s:.5f} {c:.5f} {x} {y} cm /F Do Q')
+            pdf.small_stream(f, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] '
+                                '/Group << /S /Transparency /I true /CS /DeviceRGB >> /Resources << '
+                                f'/XObject << /F {previo} 0 R >> /ExtGState << '
+                                + ' '.join(f'/G{i} {n} 0 R' for i, n in enumerate(gs)) + ' >> >>', ' '.join(usos))
+            previo = f
+        pdf.small_stream(cont, '', pagina)
+        pdf.obj(pag, f'<< /Type /Page /Parent {raiz} 0 R /MediaBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >> '
+                     f'/Resources << /XObject << /F4 {previo} 0 R >> >> /Contents {cont} 0 R >>')
+        pdf.obj(raiz, f'<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>')
+        pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+        pdf.close(catalogo)
+
+    RADIAL = ('<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [50 50 0 50 50 60] /Extend [true true] /Function {f} 0 R >>',
+              '<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0.1] /N 1.5 >>')
+    EXCENTRICO = ('<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [30 40 5 60 55 45] /Extend [false true] /Function {f} 0 R >>',
+                  '<< /FunctionType 2 /Domain [0 1] /C0 [1 0.9 0.2] /C1 [0.1 0.3 1] /N 1 >>')
+    AXIAL = ('<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [10 20 90 70] /Extend [true false] /Function {f} 0 R >>',
+             '<< /FunctionType 3 /Domain [0 1] /Bounds [0.3 0.7] /Encode [0 1 1 0 0 1] /Functions ['
+             '<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> << /FunctionType 2 /Domain [0 1] /C0 [0.2] /C1 [1] /N 2 >> '
+             '<< /FunctionType 2 /Domain [0 1] /C0 [0.2] /C1 [0.9] /N 0.5 >>] >>')
+
+    def verdad(self, lado, factor=8):
+        fino, = self.ejecutar(self.ruta, lado * factor, motor='mupdf')
+        return fino.reshape(lado, factor, lado, factor, 3).mean((1, 3))
+
+    def test_cascada_compuesta(self):
+        # El compositor propio frente a MuPDF a ocho veces la resolución, promediado. Los modos de mezcla, las
+        # opacidades (ca en rellenos y grupos, CA en trazos) y las máscaras tienen que salir como en MuPDF.
+        lado = 200
+        for nombre, mascara in (('radial', self.RADIAL), ('excéntrico', self.EXCENTRICO), ('axial', self.AXIAL)):
+            self.cascada(mascara)
+            im, = self.ejecutar(self.ruta, lado)
+            self.sin_mupdf_puro()
+            self.assertIn('4 se componen sin intérprete', self.traza, nombre)
+            self.assertIn('capas de', self.traza)
+            self.assertIn('compuesto en su sitio', self.traza)
+            self.assertNotIn('máscara', self.traza)  # calculada directamente, sin dibujarla con MuPDF
+            verdad = self.verdad(lado)
+            error = abs(im - verdad)
+            self.assertLess(error.mean(), 4, nombre)
+            self.assertLess(abs(im.mean((0, 1)) - verdad.mean((0, 1))).max(), 2, nombre)
+            self.assertGreater(np.corrcoef(im.ravel(), verdad.ravel())[0, 1], .99, nombre)
+            self.assertGreater(verdad.std(), 30)
+
+    def test_cascada_girada_y_recortada(self):
+        # El formulario de arriba girado y saliéndose de la página: se compone solo la ventana que se ve.
+        lado = 200
+        self.cascada(self.RADIAL, pagina='q 1.2 0.5 -0.5 1.2 20 -30 cm /F4 Do Q')
+        im, = self.ejecutar(self.ruta, lado)
+        self.assertIn('compuesto en su sitio', self.traza)
+        verdad = self.verdad(lado)
+        self.assertLess(abs(im - verdad).mean(), 4)
+        self.assertGreater(np.corrcoef(im.ravel(), verdad.ravel())[0, 1], .99)
+
+    def test_cascada_que_no_se_compone(self):
+        # Un estado gráfico con algo más que transparencia (aquí, un grosor de línea que heredarían los hijos) o
+        # una máscara que no es un simple sombreado: esos formularios vuelven a MuPDF, y el dibujo sigue saliendo.
+        lado = 200
+        self.cascada(self.RADIAL, extra_gs='/LW 3')
+        im, = self.ejecutar(self.ruta, lado)
+        self.sin_mupdf_puro()
+        self.assertIn('0 se componen sin intérprete', self.traza)
+        verdad = self.verdad(lado)
+        self.assertLess(abs(im - verdad).mean(), 8)
+        self.assertGreater(np.corrcoef(im.ravel(), verdad.ravel())[0, 1], .97)
+        # Con la hoja convertida en grupo aislado ya no va por capas, sino como una textura más.
+        self.cascada(self.AXIAL, hoja_con_grupo=True)
+        im, = self.ejecutar(self.ruta, lado)
+        self.assertIn('4 se componen sin intérprete', self.traza)
+        self.assertNotIn('capas de', self.traza)
+        verdad = self.verdad(lado)
+        self.assertLess(abs(im - verdad).mean(), 3.5)
+
+    def test_fractal_mejor_que_antes(self):
+        # Profundidad seis, como en las notas del proyecto: la versión 1 se quedaba a 8,6 de MuPDF a cuatro
+        # veces la resolución; el compositor propio no puede quedar peor.
+        generar.gen_fractal(self.ruta, profundidad=6, curvas=40)
+        im, = self.ejecutar(self.ruta, 500)
+        self.assertIn('se componen sin intérprete', self.traza)
+        verdad = self.verdad(500, 4)
+        self.assertLess(abs(im - verdad).mean(), 7)
+        self.assertLess(abs(im.mean() - verdad.mean()), 4)
+        self.assertGreater(np.corrcoef(im.ravel(), verdad.ravel())[0, 1], .93)
+
+
+    def test_decode_identidad(self):
+        # La identidad explícita es la misma transformación que omitir /Decode.
+        dic = ('/Type /XObject /Subtype /Image /Width 4000 /Height 4000 '
+               '/ColorSpace /DeviceGray /BitsPerComponent 8 /Decode [0.0 1] ')
+        gris = bytes([23, 201]) * 8000000
+        for filtro, datos in [('', gris), ('/Filter [/FlateDecode]', zlib.compress(gris, 1))]:
+            documento(self.ruta, ['q 1 0 0 1 0 0 cm /Foto Do Q'], 1, 1,
+                      '<< /XObject << /Foto 3 0 R >> >>', objetos=[(dic + filtro, datos)])
+            im, = self.ejecutar(self.ruta, 100)
+            self.assertIn('reducida', self.traza)
+            self.sin_mupdf_puro()
+            self.assertTrue((im == 112).all())
+
+    def test_funcion_jit_impar_y_ciclo(self):
+        # Bucle compilado en tamaño impar (101x101) con órbita periódica: coincide exacto con el intérprete
+        # y con la referencia analítica.
+        iters = 200
+        paso = ('2 copy dup mul exch dup mul add 4 lt '
+                '{2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub -1 add exch '
+                '3 -1 roll 1 add 3 1 roll} if\n')
+        codigo = '{ 0 3 1 roll\n' + paso * iters + f'pop pop {iters} div dup dup }}'
+        pdf = PDF(self.ruta)
+        catalogo, raiz, pagina, fn, sh, contenido = pdf.ids(6)
+        pdf.stream(fn, '/FunctionType 4 /Domain [-1.5 1.5 -1.5 1.5] /Range [0 1 0 1 0 1]', [codigo])
+        pdf.obj(sh, f'<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [-1.5 1.5 -1.5 1.5] '
+                    f'/Matrix [100 0 0 100 150 150] /Function {fn} 0 R >>')
+        pdf.small_stream(contenido, '', '/Sh sh')
+        pdf.obj(pagina, f'<< /Type /Page /Parent {raiz} 0 R /MediaBox [0 0 300 300] '
+                        f'/Resources << /Shading << /Sh {sh} 0 R >> >> /Contents {contenido} 0 R >>')
+        pdf.obj(raiz, f'<< /Type /Pages /Kids [{pagina} 0 R] /Count 1 >>')
+        pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+        pdf.close(catalogo)
+        N = 101
+        im, = self.ejecutar(self.ruta, N)
+        self.assertIn('con bloque reenrollado', self.traza)
+        with patch.dict(os.environ, {'QUIJOTE_SIN_JIT': '1'}):
+            interp, = self.ejecutar(self.ruta, N)
+        np.testing.assert_equal(im, interp)
+        xs = (np.arange(N) + 0.5) * 3.0 / N - 1.5
+        ys = 1.5 - (np.arange(N) + 0.5) * 3.0 / N
+        zx, zy = np.meshgrid(xs, ys)
+        cnt = np.zeros_like(zx)
+        for _ in range(iters):
+            vivos = zx * zx + zy * zy < 4.0
+            nx = zx * zx - zy * zy - 1.0
+            ny = 2.0 * zx * zy
+            zx = np.where(vivos, nx, zx)
+            zy = np.where(vivos, ny, zy)
+            cnt += vivos
+        v = cnt / iters
+        esp = (np.clip(np.stack([v, v, v], axis=2), 0, 1) * 255 + 0.5).astype(np.int16)
+        self.assertEqual(np.abs(im - esp).max(), 0)
+
+    def test_arbol_escapes_en_objstm(self):
+        # Nodos /Pages dentro de object streams con escapes `#xx` y comentarios `%`: el escáner rápido
+        # debe ceder al analizador general sin perder ninguna página ni atributo heredado.
+        pdf = PDF(self.ruta, objstm=5, nbuckets=7, seed=3)
+        catalogo, raiz = pdf.ids(2)
+        N = 120
+        nodos = [raiz] + [pdf.alloc() for _ in range(N - 1)]
+        for k in range(N):
+            pag, flujo = pdf.ids(2)
+            g = (k % 5) / 4
+            pdf.small_stream(flujo, '', f'{g:.3f} g 0 0 100 100 re f')
+            pdf.obj_c(pag, f'<< /Type /Page /Parent {nodos[k]} 0 R /Contents {flujo} 0 R >>')
+            kids = f'[{pag} 0 R {nodos[k + 1]} 0 R]' if k + 1 < N else f'[{pag} 0 R]'
+            padre = f' /Parent {nodos[k - 1]} 0 R' if k > 0 else ''
+            extra = ' /MediaBox [0 0 40 20] /Resources << >>' if k == 0 else ''
+            if k % 3 == 1:
+                dic = f'<< /Type /Pages{padre} /K#69ds {kids} /Count {N - k}{extra} >>'
+            elif k % 3 == 2:
+                dic = f'<< /Type /Pages{padre} % comentario\n /Kids {kids} /Count {N - k}{extra} >>'
+            else:
+                dic = f'<< /Type /Pages{padre} /Kids {kids} /Count {N - k}{extra} >>'
+            pdf.obj_c(nodos[k], dic)
+        pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+        pdf.close(catalogo)
+        self.igual_que_mupdf(self.ruta, 80, (1, 60, 120))
+        self.assertIn('índice del árbol', self.traza)
+
+    def test_arbol_kids_indirecto_en_objstm(self):
+        # Un nodo /Pages en un object stream cuyo /Kids es una referencia indirecta a un array debe caer
+        # limpiamente al recorrido general sin contar el subárbol como una sola página.
+        pdf = PDF(self.ruta, objstm=4, nbuckets=3, seed=7)
+        catalogo, raiz, rama, lista_kids = pdf.ids(4)
+        pags = []
+        for k in range(3):
+            pag, flujo = pdf.ids(2)
+            g = k / 2
+            pdf.small_stream(flujo, '', f'{g:.3f} g 0 0 40 40 re f')
+            pdf.obj_c(pag, f'<< /Type /Page /Parent {rama} 0 R /Contents {flujo} 0 R >>')
+            pags.append(pag)
+        pdf.obj_c(lista_kids, '[' + ' '.join(f'{p} 0 R' for p in pags) + ']')
+        pdf.obj_c(rama, f'<< /Type /Pages /Parent {raiz} 0 R /Kids {lista_kids} 0 R /Count {len(pags)} >>')
+        pdf.obj_c(raiz, f'<< /Type /Pages /Kids [{rama} 0 R] /Count {len(pags)} /MediaBox [0 0 40 40] /Resources << >> >>')
+        pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+        pdf.close(catalogo)
+        self.igual_que_mupdf(self.ruta, 60, (1, 2, 3))
+        self.assertEqual(self.eventos[1]['paginas'], 3)
+
+    def test_cascada_hoja_hereda_estado(self):
+        # Hoja sin grupo que rellena sin establecer color propio: hereda el color de cada llamante, así que
+        # no puede descomponerse en capas cacheadas independientes del estado padre.
+        pdf = PDF(self.ruta)
+        catalogo, raiz, pag, cont, hoja, padre = pdf.ids(6)
+        pdf.small_stream(hoja, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>',
+                         '10 10 80 80 re f')
+        # Tres niveles para superar el umbral de cascada, con colores de relleno distintos al llamar a la hoja.
+        pdf.small_stream(padre, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] '
+                                '/Group << /S /Transparency /I true /CS /DeviceRGB >> '
+                                f'/Resources << /XObject << /H {hoja} 0 R >> >>',
+                         'q 0.9 0.1 0.1 rg 0.5 0 0 0.5 0 0 cm /H Do Q '
+                         'q 0.1 0.2 0.9 rg 0.5 0 0 0.5 50 0 cm /H Do Q '
+                         'q 0.1 0.8 0.2 rg 0.5 0 0 0.5 0 50 cm /H Do Q '
+                         'q 0.9 0.8 0.1 rg 0.5 0 0 0.5 50 50 cm /H Do Q')
+        previo = padre
+        for _ in range(3):
+            f = pdf.alloc()
+            pdf.small_stream(f, '/Type /XObject /Subtype /Form /BBox [0 0 100 100] '
+                                '/Group << /S /Transparency /I true /CS /DeviceRGB >> '
+                                f'/Resources << /XObject << /F {previo} 0 R >> >>',
+                             'q 0.5 0 0 0.5 0 0 cm /F Do Q q 0.5 0 0 0.5 50 0 cm /F Do Q '
+                             'q 0.5 0 0 0.5 0 50 cm /F Do Q q 0.5 0 0 0.5 50 50 cm /F Do Q')
+            previo = f
+        pdf.small_stream(cont, '', '/Top Do')
+        pdf.obj(pag, f'<< /Type /Page /Parent {raiz} 0 R /MediaBox [0 0 100 100] '
+                     f'/Resources << /XObject << /Top {previo} 0 R >> >> /Contents {cont} 0 R >>')
+        pdf.obj(raiz, f'<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>')
+        pdf.obj(catalogo, f'<< /Type /Catalog /Pages {raiz} 0 R >>')
+        pdf.close(catalogo)
+        im, = self.ejecutar(self.ruta, 240)
+        self.assertNotIn('capas de', self.traza)
+        verdad = self.verdad(240, 4)
+        self.assertLess(abs(im - verdad).mean(), 2)
+        self.assertGreater(np.corrcoef(im.ravel(), verdad.ravel())[0, 1], .999)
 
 
 if __name__ == '__main__':
