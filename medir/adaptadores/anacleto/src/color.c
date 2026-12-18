@@ -17,6 +17,13 @@
 
 #define COLOR_MAX 16  // componentes que se manejan en la pila
 #define CAL_TABLA 256 // entradas de las tablas de CalGray y CalRGB
+// Anidamiento máximo de funciones PDF (un tipo 3 dentro de otro): una función
+// hostil puede encadenarse o contenerse a sí misma, y la pila no es infinita.
+#define FUNCION_PROFUNDIDAD_MAX 16
+// Nodos máximos al construir un árbol de funciones: un DAG hostil (la misma
+// subfunción referenciada muchas veces por nivel) se expandiría de forma
+// exponencial aunque no haya ciclos.
+#define FUNCION_NODOS_MAX 1024
 
 // ------------------------------------------------------------------ funciones tipo 4
 
@@ -666,6 +673,14 @@ static void leer_matriz(PdfDoc *d, const PdfObj *o, float m[9]) {
 
 // ------------------------------------------------------------------ funciones PDF
 
+// Función ya abierta en la rama actual de funcion_pdf. Detecta ciclos (una
+// función tipo 3 que se contiene a sí misma por referencia indirecta) sin
+// confundir una subfunción compartida por dos ramas hermanas.
+typedef struct FuncionAbierta {
+    const PdfObj *obj;
+    const struct FuncionAbierta *anterior;
+} FuncionAbierta;
+
 // Función de PDF lista para evaluar. Los tipos 0, 1, 2 y 3 se interpretan
 // aquí; el tipo 4 se delega en el evaluador que registre el intérprete.
 typedef struct Funcion {
@@ -694,7 +709,7 @@ typedef struct Funcion {
     const PdfObj *obj4;
 } Funcion;
 
-static void funcion_libre(Funcion *f) {
+static void funcion_libre_prof(Funcion *f, int profundidad) {
     int i;
     if (!f) return;
     free(f->dominio);
@@ -705,9 +720,17 @@ static void funcion_libre(Funcion *f) {
     free(f->limites);
     free(f->codificar);
     free(f->decodificar);
-    for (i = 0; i < f->n_subs; i++) funcion_libre(f->subs[i]);
+    // funcion_pdf nunca construye más allá de FUNCION_PROFUNDIDAD_MAX (corta
+    // antes el ciclo), así que parar aquí no deja ninguna subfunción viva.
+    if (profundidad < FUNCION_PROFUNDIDAD_MAX) {
+        for (i = 0; i < f->n_subs; i++) funcion_libre_prof(f->subs[i], profundidad + 1);
+    }
     free(f->subs);
     free(f);
+}
+
+static void funcion_libre(Funcion *f) {
+    funcion_libre_prof(f, 0);
 }
 
 static void leer_dominio(PdfDoc *d, Funcion *f, const PdfObj *o) {
@@ -725,11 +748,25 @@ static void leer_dominio(PdfDoc *d, Funcion *f, const PdfObj *o) {
     free(dominio);
 }
 
-static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o) {
+static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o, int profundidad,
+                            const FuncionAbierta *abiertas, int *nodos) {
     Funcion *f;
     const PdfObj *ft;
+    const FuncionAbierta *v;
+    FuncionAbierta esta;
     int tipo;
+    if (!o || profundidad > FUNCION_PROFUNDIDAD_MAX) return NULL;
+    if (*nodos >= FUNCION_NODOS_MAX) return NULL;
+    (*nodos)++;
+    o = pdf_resolver(d, o);
     if (!o) return NULL;
+    // Si la función ya está abierta más arriba en esta rama, es un ciclo: se
+    // corta (la subfunción queda NULL y se evalúa como cero).
+    for (v = abiertas; v; v = v->anterior) {
+        if (v->obj == o) return NULL;
+    }
+    esta.obj = o;
+    esta.anterior = abiertas;
     ft = obj_clave(d, o, "FunctionType");
     if (!obj_numero_p(ft)) return NULL;
     tipo = (int)obj_numero(ft);
@@ -841,7 +878,9 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o) {
             return NULL;
         }
         f->n_subs = k;
-        for (i = 0; i < k; i++) f->subs[i] = funcion_pdf(d, obj_indice(d, fs, i));
+        for (i = 0; i < k; i++)
+            f->subs[i] =
+                funcion_pdf(d, obj_indice(d, fs, i), profundidad + 1, &esta, nodos);
         if (f->subs[0]) {
             f->n = f->subs[0]->n;
             f->m = f->subs[0]->m;
@@ -947,10 +986,15 @@ static void funcion0_eval(const Funcion *f, int n_in, const float *in, int n_out
 }
 
 // Evalúa la función con n_in entradas y escribe n_out salidas.
-static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out, float *out) {
+static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out, float *out,
+                         int profundidad) {
     int i, j;
     float x[COLOR_MAX];
     if (!f || !out) return;
+    if (profundidad > FUNCION_PROFUNDIDAD_MAX) {
+        for (j = 0; j < n_out; j++) out[j] = 0.0f;
+        return;
+    }
     if (f->tipo == 0) {
         funcion0_eval(f, n_in, in, n_out, out);
         return;
@@ -1004,7 +1048,8 @@ static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out,
             entrada = e0 + t * (e1 - e0);
         }
         for (j = 0; j < COLOR_MAX; j++) sub[j] = 0.0f;
-        if (f->subs && k < f->n_subs) funcion_eval(f->subs[k], 1, &entrada, COLOR_MAX, sub);
+        if (f->subs && k < f->n_subs)
+            funcion_eval(f->subs[k], 1, &entrada, COLOR_MAX, sub, profundidad + 1);
         for (j = 0; j < f->m && j < n_out; j++) {
             float d0 = 0.0f, d1 = 1.0f;
             if (f->decodificar && 2 * j + 1 < f->n_decodificar) {
@@ -1021,7 +1066,7 @@ static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out,
 
 // Adapta una función PDF a la interfaz de tinte de los espacios.
 static int tinte_funcion(void *ctx, int n_in, const float *in, int n_out, float *out) {
-    funcion_eval((const Funcion *)ctx, n_in, in, n_out, out);
+    funcion_eval((const Funcion *)ctx, n_in, in, n_out, out, 0);
     return 1;
 }
 
@@ -1101,7 +1146,8 @@ static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad) 
     }
     if (!strcmp(nom, "Separation")) {
         ColorEspacio *alterno = espacio_pdf(d, obj_indice(d, obj, 2), profundidad + 1);
-        Funcion *f = funcion_pdf(d, obj_indice(d, obj, 3));
+        int nodos = 0;
+        Funcion *f = funcion_pdf(d, obj_indice(d, obj, 3), 0, NULL, &nodos);
         ColorEspacio *cs = color_separation(alterno, f ? tinte_funcion : NULL, f);
         if (cs) cs->tinte_propio = f ? 1 : 0;
         else funcion_libre(f);
@@ -1111,7 +1157,8 @@ static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad) 
         const PdfObj *nombres = obj_indice(d, obj, 1);
         int n = obj_array_p(nombres) ? obj_largo(nombres) : 0;
         ColorEspacio *alterno = espacio_pdf(d, obj_indice(d, obj, 2), profundidad + 1);
-        Funcion *f = funcion_pdf(d, obj_indice(d, obj, 3));
+        int nodos = 0;
+        Funcion *f = funcion_pdf(d, obj_indice(d, obj, 3), 0, NULL, &nodos);
         ColorEspacio *cs = color_devicen(alterno, n, f ? tinte_funcion : NULL, f);
         if (cs) cs->tinte_propio = f ? 1 : 0;
         else funcion_libre(f);

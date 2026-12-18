@@ -428,6 +428,68 @@ static void prueba_ciclo(void) {
     patron_libre(p);
 }
 
+// H2: anidar con una matriz distinta en cada nivel (escala ×0,99) esquiva el
+// corte de ciclos, que compara patrón y matriz. Sin un presupuesto compartido,
+// cada nivel expandía hasta 2^26 celdas y el contenido se ejecutaba sin fin.
+typedef struct {
+    PintorPatron *pp;
+    int llamadas;
+    int colores;
+} ContextoEscalado;
+
+static void pinta_escalado(void *ctx, const Patron *p, Matriz m, Rect region) {
+    ContextoEscalado *c = ctx;
+    c->llamadas++;
+    const Patron *siguiente = patron_buscar_hijo(p, "A");
+    if (!siguiente) return;
+    Matriz mh = matriz_mul(m, (Matriz){0.99, 0, 0, 0.99, 0, 0});
+    patron_pintar(c->pp, siguiente, mh, region, pinta_escalado, ctx);
+}
+
+static void cuenta_color_escalado(void *ctx, Color color, Rect region) {
+    (void)color;
+    (void)region;
+    ((ContextoEscalado *)ctx)->colores++;
+}
+
+static void prueba_presupuesto_anidado(void) {
+    // Grueso: celdas de 10×10 en la región de 100×100. Fino: celdas de 1×1
+    // dentro de cada celda del grueso, para gastar el presupuesto anidando.
+    Patron *grueso = patron_nuevo();
+    Patron *fino = patron_nuevo();
+    COMPRUEBA(grueso != NULL && fino != NULL);
+    patron_bbox(grueso, (Rect){0, 0, 10, 10});
+    patron_paso(grueso, 10, 10);
+    patron_bbox(fino, (Rect){0, 0, 10, 10});
+    patron_paso(fino, 1, 1);
+    COMPRUEBA(patron_hijo(grueso, "A", fino, 1.0) == 0);
+    COMPRUEBA(patron_hijo(fino, "A", fino, 1.0) == 0);
+
+    PintorPatron *pp = pintor_patron_nuevo(64);
+    COMPRUEBA(pp != NULL);
+    pintor_patron_presupuesto(pp, 1000);
+
+    ContextoEscalado c = {pp, 0, 0};
+    pintor_patron_color(pp, cuenta_color_escalado, &c);
+    patron_pintar(pp, grueso, matriz_identidad(), (Rect){0, 0, 100, 100}, pinta_escalado, &c);
+
+    // Nunca se pinta más de lo presupuestado y lo que no cabe se resume con el
+    // color medio en vez de seguir expandiéndose.
+    COMPRUEBA(c.llamadas > 0);
+    COMPRUEBA(c.llamadas <= 1000);
+    COMPRUEBA(c.colores > 0);
+
+    // Un pintado nuevo vuelve a tener el presupuesto entero.
+    int primera = c.llamadas;
+    patron_pintar(pp, grueso, matriz_identidad(), (Rect){0, 0, 100, 100}, pinta_escalado, &c);
+    COMPRUEBA(c.llamadas > primera);
+    COMPRUEBA(c.llamadas <= 2000);
+
+    pintor_patron_libre(pp);
+    patron_libre(grueso);
+    patron_libre(fino);
+}
+
 // ------------------------------------------------------------------ mosaico profundo tipo babel
 
 typedef struct {
@@ -575,6 +637,7 @@ int main(void) {
     prueba_anidamiento();
     prueba_limite_profundidad();
     prueba_ciclo();
+    prueba_presupuesto_anidado();
     prueba_babel();
     prueba_media_profunda();
     prueba_degenerados();

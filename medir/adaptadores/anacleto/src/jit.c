@@ -126,10 +126,12 @@ static uint8_t *codigo_hueco(Codigo *c, size_t n) {
     return p;
 }
 
+#if defined(JIT_X86_64)
 static void codigo8(Codigo *c, uint8_t v) {
     uint8_t *p = codigo_hueco(c, 1);
     if (p) *p = v;
 }
+#endif
 
 static void codigo32(Codigo *c, uint32_t v) {
     uint8_t *p = codigo_hueco(c, 4);
@@ -629,6 +631,15 @@ static void detectar_bucles(Bloque *b) {
             if (!cuerpo) {
                 b->items[escribe++] = b->items[lee++];
                 continue;
+            }
+            // Las repeticiones 2..k son iguales en estructura, pero no comparten
+            // memoria con la primera (cada una tiene sus propios subbloques): los
+            // del primer periodo viven ahora en cuerpo, y los demás se sueltan.
+            for (int i = mejor_l; i < mejor_l * mejor_k; i++) {
+                bloque_libre(b->items[lee + i].a);
+                bloque_libre(b->items[lee + i].b);
+                b->items[lee + i].a = NULL;
+                b->items[lee + i].b = NULL;
             }
             detectar_bucles(cuerpo);
             Item it;
@@ -1577,11 +1588,6 @@ static void ar_guardar_f(Codigo *c, int tipo, int base, int desp, int freg) {
     }
 }
 
-static void ar_cargar_i(Codigo *c, int ireg, int base, int desp) {
-    int t = arm_reg_i(ireg), r = arm_reg_i(base);
-    arm(c, 0xF9400000u | (((uint32_t)(desp / 8) & 0xFFFu) << 10) | ((uint32_t)r << 5) | (uint32_t)t);
-}
-
 static void ar_guardar_i(Codigo *c, int base, int desp, int ireg) {
     int t = arm_reg_i(ireg), r = arm_reg_i(base);
     arm(c, 0xF9000000u | (((uint32_t)(desp / 8) & 0xFFFu) << 10) | ((uint32_t)r << 5) | (uint32_t)t);
@@ -2128,6 +2134,8 @@ static void ar_parchear(Codigo *c, size_t pos, int tipo, int64_t desp) {
 
 // ------------------------------------------------------------------ memoria ejecutable
 
+#if defined(JIT_NATIVO)
+
 static void *memoria_ejecutable(size_t tam) {
 #if defined(JIT_ARM64) && defined(__APPLE__)
     void *p = mmap(NULL, tam, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -2156,6 +2164,8 @@ static void escribir_codigo(void *dst, const uint8_t *src, size_t n) {
     }
 #endif
 }
+
+#endif  // JIT_NATIVO
 
 // ------------------------------------------------------------------ API pública
 

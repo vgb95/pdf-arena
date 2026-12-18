@@ -260,6 +260,7 @@ static void sube_pico(uint64_t actual) {
 
 void *perfil_malloc(size_t n) {
     size_t pide = n ? n : 1;
+    if (pide > SIZE_MAX - sizeof(CabeceraMemoria)) return NULL;  // la suma no puede dar la vuelta
     CabeceraMemoria *cabecera = malloc(sizeof *cabecera + pide);
     if (!cabecera) return NULL;
     cabecera->cab.n = pide;

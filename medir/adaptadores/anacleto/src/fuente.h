@@ -77,12 +77,13 @@ double fuente_avance(Fuente *f, int unicode);
 
 // Contorno del glifo en coordenadas de glifo normalizadas: 1.0 = em, y hacia
 // arriba. Devuelve 1 si hay contorno, 0 si el glifo no existe o no tiene trazo
-// (un espacio) y -1 si falta memoria. `caja` puede ser NULL.
+// (un espacio) y -1 si falta memoria o se pasa de un tope de seguridad (un
+// compuesto o una subrutina que se expanden sin fin). `caja` puede ser NULL.
 int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja);
 
 // Igual, pero escalado a `tam` puntos y con las curvas aplanadas con una
-// tolerancia de tam/500. El resultado se guarda en la caché de la fuente, por
-// (código, tamaño redondeado a 1/64 de punto).
+// tolerancia de tam/500, nunca menor de 1e-3 pt. El resultado se guarda en la
+// caché de la fuente, por (código, tamaño redondeado a 1/64 de punto).
 int fuente_glifo_tam(Fuente *f, int unicode, double tam, RutaGlifo *salida, Rect *caja);
 
 // Área de tinta aproximada del glifo a tamaño `tam` (puntos²). Para un glifo
@@ -100,5 +101,25 @@ double fuente_interlineado(Fuente *f);
 // "WinAnsiEncoding", "MacRomanEncoding" o "StandardEncoding". Devuelve -1 si el
 // código no tiene carácter asignado o la codificación es desconocida.
 int codificacion_a_unicode(const char *nombre, int codigo);
+
+// ------------------------------------------------------------------ pruebas
+
+#ifdef ANACLETO_PRUEBAS
+// Solo para las pruebas: topes de seguridad y ganchos para ejercitarlos sin
+// depender de fuentes del sistema.
+size_t fuente_prueba_segmentos_max(void);
+long fuente_prueba_operaciones_max(void);
+// Aplana una curva cúbica con `tol` (acotada por el mínimo) y deja el resultado
+// en `r`: devuelve los segmentos, o -1 si falla.
+int fuente_prueba_aplanar(Punto p0, Punto c1, Punto c2, Punto p3, double tol, RutaGlifo *r);
+// Ejecuta un charstring tipo 2 sin fuente: `datos` no debe llevar callsubr ni
+// callgsubr. Devuelve 0, o -1 si se pasa del tope de operaciones.
+int fuente_prueba_t2(const uint8_t *datos, size_t n);
+// Carga un glifo compuesto sintético: `niveles` compuestos encadenados, cada
+// uno con `hijos` referencias al siguiente, que acaba en un glifo simple de
+// `puntos` puntos. Deja en *segmentos los de la ruta. Devuelve 0, o -1 si se
+// pasa de un tope.
+int fuente_prueba_compuesto(int niveles, int hijos, int puntos, size_t *segmentos);
+#endif
 
 #endif  // FUENTE_H

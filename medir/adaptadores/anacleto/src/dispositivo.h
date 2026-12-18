@@ -58,7 +58,7 @@ Dispositivo *dispositivo_nuevo(Lienzo *lienzo, Pool *pool);
 void dispositivo_libre(Dispositivo *d);
 
 // Fija el documento del que se leen las imágenes y los sombreados. Sin él,
-// imagen y sombreado no dibujan nada.
+// imagen, sombreado y máscaras suaves no dibujan nada.
 void dispositivo_documento(Dispositivo *d, PdfDoc *doc);
 
 // Concatena `m` a la matriz actual (cm).

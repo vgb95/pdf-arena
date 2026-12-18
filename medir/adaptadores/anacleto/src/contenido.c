@@ -568,6 +568,15 @@ static double acota01(double v) {
     return v < 0 ? 0 : (v > 1 ? 1 : v);
 }
 
+// Acota un número del PDF a [minimo, maximo] antes de convertirlo a int: en
+// C11 el cast de un double fuera de ese rango (o NaN) es indefinido. Un valor
+// por debajo del mínimo, o NaN, cae en el mínimo.
+static int entero_acotado(double v, int minimo, int maximo) {
+    if (!(v >= minimo)) return minimo;
+    if (v > maximo) return maximo;
+    return (int)v;
+}
+
 static Color color_gris(double v) {
     float g = (float)acota01(v);
     return (Color){g, g, g, 1};
@@ -607,10 +616,11 @@ static Color color_de(const Espacio *e, const double *comp, int n) {
         break;
     }
     case ESP_INDEXADO: {
+        // El componente llega de un operando del flujo: se acota en double
+        // antes del cast (fuera de rango sería indefinido) y se exige que
+        // trunque dentro de [0, hival], el rango de la paleta.
+        if (!(v[0] >= 0) || !(v[0] < (double)e->hival + 1.0)) break;
         int idx = (int)v[0];
-        // hival se acota a [0,255] al leerlo; aun así un índice fuera de rango
-        // no puede tocar la paleta (con hival negativo el offset desbordaba).
-        if (idx < 0 || idx > e->hival) break;
         if (e->paleta && e->comp_base > 0 &&
             (size_t)(idx + 1) * (size_t)e->comp_base <= e->n_paleta) {
             double pc[4] = {0, 0, 0, 0};
@@ -969,7 +979,10 @@ static void analiza_espacio_obj(Interprete *it, const PdfObj *cs, Espacio *e, in
         const PdfObj *perfil = n > 1 ? resuelve(it, pdf_array_get(cs, 1)) : NULL;
         if (perfil) {
             const PdfObj *nn = dget(it, perfil, "N");
-            if (nn && pdf_tipo(nn) == PDF_NUM) nc = (int)pdf_num(nn, 0);
+            if (nn && pdf_tipo(nn) == PDF_NUM) {
+                // /N: componentes del perfil ICC (de 1 a 4).
+                nc = entero_acotado(pdf_num(nn, 0), 1, 4);
+            }
         }
         e->componentes = nc > 0 ? nc : 1;
         if (nc == 1) e->tipo = ESP_GRIS;
@@ -1069,7 +1082,7 @@ static void analiza_espacio_valor(Interprete *it, const Valor *v, Espacio *e, in
     if (!strcmp(n, "ICCBased")) {
         int nc = 3;
         if (v->u.lista.n > 1 && v->u.lista.v[1].tipo == V_NUM)
-            nc = (int)v->u.lista.v[1].u.num;
+            nc = entero_acotado(v->u.lista.v[1].u.num, 1, 4);
         e->componentes = nc > 0 ? nc : 1;
         if (nc == 1) e->tipo = ESP_GRIS;
         else if (nc == 3) e->tipo = ESP_RGB;
@@ -1328,7 +1341,8 @@ static double ancho_simple(Interprete *it, const PdfObj *f, unsigned code) {
     const PdfObj *first = dget(it, f, "FirstChar");
     const PdfObj *widths = dget(it, f, "Widths");
     if (widths && pdf_tipo(widths) == PDF_ARRAY && first && pdf_tipo(first) == PDF_NUM) {
-        int idx = (int)code - (int)pdf_num(first, 0);
+        // FirstChar es un código de 8 bits; fuera de [0,255] no hay anchura.
+        int idx = (int)code - entero_acotado(pdf_num(first, 0), 0, 255);
         if (idx >= 0 && idx < pdf_array_len(widths)) {
             const PdfObj *o = resuelve(it, pdf_array_get(widths, idx));
             if (o && pdf_tipo(o) == PDF_NUM) w = pdf_num(o, 0);
@@ -1357,7 +1371,8 @@ static double ancho_type0(Interprete *it, const PdfObj *f, unsigned code) {
                     i++;
                     continue;
                 }
-                int c1 = (int)pdf_num(a, 0);
+                // Los códigos de una fuente Type0 son de 16 bits.
+                int c1 = entero_acotado(pdf_num(a, 0), 0, 65535);
                 const PdfObj *b = resuelve(it, pdf_array_get(w, i + 1));
                 if (b && pdf_tipo(b) == PDF_ARRAY) {
                     if ((int)code >= c1) {
@@ -1369,7 +1384,7 @@ static double ancho_type0(Interprete *it, const PdfObj *f, unsigned code) {
                     }
                     i += 2;
                 } else if (b && pdf_tipo(b) == PDF_NUM && i + 2 < n) {
-                    int c2 = (int)pdf_num(b, 0);
+                    int c2 = entero_acotado(pdf_num(b, 0), 0, 65535);
                     const PdfObj *c = resuelve(it, pdf_array_get(w, i + 2));
                     if ((int)code >= c1 && (int)code <= c2 && c && pdf_tipo(c) == PDF_NUM)
                         return pdf_num(c, 0);
@@ -1507,9 +1522,9 @@ static void aplica_extgstate(Interprete *it, const PdfObj *eg) {
     o = dget(it, eg, "LW");
     if (o && pdf_tipo(o) == PDF_NUM) e->grosor = pdf_num(o, 0);
     o = dget(it, eg, "LC");
-    if (o && pdf_tipo(o) == PDF_NUM) e->extremo = (int)pdf_num(o, 0);
+    if (o && pdf_tipo(o) == PDF_NUM) e->extremo = entero_acotado(pdf_num(o, 0), 0, 2);
     o = dget(it, eg, "LJ");
-    if (o && pdf_tipo(o) == PDF_NUM) e->union_ = (int)pdf_num(o, 0);
+    if (o && pdf_tipo(o) == PDF_NUM) e->union_ = entero_acotado(pdf_num(o, 0), 0, 2);
     o = dget(it, eg, "ML");
     if (o && pdf_tipo(o) == PDF_NUM) e->inglete = pdf_num(o, 0);
     o = dget(it, eg, "D");
@@ -1831,9 +1846,12 @@ static int imagen_inline(Interprete *it, Lexico *l) {
         memset(&im, 0, sizeof im);
         im.datos = l->datos + ini;
         im.n_datos = fin - ini;
-        im.ancho = (int)ancho;
-        im.alto = (int)alto;
-        im.bpc = (int)bpc;
+        // Dimensiones: solo positivas; un valor enorme o no finito se acota
+        // antes del cast (que sería indefinido). BPC solo admite 1/2/4/8/16.
+        im.ancho = ancho > 0 ? entero_acotado(ancho, 1, INT32_MAX) : 0;
+        im.alto = alto > 0 ? entero_acotado(alto, 1, INT32_MAX) : 0;
+        im.bpc = 8;
+        if (bpc == 1 || bpc == 2 || bpc == 4 || bpc == 8 || bpc == 16) im.bpc = (int)bpc;
         im.componentes = comp;
         im.filtro = filtro;
         im.con_mascara = con_mascara;
@@ -1885,13 +1903,13 @@ static void ejecuta(Interprete *it, const Token *t) {
         break;
     case CLAVE1('J'):
         if (it->n_pila >= 1) {
-            e->extremo = (int)num_op(it, 1);
+            e->extremo = entero_acotado(num_op(it, 1), 0, 2);
             it->n_pila--;
         }
         break;
     case CLAVE1('j'):
         if (it->n_pila >= 1) {
-            e->union_ = (int)num_op(it, 1);
+            e->union_ = entero_acotado(num_op(it, 1), 0, 2);
             it->n_pila--;
         }
         break;
@@ -2061,7 +2079,7 @@ static void ejecuta(Interprete *it, const Token *t) {
         break;
     case CLAVE2('T', 'r'):
         if (it->n_pila >= 1) {
-            e->modo_render = (int)num_op(it, 1);
+            e->modo_render = entero_acotado(num_op(it, 1), 0, 7);
             it->n_pila--;
         }
         break;

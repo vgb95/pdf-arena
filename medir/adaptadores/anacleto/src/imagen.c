@@ -1281,6 +1281,12 @@ static void sumar_rgb(const uint8_t *fila, int64_t desde, int64_t hasta,
     *sb = b;
 }
 
+// Tope de una fila de origen en memoria: 64 MB. Con /Width mentiroso y un flujo
+// corto no se reserva una fila de gigabytes antes de saber que el flujo no da
+// ni una; el gigapixel (46.341 px RGB) gasta 139 KB. Cubre las muestras
+// empaquetadas y el RGB intermedio de la conversión.
+#define IMAGEN_MAX_FILA ((uint64_t)64 << 20)
+
 // Decodifica f reduciendo por media de cajas a ancho_dst x alto_dst. Solo
 // guarda una fila de origen y los acumuladores de la fila de salida en curso:
 // nunca la imagen entera. Las fronteras de cada caja se redondean al píxel
@@ -1311,6 +1317,13 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
     }
 
     int64_t fila_bytes = ((int64_t)f->ancho * componentes_flujo(f) * f->bpc + 7) / 8;
+    // La fila (muestras y, si hay conversión, su RGB) cabe en el tope: /Width
+    // puede mentir y no se reserva del tamaño declarado sin mirar el flujo.
+    if ((uint64_t)fila_bytes > IMAGEN_MAX_FILA ||
+        (uint64_t)f->ancho * 3 > IMAGEN_MAX_FILA) {
+        free(flujos);
+        return A_ERR_LIMITE;
+    }
     LectorFilas lf;
     e = lf_iniciar(&lf, &flujos[n_flujos - 1], f, fila_bytes);
     if (e != A_OK) {
@@ -1701,11 +1714,24 @@ AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, R
 
 #define IMAGEN_MAX_REDUCIDA 4096
 
+// El puente no tiene destructor: los búferes que entrega pdf_stream (f->datos y
+// el de cada /SMask) son de quien llama (ver puente_imagen.c). Los /SMask viven
+// en ranuras del hilo que se pisan en la siguiente llamada, así que se liberan
+// aquí mismo, al terminar de dibujar.
+static void fuente_liberar(FuenteImagen *f) {
+    for (const FuenteImagen *s = f; s; s = s->smask) free((void *)s->datos);
+    f->datos = NULL;
+    f->smask = NULL;
+}
+
 AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect clip) {
     FuenteImagen f;
     memset(&f, 0, sizeof f);
     AEstado e = pdf_imagen_fuente(d, obj, &f);
-    if (e != A_OK) return e;
+    if (e != A_OK) {
+        fuente_liberar(&f);
+        return e;
+    }
 
     Punto esq[4] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
@@ -1725,8 +1751,10 @@ AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect c
 
     ImagenReducida im;
     e = imagen_decodificar(&f, ancho, alto, &im);
-    if (e != A_OK) return e;
-    e = imagen_dibujar_reducida(&im, l, m, clip);
-    imagen_reducida_liberar(&im);
+    if (e == A_OK) {
+        e = imagen_dibujar_reducida(&im, l, m, clip);
+        imagen_reducida_liberar(&im);
+    }
+    fuente_liberar(&f);
     return e;
 }

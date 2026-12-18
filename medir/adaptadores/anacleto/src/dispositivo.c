@@ -27,6 +27,8 @@
 #include "anacleto.h"
 #include "pdf.h"
 
+#include <limits.h>
+
 // contenido.h, fuente.h y raster.h tienen cada uno su tipo Ruta, y contenido.h
 // y raster.h su ReglaRelleno. Se incluyen con nombres distintos para que
 // convivan en esta unidad: RutaContenido y ReglaRellenoContenido para lo que
@@ -1079,7 +1081,9 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
     }
     FuncionPdf *f = a_calloc(1, sizeof *f);
     if (!f) return NULL;
-    f->tipo = (int)num_clave(o, "FunctionType", -1);
+    // /FunctionType viene del PDF: se acota en doble antes del cast a int.
+    double tipo_f = num_clave(o, "FunctionType", -1);
+    f->tipo = (tipo_f >= 0 && tipo_f <= 4) ? (int)tipo_f : -1;
     f->siguiente = sp->funciones;
     sp->funciones = f;
 
@@ -1103,12 +1107,16 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
             if (f->n_dim < 1) break;
             f->n_entrada = f->n_dim;
             for (int i = 0; i < f->n_dim; i++) {
-                int v = (int)pdf_num(pdf_array_get(tam, i), 1);
-                f->tam[i] = v > 0 ? v : 1;
+                // /Size viene del PDF: se acota a [1, INT_MAX] antes del cast.
+                double v = pdf_num(pdf_array_get(tam, i), 1);
+                f->tam[i] = (v >= 1 && v <= INT_MAX) ? (int)v : 1;
                 f->codifica[2 * i] = 0;
                 f->codifica[2 * i + 1] = (double)(f->tam[i] - 1);
             }
-            f->bits_muestra = (int)num_clave(o, "BitsPerSample", 8);
+            // /BitsPerSample: 1..32 según la especificación; fuera de rango,
+            // muestra_bits lo descarta.
+            double bps = num_clave(o, "BitsPerSample", 8);
+            f->bits_muestra = (bps >= 1 && bps <= 32) ? (int)bps : 0;
             f->n_salida = pdf_array_len(pdf_dict_get(o, "Range")) / 2;
             if (f->n_salida < 1) f->n_salida = 1;
             if (f->n_salida > FUNCION_MAX_DIM) f->n_salida = FUNCION_MAX_DIM;
@@ -1214,7 +1222,9 @@ static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
     memset(def, 0, sizeof *def);
     *matriz = matriz_identidad();
     if (!doc || !obj) return 0;
-    int tipo = (int)num_clave(obj, "ShadingType", 0);
+    // /ShadingType viene del PDF: se acota en doble antes del cast a int.
+    double tipo_d = num_clave(obj, "ShadingType", 0);
+    int tipo = (tipo_d >= 1 && tipo_d <= 7) ? (int)tipo_d : 0;
     if (tipo < 1 || tipo > 7) return 0;
     def->tipo = (SombraTipo)tipo;
     *matriz = matriz_de_array(pdf_dict_get(obj, "Matrix"));
@@ -1247,11 +1257,20 @@ static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
         if (!datos) return 0;
         def->datos = datos;
         def->datos_len = n;
-        def->bits_coord = (int)num_clave(obj, "BitsPerCoordinate", 0);
-        def->bits_comp = (int)num_clave(obj, "BitsPerComponent", 0);
-        def->bits_flag = tipo == 5 ? 0 : (int)num_clave(obj, "BitsPerFlag", 0);
-        def->columnas = (int)num_clave(obj, "VerticesPerRow", 0);
-        def->vertices_parche = (int)num_clave(obj, "VerticesPerPatch", 0);
+        // Estos números vienen del PDF: se acotan en doble antes del cast a
+        // int. Los rangos de bits son los que valida sombra.c (0 = inválido);
+        // los conteos de vértices solo se acotan a lo que cabe en int y
+        // sombra.c les aplica sus topes.
+        double v = num_clave(obj, "BitsPerCoordinate", 0);
+        def->bits_coord = (v >= 1 && v <= 32) ? (int)v : 0;
+        v = num_clave(obj, "BitsPerComponent", 0);
+        def->bits_comp = (v >= 1 && v <= 16) ? (int)v : 0;
+        v = tipo == 5 ? 0 : num_clave(obj, "BitsPerFlag", 0);
+        def->bits_flag = (v >= 0 && v <= 8) ? (int)v : 0;
+        v = num_clave(obj, "VerticesPerRow", 0);
+        def->columnas = (v >= 0 && v <= INT_MAX) ? (int)v : 0;
+        v = num_clave(obj, "VerticesPerPatch", 0);
+        def->vertices_parche = (v >= 0 && v <= INT_MAX) ? (int)v : 0;
         def->alinear_filas = tipo == 5 ? 1 : 0;
         int ndec = lee_nums(pdf_dict_get(obj, "Decode"), def->decode,
                             4 + 2 * SOMBRA_MAX_COMP);
@@ -1477,18 +1496,19 @@ static void grupo_fin(void *base);
 // el pintor que acabó sirviendo a ese lienzo. Devuelve 1 si llegó a interpretar
 // el formulario (aunque no pinte nada) y 0 si no pudo.
 //
-// `area` es la zona del grupo en espacio de dispositivo. El formulario se
-// interpreta en su propio espacio y se ajusta a `area` con su /BBox: escala y
-// traslación, sin rotación. Ese ajuste se pone como CTM del dispositivo y el
-// intérprete interno arranca en identidad, así que sus coordenadas (las del
-// formulario) salen ya en píxeles del lienzo de la máscara. Es lo que se puede
-// hacer con lo que llega: Grupo trae la caja pero no la CTM con que se aplicó la
-// máscara, así que con un grupo girado o torcido el ajuste es aproximado (la
-// caja envolvente de una CTM girada es mayor que la CTM). El /Matrix del
-// formulario no se aplica aparte: el ajuste ya supone que su /BBox cae en el
-// área del grupo.
-static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect area,
-                          Lienzo *lienzo, Pintor **pincel) {
+// `zona` es la caja del grupo en espacio de dispositivo (sin recortar por el
+// destino) y `area` la zona visible, que fija el origen del lienzo. El
+// formulario se interpreta en su propio espacio y se ajusta a `zona` con su
+// /BBox: escala y traslación, sin rotación. Ese ajuste se pone como CTM del
+// dispositivo y el intérprete interno arranca en identidad, así que sus
+// coordenadas (las del formulario) salen ya en píxeles del lienzo de la máscara.
+// Es lo que se puede hacer con lo que llega: Grupo trae la caja pero no la CTM
+// con que se aplicó la máscara, así que con un grupo girado o torcido el ajuste
+// es aproximado (la caja envolvente de una CTM girada es mayor que la CTM). El
+// /Matrix del formulario no se aplica aparte: el ajuste ya supone que su /BBox
+// cae en la caja del grupo.
+static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona,
+                          Rect area, Lienzo *lienzo, Pintor **pincel) {
     if (!d->doc || !smask || !lienzo || !pincel) return 0;
     if (d->profundidad_mascara >= MASCARA_PROFUNDIDAD) return 0;
     const PdfObj *form = pdf_dict_get(smask, "G");
@@ -1499,12 +1519,17 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect area
     Rect caja;
     if (!rect_de_array(pdf_dict_get(form, "BBox"), &caja) || rect_vacio_p(caja)) return 0;
     double ancho_caja = caja.x1 - caja.x0, alto_caja = caja.y1 - caja.y0;
-    double ancho_area = area.x1 - area.x0, alto_area = area.y1 - area.y0;
-    if (!(ancho_caja > 0) || !(alto_caja > 0) || !(ancho_area > 0) || !(alto_area > 0))
+    double ancho_zona = zona.x1 - zona.x0, alto_zona = zona.y1 - zona.y0;
+    if (!(ancho_zona > 0) || !(alto_zona > 0)) {
+        zona = area;
+        ancho_zona = zona.x1 - zona.x0;
+        alto_zona = zona.y1 - zona.y0;
+    }
+    if (!(ancho_caja > 0) || !(alto_caja > 0) || !(ancho_zona > 0) || !(alto_zona > 0))
         return 0;
-    double sx = ancho_area / ancho_caja, sy = alto_area / alto_caja;
+    double sx = ancho_zona / ancho_caja, sy = alto_zona / alto_caja;
     if (!isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) return 0;
-    Matriz ajuste = {sx, 0, 0, sy, area.x0 - caja.x0 * sx, area.y0 - caja.y0 * sy};
+    Matriz ajuste = {sx, 0, 0, sy, zona.x0 - caja.x0 * sx, zona.y0 - caja.y0 * sy};
 
     size_t n = 0;
     uint8_t *datos = pdf_stream(form, &n);
@@ -1555,12 +1580,12 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect area
 // Prepara la máscara de un grupo: toma un lienzo de la reserva, pinta el /G y
 // lo convierte en un canal gris. La vista queda en `g`. Si no se puede pintar,
 // el grupo se compondrá sin máscara.
-static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect area,
-                             int ancho, int alto, GrupoTrans *g) {
+static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect zona,
+                             Rect area, int ancho, int alto, GrupoTrans *g) {
     Pintor *pincel = NULL;
     Lienzo *l = lienzo_tomar(d, ancho, alto, &pincel);
     if (!l) return;
-    if (!mascara_pintar(d, grupo->mascara, area, l, &pincel)) {
+    if (!mascara_pintar(d, grupo->mascara, zona, area, l, &pincel)) {
         lienzo_devolver(d, l, (Rect){0, 0, ancho, alto}, pincel);
         return;
     }
@@ -1589,8 +1614,11 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
     dispositivo_guardar(&d->base);
     if (d->n_estado <= estado_n) return;  // sin memoria para guardar el estado
     Estado *e = estado_actual(d);
-    if (!rect_vacio_p(grupo->caja) && rect_finito(grupo->caja))
-        e->clip = rect_interseca(e->clip, caja_transformada(grupo->caja, e->ctm));
+    Rect zona = rect_vacio();
+    if (!rect_vacio_p(grupo->caja) && rect_finito(grupo->caja)) {
+        zona = caja_transformada(grupo->caja, e->ctm);
+        e->clip = rect_interseca(e->clip, zona);
+    }
 
     GrupoTrans g;
     memset(&g, 0, sizeof g);
@@ -1624,7 +1652,7 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
                 d->pincel_lienzo = aparcado ? l : NULL;
                 // La máscara suave va en su propio lienzo, del mismo tamaño y
                 // origen que el del grupo.
-                if (grupo->mascara) mascara_preparar(d, grupo, area, ancho, alto, &g);
+                if (grupo->mascara) mascara_preparar(d, grupo, zona, area, ancho, alto, &g);
             }
         }
     }

@@ -18,6 +18,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Topes de seguridad de una carga de glifo. Un compuesto que se expande en
+// exponencial, una subrutina CFF que se llama en cascada o una curva aplanada
+// con una tolerancia absurdamente fina se cortan con error en vez de agotar la
+// memoria o el tiempo.
+#define GLIFO_SEGMENTOS_MAX ((size_t)1 << 20)  // segmentos de una ruta de glifo
+#define GLIFO_COMPONENTES_MAX (1 << 16)        // referencias de compuestos por carga
+#define T2_OPERACIONES_MAX 65536              // bytecodes de un charstring, subrutinas incluidas
+
+// Tolerancia mínima del aplanado, en puntos: por debajo no se gana detalle
+// visible y una Tf minúscula pediría 2^18 segmentos por curva.
+#define APLANADO_TOL_MIN 1e-3
+
 // ------------------------------------------------------------------ bytes
 
 static uint16_t u16(const uint8_t *p) {
@@ -52,6 +64,10 @@ void glifo_libre(RutaGlifo *r) {
 }
 
 static int glifo_reserva(RutaGlifo *r, size_t mas) {
+    // Tope de seguridad: un compuesto que se expande en exponencial, una
+    // subrutina CFF en cascada o una curva aplanada con tolerancia absurda se
+    // cortan con error en vez de agotar la memoria.
+    if (r->n > GLIFO_SEGMENTOS_MAX || mas > GLIFO_SEGMENTOS_MAX - r->n) return -1;
     if (r->n + mas <= r->cap) return 0;
     size_t cap = r->cap ? r->cap : 16;
     while (cap < r->n + mas) {
@@ -169,6 +185,15 @@ static Punto punto_medio(Punto a, Punto b) {
 }
 
 static int aplanar_curva(RutaGlifo *r, Punto p0, Punto c1, Punto c2, Punto p3, double tol, int prof) {
+    // Un punto no finito deja las distancias en NaN, que nunca es <= la
+    // tolerancia: sin esto solo cortaría el tope de profundidad (2^18 hojas).
+    if (!isfinite(p0.x) || !isfinite(p0.y) || !isfinite(c1.x) || !isfinite(c1.y) ||
+        !isfinite(c2.x) || !isfinite(c2.y) || !isfinite(p3.x) || !isfinite(p3.y))
+        return glifo_linea(r, p3);
+    // La tolerancia no baja de APLANADO_TOL_MIN: con una Tf minúscula la
+    // subdivisión llegaría a la profundidad máxima (2^18 segmentos por curva)
+    // sin ganar nada visible. También recoge un tol negativo o NaN.
+    if (!(tol >= APLANADO_TOL_MIN)) tol = APLANADO_TOL_MIN;
     double dx = p3.x - p0.x;
     double dy = p3.y - p0.y;
     double d1 = (c1.x - p0.x) * dy - (c1.y - p0.y) * dx;
@@ -727,16 +752,20 @@ static int ttf_simple(Fuente *f, const uint8_t *p, const uint8_t *fin, int ncont
     return 0;
 }
 
-static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad);
+static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad, int *componentes);
 
 static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, RutaGlifo *r,
-                         int profundidad) {
+                         int profundidad, int *componentes) {
     if (profundidad > GLIFO_PROFUNDIDAD_MAX) return 0;
     for (;;) {
         if (fin - p < 4) return 0;
         uint16_t banderas = u16(p);
         uint16_t gid = u16(p + 2);
         p += 4;
+        // Presupuesto de componentes: sin él, un compuesto que se referencia
+        // a sí mismo muchas veces explota en anchura aunque no añada segmentos.
+        if (*componentes <= 0) return -1;
+        (*componentes)--;
         double dx = 0, dy = 0;
         if (banderas & 0x0001) {  // argumentos de 16 bits
             if (fin - p < 4) return 0;
@@ -773,7 +802,7 @@ static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, RutaGl
         }
         Matriz m = {a, b, c, d, dx, dy};
         size_t desde = r->n;
-        if (ttf_contorno(f, gid, r, profundidad + 1) != 0) return -1;
+        if (ttf_contorno(f, gid, r, profundidad + 1, componentes) != 0) return -1;
         for (size_t k = desde; k < r->n; k++) {
             GlifoSegmento *s = &r->segmentos[k];
             s->destino = matriz_aplica(m, s->destino);
@@ -785,7 +814,7 @@ static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, RutaGl
     return 0;
 }
 
-static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad) {
+static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad, int *componentes) {
     if (gid <= 0 || gid >= f->num_glifos) return 0;
     if (!f->glyf || !f->loca) return 0;
     if (profundidad > GLIFO_PROFUNDIDAD_MAX) return 0;
@@ -799,7 +828,7 @@ static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad) {
     int ncontornos = i16(p);
     p += 10;
     if (ncontornos >= 0) return ttf_simple(f, p, fin, ncontornos, r);
-    return ttf_compuesto(f, p, fin, r, profundidad);
+    return ttf_compuesto(f, p, fin, r, profundidad, componentes);
 }
 
 // ------------------------------------------------------------------ CFF
@@ -983,6 +1012,7 @@ typedef struct {
     int ancho_visto;  // el primer operando de ancho ya se descartó
     int nhints;
     int prof;
+    long operaciones;  // bytecodes ejecutados, subrutinas incluidas
 } T2;
 
 static int t2_linea(T2 *t, double dx, double dy) {
@@ -1024,6 +1054,9 @@ static void t2_ancho(T2 *t, int esperados) {
 
 static int t2_ejecuta(T2 *t, const uint8_t *p, const uint8_t *fin) {
     while (p < fin) {
+        // Contador de operaciones, no solo profundidad: un callsubr que se
+        // multiplica en cascada se corta aunque cada rama sea poco profunda.
+        if (++t->operaciones > T2_OPERACIONES_MAX) return -1;
         int b = *p++;
         if (b >= 32 || b == 28) {
             double v;
@@ -1959,7 +1992,13 @@ static int glifo_carga(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
     if (f->tipo == TIPO_TTF) {
         int gid = ttf_glifo_por_unicode(f, unicode);
         if (gid <= 0) return 0;
-        int res = f->glyf ? ttf_contorno(f, gid, salida, 0) : cff_contorno(f, gid, salida);
+        int res;
+        if (f->glyf) {
+            int componentes = GLIFO_COMPONENTES_MAX;
+            res = ttf_contorno(f, gid, salida, 0, &componentes);
+        } else {
+            res = cff_contorno(f, gid, salida);
+        }
         if (res != 0) return -1;
         if (f->upem > 0) {
             double e = 1.0 / f->upem;
@@ -2062,4 +2101,109 @@ double fuente_area_tinta(Fuente *f, int unicode, double tam) {
     glifo_libre(&r);
     return fabs(area) / 2;
 }
+
+// ------------------------------------------------------------------ pruebas
+
+#ifdef ANACLETO_PRUEBAS
+
+static void pon_u16(uint8_t *p, unsigned v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+size_t fuente_prueba_segmentos_max(void) {
+    return GLIFO_SEGMENTOS_MAX;
+}
+
+long fuente_prueba_operaciones_max(void) {
+    return T2_OPERACIONES_MAX;
+}
+
+int fuente_prueba_aplanar(Punto p0, Punto c1, Punto c2, Punto p3, double tol, RutaGlifo *r) {
+    if (!r) return -1;
+    glifo_inicia(r);
+    if (aplanar_curva(r, p0, c1, c2, p3, tol, 0) != 0) {
+        glifo_libre(r);
+        return -1;
+    }
+    return (int)r->n;
+}
+
+int fuente_prueba_t2(const uint8_t *datos, size_t n) {
+    if (!datos) return -1;
+    RutaGlifo r;
+    glifo_inicia(&r);
+    T2 t;
+    memset(&t, 0, sizeof t);
+    t.r = &r;  // sin fuente: `datos` no debe llevar callsubr ni callgsubr
+    int res = t2_ejecuta(&t, datos, n);
+    glifo_libre(&r);
+    return res;
+}
+
+int fuente_prueba_compuesto(int niveles, int hijos, int puntos, size_t *segmentos) {
+    if (segmentos) *segmentos = 0;
+    if (niveles < 1 || niveles > 32 || hijos < 1 || hijos > 100 || puntos < 0 || puntos > 100)
+        return -1;
+    int nglifos = niveles + 2;
+    size_t compuesto = 10 + (size_t)hijos * 6;  // cabecera + banderas, gid y 2 argumentos
+    size_t simple = puntos >= 3 ? 14 + (size_t)puntos * 5 : 0;
+    if (simple & 1) simple++;  // loca corta: desplazamientos pares
+    size_t total = (size_t)niveles * compuesto + simple;
+    if (total / 2 > 0xFFFF) return -1;
+    uint8_t *glyf = (uint8_t *)calloc(1, total);
+    uint8_t *loca = (uint8_t *)calloc((size_t)nglifos + 1, 2);
+    if (!glyf || !loca) {
+        free(glyf);
+        free(loca);
+        return -1;
+    }
+    size_t pos = 0;
+    for (int k = 1; k <= niveles; k++) {
+        uint8_t *g = glyf + pos;
+        pon_u16(g, 0xFFFF);  // ncontornos = -1: compuesto
+        for (int j = 0; j < hijos; j++) {
+            uint8_t *c = g + 10 + (size_t)j * 6;
+            pon_u16(c, j + 1 < hijos ? 0x0020 : 0);  // más componentes
+            pon_u16(c + 2, (unsigned)(k + 1));       // gid referenciado
+            pon_u16(c + 4, 0);                        // dx, dy
+        }
+        pos += compuesto;
+    }
+    if (simple > 0) {
+        uint8_t *g = glyf + pos;
+        pon_u16(g, 1);  // un contorno
+        pon_u16(g + 10, (unsigned)(puntos - 1));
+        for (int q = 0; q < puntos; q++) g[14 + q] = 0x01;  // en curva, deltas de 16 bits (cero)
+    }
+    pon_u16(loca, 0);
+    pon_u16(loca + 2, 0);  // glifo 0 vacío: el 1 empieza en 0
+    for (int k = 2; k <= niveles + 1; k++)
+        pon_u16(loca + (size_t)k * 2, (unsigned)((size_t)(k - 1) * compuesto / 2));
+    pon_u16(loca + (size_t)nglifos * 2, (unsigned)(total / 2));
+
+    Fuente *f = (Fuente *)calloc(1, sizeof *f);
+    if (!f) {
+        free(glyf);
+        free(loca);
+        return -1;
+    }
+    f->upem = 1000;
+    f->num_glifos = nglifos;
+    f->loca = loca;
+    f->glyf = glyf;
+    f->glyf_fin = glyf + total;
+    RutaGlifo r;
+    glifo_inicia(&r);
+    int componentes = GLIFO_COMPONENTES_MAX;
+    int res = ttf_contorno(f, 1, &r, 0, &componentes);
+    if (segmentos) *segmentos = r.n;
+    glifo_libre(&r);
+    fuente_libre(f);
+    free(glyf);
+    free(loca);
+    return res;
+}
+
+#endif  // ANACLETO_PRUEBAS
 

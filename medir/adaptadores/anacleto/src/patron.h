@@ -33,7 +33,8 @@
 typedef struct Patron Patron;
 
 // Estado de un pintado: pila de matrices para el límite de profundidad y la
-// detección de ciclos, y caché de colores medios.
+// detección de ciclos, presupuesto de celdas compartido por todos los niveles y
+// caché de colores medios.
 typedef struct PintorPatron PintorPatron;
 
 // Pinta el contenido de una celda. `hijo` es el patrón de la celda; `m` lleva su
@@ -95,8 +96,15 @@ void pintor_patron_libre(PintorPatron *pp);
 // Callback para las celdas menores que un píxel (relleno de color medio).
 void pintor_patron_color(PintorPatron *pp, PintaColor cb, void *ctx);
 
-// Vacía la caché de colores medios y reinicia sus contadores (útil si el llamador
-// cambia el contenido o los hijos de los patrones que ya se habían consultado).
+// Presupuesto de celdas de cada pintado: se comparte entre todos sus niveles
+// anidados y se recarga al empezar uno nuevo. Cuando una llamada no cabe entera,
+// su región se resume con el color medio (o se abandona sin callback de color).
+// `celdas <= 0` restaura el valor por defecto.
+void pintor_patron_presupuesto(PintorPatron *pp, double celdas);
+
+// Vacía la caché de colores medios y reinicia sus contadores y el presupuesto
+// (útil si el llamador cambia el contenido o los hijos de los patrones que ya se
+// habían consultado).
 void pintor_patron_limpiar(PintorPatron *pp);
 
 // Aciertos y fallos de la caché de colores medios, para depurar y probar.
@@ -107,7 +115,9 @@ void pintor_patron_estadisticas(const PintorPatron *pp, size_t *aciertos, size_t
 // debajo de un píxel), no recorre nada y rellena la región con el color medio
 // usando el callback de color del pintor (sin él, esas celdas no se pintan). `m`
 // lleva el espacio de usuario a dispositivo. Sin efecto si la matriz es singular,
-// la región es vacía o se supera el límite de profundidad.
+// la región es vacía o se supera el límite de profundidad. El trabajo total está
+// acotado por el presupuesto de celdas del pintor (ver
+// pintor_patron_presupuesto), compartido entre los niveles anidados.
 void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
                    PintaCelda cb, void *ctx);
 

@@ -20,6 +20,10 @@
 #define TOL_CELDA (0.25 / 255.0)  // variación de color tolerada dentro de una celda
 #define PARCHE_PASOS 8  // teselado de los parches Coons y tensor
 #define BLOQUE 8        // lado de los bloques de la máscara jerárquica de mallas
+// Tope de /VerticesPerRow en el tipo 5: dos filas de 1 M de vértices con el
+// máximo de componentes (34 floats) ocupan ~285 MB. Más que eso es una
+// petición desmedida del documento, no un sombreado que se pueda dibujar.
+#define MALLA_MAX_COLUMNAS (1 << 20)
 
 // ---------------------------------------------------------------- lienzo
 
@@ -723,7 +727,16 @@ static AEstado pintar_tipo5(Malla *m, const SombraDef *def) {
     if (def->columnas < 2) return A_ERR_FORMATO;
     int ncomp = def->ncomp;
     if (ncomp < 1 || ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    // /VerticesPerRow viene del PDF: se acota antes de reservar para que un
+    // valor enorme no intente dos filas de decenas de GB.
+    if (def->columnas > MALLA_MAX_COLUMNAS) return A_ERR_LIMITE;
     int paso = 2 + ncomp;
+    // Una fila completa no puede pedir más bits que el flujo entero. Así un
+    // /VerticesPerRow que no cabe en los datos se rechaza sin reservar.
+    uint64_t bits_vertice =
+        2 * (uint64_t)def->bits_coord + (uint64_t)ncomp * (uint64_t)def->bits_comp;
+    if ((uint64_t)def->columnas * bits_vertice > (uint64_t)def->datos_len * 8)
+        return A_ERR_FORMATO;
     size_t tam = (size_t)def->columnas * (size_t)paso;
     float *fila_a = a_malloc(tam * sizeof(float));
     float *fila_b = a_malloc(tam * sizeof(float));

@@ -311,6 +311,77 @@ static void prueba_sustituta_compartida(void) {
     }
 }
 
+// La tolerancia del aplanado se acota por abajo: con una Tf minúscula no debe
+// llegar a la profundidad máxima (2^18 segmentos por curva).
+static void prueba_tolerancia_aplanado(void) {
+    Punto p0 = {0, 0}, c1 = {0, 1}, c2 = {1, 1}, p3 = {1, 0};
+    RutaGlifo fina, gruesa;
+    int n_fina = fuente_prueba_aplanar(p0, c1, c2, p3, 1e-12, &fina);
+    int n_gruesa = fuente_prueba_aplanar(p0, c1, c2, p3, 1e-3, &gruesa);
+    comprueba(n_fina > 0 && n_gruesa > 0, "aplanado de la curva");
+    comprueba(n_fina == n_gruesa, "la tolerancia se acota por abajo");
+    comprueba(n_fina <= 4096, "sin explosión de segmentos");
+    glifo_libre(&fina);
+    glifo_libre(&gruesa);
+
+    // Un punto de control no finito no se subdivide: sale una sola línea.
+    Punto malo = {NAN, 0};
+    RutaGlifo una;
+    comprueba(fuente_prueba_aplanar(p0, malo, c2, p3, 1e-3, &una) == 1,
+              "control no finito: una sola línea");
+    glifo_libre(&una);
+}
+
+// El tope de segmentos corta la ruta con error en vez de crecer sin fin.
+static void prueba_tope_segmentos(void) {
+    size_t tope = fuente_prueba_segmentos_max();
+    comprueba(tope > 0, "tope de segmentos definido");
+    RutaGlifo r;
+    glifo_inicia(&r);
+    Punto p = {0, 0};
+    comprueba(glifo_mover(&r, p) == 0, "primer segmento");
+    for (;;) {
+        if (glifo_linea(&r, p) != 0) break;
+    }
+    comprueba(r.n == tope, "la ruta se corta en el tope");
+    glifo_libre(&r);
+}
+
+// El contador de operaciones corta un charstring largo aunque no haya
+// profundidad: «0 hmoveto» repetido.
+static void prueba_tope_operaciones(void) {
+    long tope = fuente_prueba_operaciones_max();
+    comprueba(tope > 0, "tope de operaciones definido");
+    if (tope <= 0) return;
+    size_t n = (size_t)tope * 2 + 64;
+    uint8_t *datos = (uint8_t *)malloc(n);
+    comprueba(datos != NULL, "memoria para el charstring");
+    if (!datos) return;
+    for (size_t k = 0; k + 1 < n; k += 2) {
+        datos[k] = 139;    // 0
+        datos[k + 1] = 22;  // hmoveto
+    }
+    comprueba(fuente_prueba_t2(datos, n) == -1, "el contador corta la cascada");
+    free(datos);
+    static const uint8_t corto[] = {139, 22, 139, 22};
+    comprueba(fuente_prueba_t2(corto, sizeof corto) == 0, "charstring corto");
+}
+
+// Un compuesto que se referencia en exponencial se corta con error, y uno
+// normal dibuja: sin fuentes del sistema.
+static void prueba_compuesto_acotado(void) {
+    size_t segs = 0;
+    comprueba(fuente_prueba_compuesto(2, 3, 4, &segs) == 0, "compuesto normal");
+    comprueba(segs > 0, "el compuesto normal dibuja");
+    // 100 referencias por nivel y 16 niveles son 100^16 sin presupuesto.
+    segs = 0;
+    comprueba(fuente_prueba_compuesto(16, 100, 0, &segs) == -1, "compuesto acotado");
+    comprueba(segs == 0, "nada dibujado al cortarse");
+    // Una expansión que además acumula segmentos también se corta.
+    comprueba(fuente_prueba_compuesto(4, 100, 20, &segs) == -1,
+              "expansión con segmentos acotada");
+}
+
 static void prueba_incrustada(void) {
     static const char *const candidatas[] = {
         "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -369,6 +440,10 @@ int main(void) {
     prueba_cache_orden();
     prueba_cache_expulsion();
     prueba_sustituta_compartida();
+    prueba_tolerancia_aplanado();
+    prueba_tope_segmentos();
+    prueba_tope_operaciones();
+    prueba_compuesto_acotado();
     prueba_incrustada();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);

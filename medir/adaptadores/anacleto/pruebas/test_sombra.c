@@ -365,6 +365,45 @@ static void prueba_tipo5_16(void) {
     lienzo_libre(l);
 }
 
+// /VerticesPerRow desmedido o incoherente con el flujo: se rechaza antes de
+// reservar las dos filas (con el valor de abajo serían decenas de GB).
+static void prueba_tipo5_columnas_absurda(void) {
+    Lienzo *l = lienzo_nuevo(20, 20, 3);
+    memset(l->datos, 7, (size_t)20 * 20 * 3);
+    FlujoBits f;
+    flujo_init(&f);
+    // Dos filas de dos vértices: el flujo es válido, el número de columnas no.
+    for (int j = 0; j < 2; j++) {
+        for (int i = 0; i < 2; i++) {
+            flujo_bits(&f, (unsigned)(i * 255), 8);  // x
+            flujo_bits(&f, (unsigned)(j * 255), 8);  // y
+            flujo_bits(&f, 128, 8);                  // r
+            flujo_bits(&f, 128, 8);                  // g
+            flujo_bits(&f, 128, 8);                  // b
+        }
+    }
+    SombraDef def = {0};
+    def.tipo = SOMBRA_MALLA_RETICULA;
+    def.ncomp = 3;
+    def.datos = f.datos;
+    def.datos_len = flujo_bytes(&f);
+    def.bits_coord = 8;
+    def.bits_comp = 8;
+    def.alinear_filas = 1;
+    const double dec[10] = {0, 255, 0, 255, 0, 1, 0, 1, 0, 1};
+    memcpy(def.decode, dec, sizeof dec);
+    // Muy por encima del tope: ni se intenta la reserva.
+    def.columnas = 1 << 30;
+    AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 20, 20}, NULL, NULL);
+    COMPROBAR(est == A_ERR_LIMITE, "tipo 5 con columnas desmedidas devolvió %d", (int)est);
+    // Dentro del tope pero imposible con este flujo: una fila no cabe en los datos.
+    def.columnas = 100;
+    est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 20, 20}, NULL, NULL);
+    COMPROBAR(est == A_ERR_FORMATO, "tipo 5 con columnas incoherentes devolvió %d", (int)est);
+    comprobar_pixel(l, 10, 10, 7, 7, 7, 0);  // el lienzo no se tocó
+    lienzo_libre(l);
+}
+
 // ---------------------------------------------------------------- tipo 4
 
 static void vertice4(FlujoBits *f, int flag, int x, int y, int r, int g, int b) {
@@ -890,6 +929,7 @@ int main(void) {
     prueba_tipo3_sin_extender();
     prueba_tipo5();
     prueba_tipo5_16();
+    prueba_tipo5_columnas_absurda();
     prueba_tipo4();
     prueba_tipo4_abanico();
     prueba_pliegue();

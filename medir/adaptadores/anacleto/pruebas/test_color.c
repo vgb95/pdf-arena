@@ -1,14 +1,20 @@
 // Pruebas de los espacios de color y de la conversión a RGB.
 //
-// No necesitan pdf.h: usan los constructores directos de color.h. Cubren las
-// conversiones conocidas de Gray, RGB, CMYK, CalGray, CalRGB, Lab, Indexed,
-// ICCBased, Separation y DeviceN, y comprueban que la ruta rápida por píxel
-// coincide con la general.
+// Casi todas no necesitan pdf.h: usan los constructores directos de color.h.
+// Cubren las conversiones conocidas de Gray, RGB, CMYK, CalGray, CalRGB, Lab,
+// Indexed, ICCBased, Separation y DeviceN, y comprueban que la ruta rápida por
+// píxel coincide con la general. La última construye un PDF mínimo con una
+// función que se referencia a sí misma y lo abre con pdf_abrir.
+#define _POSIX_C_SOURCE 200809L
+
 #include "color.h"
+#include "pdf.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 static int fallos;
 static int comprobaciones;
@@ -454,6 +460,117 @@ static void prueba_sin_espacio(void) {
     comprueba(color_espacio(NULL, NULL) == NULL, "sin objeto no hay espacio");
 }
 
+// --- función que se referencia a sí misma ---------------------------------
+//
+// Una función tipo 3 cuyo /Functions apunta a ella misma por referencia
+// indirecta. Antes de acotar la profundidad, funcion_pdf la seguía sin fin y
+// desbordaba la pila. El PDF se construye a mano y se abre con pdf_abrir, como
+// en las pruebas de pdf.
+
+typedef struct {
+    char *p;
+    size_t n, cap;
+} Buf;
+
+static void b_reservar(Buf *b, size_t extra) {
+    size_t necesitado, cap;
+    char *p;
+    if (extra > SIZE_MAX - b->n) {
+        fprintf(stderr, "color: desbordamiento\n");
+        exit(2);
+    }
+    necesitado = b->n + extra;
+    if (necesitado <= b->cap) return;
+    cap = b->cap ? b->cap : 256;
+    while (cap < necesitado) cap *= 2;
+    p = realloc(b->p, cap);
+    if (!p) {
+        fprintf(stderr, "color: sin memoria\n");
+        exit(2);
+    }
+    b->p = p;
+    b->cap = cap;
+}
+
+static void b_datos(Buf *b, const char *d, size_t n) {
+    b_reservar(b, n);
+    if (n) memcpy(b->p + b->n, d, n);
+    b->n += n;
+}
+
+static void b_texto(Buf *b, const char *s) {
+    b_datos(b, s, strlen(s));
+}
+
+// Añade "N 0 obj ... endobj" y apunta el desplazamiento de la cabecera.
+static void b_objeto(Buf *b, size_t *off, int num, const char *cuerpo) {
+    char cab[48];
+    int n;
+    off[num] = b->n;
+    n = snprintf(cab, sizeof cab, "%d 0 obj\n", num);
+    b_datos(b, cab, (size_t)n);
+    b_texto(b, cuerpo);
+    b_texto(b, "\nendobj\n");
+}
+
+static void prueba_funcion_ciclica(void) {
+    enum { N_OBJ = 5 };  // 0 libre, 1 catálogo, 2 páginas, 3 función, 4 espacio
+    size_t off[N_OBJ] = {0};
+    Buf b = {0};
+    char ruta[4096];
+    char linea[128];
+    const char *dir = getenv("TMPDIR");
+    PdfDoc *d = NULL;
+    ColorEspacio *cs;
+    const float medio[1] = {0.5f};
+    uint8_t rgb[3];
+    size_t escrito = 0, inicio;
+    int fd, i, n;
+    if (!dir || !*dir) dir = ".";
+    b_texto(&b, "%PDF-1.4\n");
+    b_objeto(&b, off, 1, "<< /Type /Catalog /Pages 2 0 R /X 4 0 R >>");
+    b_objeto(&b, off, 2, "<< /Type /Pages /Kids [] /Count 0 >>");
+    b_objeto(&b, off, 3,
+             "<< /FunctionType 3 /Domain [0 1] /Functions [3 0 R] /Bounds [] /Encode [0 1] >>");
+    b_objeto(&b, off, 4, "[/Separation /Tinta /DeviceGray 3 0 R]");
+    inicio = b.n;
+    b_texto(&b, "xref\n0 5\n");
+    b_texto(&b, "0000000000 65535 f \n");
+    for (i = 1; i < N_OBJ; i++) {
+        n = snprintf(linea, sizeof linea, "%010zu 00000 n \n", off[i]);
+        b_datos(&b, linea, (size_t)n);
+    }
+    n = snprintf(linea, sizeof linea,
+                 "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", inicio);
+    b_datos(&b, linea, (size_t)n);
+    snprintf(ruta, sizeof ruta, "%s/anacleto_color_XXXXXX", dir);
+    fd = mkstemp(ruta);
+    comprueba(fd >= 0, "hay temporal para el PDF de la función cíclica");
+    if (fd >= 0) {
+        while (escrito < b.n) {
+            ssize_t r = write(fd, b.p + escrito, b.n - escrito);
+            if (r <= 0) break;
+            escrito += (size_t)r;
+        }
+        close(fd);
+        comprueba(escrito == b.n, "el PDF de la función cíclica se escribe entero");
+        comprueba(pdf_abrir(ruta, &d) == A_OK && d != NULL, "abre el PDF de la función cíclica");
+        unlink(ruta);
+    }
+    free(b.p);
+    if (!d) return;
+    cs = color_espacio(d, pdf_dict_get(pdf_catalogo(d), "X"));
+    comprueba(cs != NULL, "el espacio con función cíclica se crea");
+    if (cs) {
+        color_convertir(cs, medio, 1, rgb);
+        // El ciclo se corta como una subfunción ausente: el tinte sale 0.
+        comprueba(rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0,
+                  "la función cíclica se corta en cero sin caer");
+        color_espacio_libre(cs);
+    }
+    pdf_cerrar(d);
+}
+
 int main(void) {
     prueba_gray();
     prueba_rgb();
@@ -475,6 +592,7 @@ int main(void) {
     prueba_iccbased_menos_componentes();
     prueba_componentes_que_faltan();
     prueba_sin_espacio();
+    prueba_funcion_ciclica();
     if (fallos == 0) {
         printf("color: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;

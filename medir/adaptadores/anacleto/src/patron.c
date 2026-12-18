@@ -4,8 +4,9 @@
 // Ataca `babel`: 42 niveles de patrones de mosaico, 10×10 celdas por nivel y dos
 // variantes por nivel. Recorrer las 10^84 celdas no es viable; lo que sostiene el
 // caso es el recorte rápido a la región pedida, el corte cuando el periodo de la
-// celda mide menos que un píxel (la región se rellena con el color medio) y la
-// memoria de colores medios por patrón y escala.
+// celda mide menos que un píxel (la región se rellena con el color medio), la
+// memoria de colores medios por patrón y escala y el presupuesto de celdas por
+// pintado, que acota el trabajo total aunque cada nivel cambie la matriz.
 #include "patron.h"
 
 #define PATRON_MAX_PROFUNDIDAD 4096
@@ -17,6 +18,12 @@
 // Tope de seguridad: una región absurda no puede colgar el lector recorriendo
 // celdas. Por encima se usa el color medio, que a esa densidad es lo correcto.
 #define PATRON_MAX_CELDAS 67108864.0  // 2^26
+// Presupuesto de celdas de un pintado completo. Se comparte entre todos los
+// niveles anidados y solo se recarga al empezar uno nuevo: con matrices que
+// cambian un poco en cada nivel (escala ×0,99) el corte de ciclos no dispara,
+// pero el trabajo total sí queda acotado. Al agotarse, la región que no cabe se
+// resume con su color medio (o se abandona si no hay callback de color).
+#define PATRON_PRESUPUESTO_CELDAS 16777216.0  // 2^24
 
 // ------------------------------------------------------------------ estructuras
 
@@ -67,6 +74,8 @@ typedef struct {
 struct PintorPatron {
     int max_profundidad;
     int profundidad;
+    double presupuesto;        // celdas que quedan en el pintado en curso
+    double presupuesto_total;  // con el que empieza cada pintado
     MarcoPintura *pila;
     MarcoMedia *pila_media;
     PintaColor cb_color;
@@ -432,6 +441,8 @@ PintorPatron *pintor_patron_nuevo(int max_profundidad) {
     PintorPatron *pp = a_calloc(1, sizeof *pp);
     if (!pp) return NULL;
     pp->max_profundidad = max_profundidad;
+    pp->presupuesto_total = PATRON_PRESUPUESTO_CELDAS;
+    pp->presupuesto = pp->presupuesto_total;
     pp->cap_cache = PATRON_CACHE_MINIMA;
     pp->pila = a_calloc((size_t)max_profundidad, sizeof *pp->pila);
     pp->pila_media = a_calloc((size_t)max_profundidad, sizeof *pp->pila_media);
@@ -457,12 +468,21 @@ void pintor_patron_color(PintorPatron *pp, PintaColor cb, void *ctx) {
     pp->ctx_color = ctx;
 }
 
+void pintor_patron_presupuesto(PintorPatron *pp, double celdas) {
+    if (!pp) return;
+    if (!(celdas > 0.0) || !isfinite(celdas)) celdas = PATRON_PRESUPUESTO_CELDAS;
+    pp->presupuesto_total = celdas;
+    // Nunca se recarga a mitad de un pintado: el anidamiento gasta del mismo.
+    if (pp->profundidad == 0) pp->presupuesto = celdas;
+}
+
 void pintor_patron_limpiar(PintorPatron *pp) {
     if (!pp) return;
     memset(pp->cache, 0, pp->cap_cache * sizeof *pp->cache);
     pp->n_cache = 0;
     pp->aciertos = 0;
     pp->fallos = 0;
+    pp->presupuesto = pp->presupuesto_total;
 }
 
 void pintor_patron_estadisticas(const PintorPatron *pp, size_t *aciertos, size_t *fallos) {
@@ -497,6 +517,10 @@ void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
                    PintaCelda cb, void *ctx) {
     if (!pp || !p || !cb || !rect_con_area(region) || !rect_con_area(p->bbox)) return;
     if (pp->profundidad >= pp->max_profundidad) return;
+
+    // Un pintado nuevo (nada en la pila) recarga el presupuesto; el anidamiento
+    // no: los niveles hijos gastan del mismo.
+    if (pp->profundidad == 0) pp->presupuesto = pp->presupuesto_total;
 
     Matriz me = matriz_mul(m, p->matriz);
     Matriz inv;
@@ -549,11 +573,21 @@ void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
         return;
     }
 
-    if (!((imax_d - imin_d + 1.0) * (jmax_d - jmin_d + 1.0) <= PATRON_MAX_CELDAS)) {
+    const double nceldas = (imax_d - imin_d + 1.0) * (jmax_d - jmin_d + 1.0);
+    if (!(nceldas <= PATRON_MAX_CELDAS)) {
         if (pp->cb_color) rellena_media(pp, p, me, region);
         pp->profundidad--;
         return;
     }
+    // Presupuesto del pintado: si esta llamada no cabe entera, se resume la
+    // región con el color medio en vez de pintar solo una parte; sin callback
+    // de color se abandona.
+    if (!(nceldas <= pp->presupuesto)) {
+        if (pp->cb_color) rellena_media(pp, p, me, region);
+        pp->profundidad--;
+        return;
+    }
+    pp->presupuesto -= nceldas;
 
     const double LIMITE = 4611686018427387904.0;  // 2^62: deja sitio a i+1
     // El cast de double a int64_t solo está definido dentro de rango. Se acotan

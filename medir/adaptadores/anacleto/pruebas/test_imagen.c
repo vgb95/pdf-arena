@@ -53,9 +53,35 @@ static FuenteImagen fuente(int64_t ancho, int64_t alto, int bpc, ImEspacio espac
 }
 
 // Puente falso con el analizador: el objeto de prueba es una FuenteImagen.
+// imagen_dibujar libera lo que entrega el puente (los datos y los de la cadena
+// /SMask), así que se copian al montón como haría pdf_stream; la estructura del
+// /SMask es una ranura estática, como las del puente real.
+static FuenteImagen puente_smask_falso;
+
+static uint8_t *copiar_datos(const uint8_t *p, size_t n) {
+    if (!p) return NULL;
+    uint8_t *c = a_malloc(n);
+    if (c) memcpy(c, p, n);
+    return c;
+}
+
 AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
     (void)d;
     *f = *(const FuenteImagen *)obj;
+    f->datos = copiar_datos(f->datos, f->n_datos);
+    if (!f->datos && f->n_datos) return A_ERR_MEMORIA;
+    if (f->smask) {
+        puente_smask_falso = *f->smask;
+        FuenteImagen *s = &puente_smask_falso;
+        s->datos = copiar_datos(s->datos, s->n_datos);
+        if (!s->datos && s->n_datos) {
+            free((void *)f->datos);
+            f->datos = NULL;
+            return A_ERR_MEMORIA;
+        }
+        s->smask = NULL;  // las pruebas no anidan más
+        f->smask = s;
+    }
     return A_OK;
 }
 
@@ -746,6 +772,31 @@ static void prueba_dibujo_alfa(void) {
     lienzo_libre(l);
 }
 
+// Dos dibujos de la misma imagen: imagen_dibujar libera en cada llamada lo que
+// le entrega el puente (los datos y los de su /SMask), así que la segunda no
+// toca memoria liberada y al terminar no queda nada vivo. Con ASan
+// (detect_leaks) una fuga o un doble libre se ven al salir.
+static void prueba_dibujo_repetido(void) {
+    static const uint8_t rgb[3] = {255, 0, 0};
+    static const uint8_t gris[1] = {128};
+    FuenteImagen mascara = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, gris, 1);
+    FuenteImagen f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, rgb, 3);
+    f.smask = &mascara;
+    Lienzo *l = lienzo_nuevo(1, 1);
+    COMPROBAR(l != NULL);
+    if (!l) return;
+    Matriz m = {1, 0, 0, 1, 0, 0};
+    for (int i = 0; i < 2; i++) {
+        lienzo_borrar(l);
+        COMPROBAR(imagen_dibujar(NULL, (const PdfObj *)&f, l, m, rect_vacio()) == A_OK);
+        const uint8_t *d = lienzo_datos(l);
+        // Rojo premultiplicado por el alfa del /SMask (128/255).
+        COMPROBAR_IGUAL(d[0], 128);
+        COMPROBAR_IGUAL(d[3], 128);
+    }
+    lienzo_libre(l);
+}
+
 #ifdef ANACLETO_PRUEBAS
 // La ruta NEON de la suma de cajas frente a la escalar, con un ancho que no es
 // múltiplo del bloque de 16 píxeles y una caja que obliga a volcar los
@@ -801,6 +852,24 @@ static void prueba_medir(void) {
     COMPROBAR_IGUAL(c.pixeles, 2147488281ULL);  // 46341² desborda 32 bits
     COMPROBAR(c.pixeles > 0x7fffffffULL);
     COMPROBAR_IGUAL(c.bytes, 6442464843ULL);    // 139023 bytes por fila x 46341
+}
+
+// /Width mentiroso con un flujo corto: no se reserva una fila de gigabytes ni
+// se toca memoria por el tamaño declarado; se rechaza por el tope.
+static void prueba_fila_mentirosa(void) {
+    static const uint8_t datos[1] = {0};
+    ImagenReducida im;
+
+    // 2.000 M px x 3 componentes x 8 bits: 6 GB de muestras por fila.
+    FuenteImagen f = fuente(2000000000, 1, 8, IM_ESPACIO_RGB, 3, datos, 1);
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_LIMITE);
+    imagen_reducida_liberar(&im);
+
+    // Muestras pequeñas (30 M px a 1 bit: 3,75 MB) pero 90 MB de RGB
+    // intermedio: tampoco se reserva.
+    f = fuente(30000000, 1, 1, IM_ESPACIO_GRAY, 1, datos, 1);
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_LIMITE);
+    imagen_reducida_liberar(&im);
 }
 
 static void prueba_rechazos(void) {
@@ -860,10 +929,12 @@ int main(void) {
     prueba_flate();
     prueba_dibujo();
     prueba_dibujo_alfa();
+    prueba_dibujo_repetido();
 #ifdef ANACLETO_PRUEBAS
     prueba_neon_escalar();
 #endif
     prueba_medir();
+    prueba_fila_mentirosa();
     prueba_rechazos();
     printf("%d comprobaciones, %d fallos\n", comprobaciones, fallos);
     return fallos ? 1 : 0;

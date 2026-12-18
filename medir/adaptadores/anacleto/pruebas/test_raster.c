@@ -832,6 +832,89 @@ static void prueba_coordenadas_enormes(void) {
     escena_libre(e);
 }
 
+// Muchos puntos en una sola ruta: más que la capacidad inicial y aún en doble
+// (por debajo del umbral de compactación). Cada punto son DOS dobles y la
+// reserva tiene que dar los dos; con una reserva corta, ASan lo ve como
+// heap-buffer-overflow al escribir la segunda coordenada.
+static void prueba_ruta_muchos_puntos(void) {
+    Escena e = escena_u8(32, 32);
+    for (int vuelta = 0; vuelta < 4; vuelta++) {
+        ruta_mover(e.r, 4, 4);
+        for (int x = 5; x <= 24; x++) ruta_linea(e.r, x, 4);
+        for (int y = 5; y <= 24; y++) ruta_linea(e.r, 24, y);
+        for (int x = 23; x >= 4; x--) ruta_linea(e.r, x, 24);
+        for (int y = 23; y >= 4; y--) ruta_linea(e.r, 4, y);
+        ruta_cerrar(e.r);
+    }
+    comprueba(!ruta_rota(e.r), "muchos puntos: la ruta de 324 puntos no se trunca");
+    Rect caja = ruta_caja(e.r);
+    comprueba(caja.x0 == 4 && caja.y0 == 4 && caja.x1 == 24 && caja.y1 == 24,
+              "muchos puntos: la caja cubre todos los puntos");
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    long suma = suma_alfa(e.l);
+    comprueba(labs(suma - 20 * 20 * 255) <= 400,
+              "muchos puntos: el cuadrado de 20x20 se rellena entero");
+    escena_libre(e);
+}
+
+// Curva degenerada: cuerda corta y puntos de control enormes pero finitos
+// (1e150: con valores mayores los cuadrados desbordan a infinito y la prueba
+// de planitud se cumple sola). La relación entre el error y la cuerda no cambia
+// al subdividir, así que nunca se considera plana: corta el tope de nivel y, en
+// una ruta con muchas, el presupuesto de segmentos. Al cortarse, la ruta de
+// destino se marca rota y el dibujo se descarta entero.
+static void prueba_curva_degenerada(void) {
+    Escena e = escena_u8(32, 32);
+    // 400 curvas: con 4096 hojas cada una, muy por encima del presupuesto.
+    for (int i = 0; i < 400; i++) {
+        double x = 8.0 + (double)(i % 8);
+        double y = 8.0 + (double)((i / 8) % 8);
+        ruta_mover(e.r, x, y);
+        ruta_curva(e.r, x, 1e150, x, -1e150, x + 1, y);
+    }
+    double t0 = ahora();
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    double dt = ahora() - t0;
+    comprueba(dt < 10.0, "curva degenerada: el relleno termina rápido");
+    comprueba(suma_alfa(e.l) == 0,
+              "curva degenerada: la ruta cortada no se pinta a medias (relleno)");
+
+    lienzo_borrar(e.l);
+    pintor_grosor(e.p, 2);
+    t0 = ahora();
+    pintor_trazar(e.p, e.r);
+    dt = ahora() - t0;
+    comprueba(dt < 10.0, "curva degenerada: el trazo termina rápido");
+    comprueba(suma_alfa(e.l) == 0,
+              "curva degenerada: la ruta cortada no se pinta a medias (trazo)");
+
+    // El pintor queda sano: una forma normal se sigue dibujando.
+    ruta_reiniciar(e.r);
+    ruta_rect(e.r, 4, 4, 8, 8);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 64 * 255, "curva degenerada: después se dibuja con normalidad");
+    escena_libre(e);
+}
+
+// Un punto de control no finito (una matriz con infinitos aplicada a una
+// coordenada 0 da NaN) haría que la prueba de planitud fuese NaN y no se
+// cumpliese nunca. Se corta en el acto y se entrega la cuerda al destino
+// finito, así que el subcamino no se pierde.
+static void prueba_curva_no_finita(void) {
+    Escena e = escena_u8(32, 32);
+    ruta_mover(e.r, 4, 4);
+    ruta_curva(e.r, INFINITY, 4, NAN, 4, 28, 4);
+    ruta_linea(e.r, 4, 28);
+    ruta_cerrar(e.r);
+    double t0 = ahora();
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    double dt = ahora() - t0;
+    comprueba(dt < 1.0, "curva no finita: termina en el acto");
+    espera_alfa(e.l, 6, 6, 255, 0, "curva no finita: la cuerda al destino finito se pinta");
+    espera_alfa(e.l, 26, 26, 0, 0, "curva no finita: fuera del triángulo no hay nada");
+    escena_libre(e);
+}
+
 // ------------------------------------------------------------------ color
 
 static void prueba_color_y_opacidad(void) {
@@ -1317,6 +1400,9 @@ int main(void) {
     prueba_guion_subpixel();
     prueba_matrices();
     prueba_coordenadas_enormes();
+    prueba_ruta_muchos_puntos();
+    prueba_curva_degenerada();
+    prueba_curva_no_finita();
     prueba_color_y_opacidad();
     prueba_opaco();
     prueba_opaco_igual_que_mezcla();

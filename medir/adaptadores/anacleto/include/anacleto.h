@@ -30,7 +30,7 @@ static inline Matriz matriz_identidad(void) {
     return (Matriz){1, 0, 0, 1, 0, 0};
 }
 
-// m · n: aplica primero n y después m.
+// m · n con vectores fila: aplica primero m y después n (x·m·n).
 static inline Matriz matriz_mul(Matriz m, Matriz n) {
     return (Matriz){
         m.a * n.a + m.b * n.c,

@@ -1,8 +1,12 @@
 // Pruebas del núcleo del documento PDF de Anacleto.
 //
 // Se compilan y ejecutan con:
-//   cc -std=c11 -Wall -Wextra -O2 -I include -I src pruebas/test_pdf.c src/pdf.c src/inflar.c -o prueba_pdf
+//   cc -std=c11 -Wall -Wextra -O2 -DANACLETO_PRUEBAS -I include -I src \
+//      pruebas/test_pdf.c src/pdf.c src/inflar.c -o prueba_pdf
 //   ./prueba_pdf
+//
+// ANACLETO_PRUEBAS baja el tope de descompresión de pdf.c, para poder probar
+// que un flujo que se expande sin medida se corta sin gastar gigabytes.
 //
 // Los PDFs se construyen a mano en memoria (xref clásica, xref stream con
 // object stream, cadena /Prev, startxref roto) y se escriben a un fichero
@@ -625,6 +629,46 @@ static int contenido_con_filtro(const uint8_t *datos, size_t n, const char *filt
     return bien;
 }
 
+#ifdef ANACLETO_PRUEBAS
+// Escribe un código LZW con el ancho de bits indicado, MSB primero.
+static void lzw_escribir(Buf *b, uint32_t *acumulado, int *n_bits, int codigo, int bits) {
+    *acumulado = (*acumulado << bits) | (uint32_t)codigo;
+    *n_bits += bits;
+    while (*n_bits >= 8) {
+        uint8_t byte = (uint8_t)(*acumulado >> (*n_bits - 8));
+        b_datos(b, &byte, 1);
+        *n_bits -= 8;
+    }
+    *acumulado &= (1u << *n_bits) - 1;
+}
+
+// Bomba LZW: tras limpiar, los códigos 258, 259, ... alargan la entrada del
+// diccionario un byte por código, así que la salida crece de forma cuadrática.
+// Se corta a 2 MiB: con el tope de pdf.c debe dar error mucho antes, y sin él
+// la prueba falla pero no llega a agotar la memoria.
+static void lzw_bomba(Buf *b) {
+    uint32_t acumulado = 0;
+    int n_bits = 0;
+    int bits = 9, limite = 511;
+    size_t salida = 0;
+    lzw_escribir(b, &acumulado, &n_bits, 256, bits);  // limpiar tabla
+    lzw_escribir(b, &acumulado, &n_bits, 'A', bits);
+    for (int codigo = 258; codigo < 4096 && salida < ((size_t)2 << 20); codigo++) {
+        lzw_escribir(b, &acumulado, &n_bits, codigo, bits);
+        salida += (size_t)(codigo - 256);  // longitud de la entrada emitida
+        int siguiente = codigo + 1;
+        if (bits < 12 && siguiente == limite) {  // /EarlyChange 1, como el lector
+            bits++;
+            limite = (1 << bits) - 1;
+        }
+    }
+    if (n_bits > 0) {
+        uint8_t byte = (uint8_t)(acumulado << (8 - n_bits));
+        b_datos(b, &byte, 1);
+    }
+}
+#endif  // ANACLETO_PRUEBAS
+
 static void prueba_filtros(void) {
     size_t n = 0;
     uint8_t *s = NULL;
@@ -669,6 +713,20 @@ static void prueba_filtros(void) {
             free(s);
         }
     }
+
+#ifdef ANACLETO_PRUEBAS
+    // LZW con expansión desmedida: el tope lo corta (contenido vacío) en vez de
+    // reservar memoria sin fin.
+    {
+        Buf bomba = {0};
+        lzw_bomba(&bomba);
+        int abre = contenido_con_filtro(bomba.p, bomba.n, "/Filter /LZWDecode", &s, &n);
+        COMPROBAR(abre, "la bomba LZW no tumba el proceso");
+        COMPROBAR(n == 0, "la bomba LZW se corta en el tope (%zu bytes)", n);
+        free(s);
+        b_liberar(&bomba);
+    }
+#endif  // ANACLETO_PRUEBAS
 
     // FlateDecode simple
     {
@@ -826,6 +884,29 @@ static void prueba_reparacion(void) {
     b_liberar(&b);
 }
 
+// Sin /Root en el trailer, la reparación encuentra el catálogo por /Catalog.
+static void prueba_reparacion_catalogo(void) {
+    Buf b = {0};
+    size_t off[8] = {0};
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+    size_t xref = b.n;
+    b_texto(&b, "xref\n0 3\n0000000000 65535 f \n");
+    b_printf(&b, "%010zu 00000 n \n%010zu 00000 n \n", off[1], off[2]);
+    b_texto(&b, "trailer\n<< /Size 3 >>\nstartxref\n");
+    b_printf(&b, "%zu\n%%%%EOF\n", xref);
+
+    PdfDoc *d = abrir_buf(&b, "sin /Root");
+    if (d) {
+        COMPROBAR(pdf_catalogo(d) != NULL, "la reparación encuentra /Catalog");
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 // ------------------------------------------------------------------ cabecera desplazada y longitud mala
 
 static void prueba_cabecera_desplazada(void) {
@@ -894,6 +975,46 @@ static void prueba_longitud_mala(void) {
     b_liberar(&b);
 }
 
+// ------------------------------------------------------------------ referencias imposibles
+
+// Un 0 0 R dentro de un array vale null: no debe descartar el array ni el
+// objeto que lo contiene.
+static void prueba_referencia_invalida(void) {
+    Buf b = {0};
+    size_t off[8] = {0};
+    const char *contenido = "0 0 10 10 re f";
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b,
+            "2 0 obj\n<< /Type /Pages /Kids [0 0 R 3 0 R] /Count 1 "
+            "/MediaBox [0 0 10 10] >>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents [0 0 R 4 0 R] >>\nendobj\n");
+    off[4] = b.n;
+    b_printf(&b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+             strlen(contenido), contenido);
+    xref_clasica(&b, off, 5, "");
+
+    PdfDoc *d = abrir_buf(&b, "referencia inválida");
+    if (d) {
+        COMPROBAR(pdf_paginas(d) == 1, "0 0 R en /Kids no impide contar la página");
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "página con 0 0 R en /Kids");
+        if (p) {
+            size_t n = 0;
+            uint8_t *datos = pdf_pagina_contenido(p, &n);
+            COMPROBAR(datos && n == strlen(contenido) && memcmp(datos, contenido, n) == 0,
+                      "0 0 R en /Contents no descarta el resto (%zu)", n);
+            free(datos);
+            pdf_pagina_libre(p);
+        }
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 // ------------------------------------------------------------------ errores
 
 static void prueba_errores(void) {
@@ -941,8 +1062,10 @@ int main(void) {
     prueba_filtros();
     prueba_prev();
     prueba_reparacion();
+    prueba_reparacion_catalogo();
     prueba_cabecera_desplazada();
     prueba_longitud_mala();
+    prueba_referencia_invalida();
     prueba_errores();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);

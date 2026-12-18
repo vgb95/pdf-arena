@@ -362,7 +362,8 @@ static int ruta_reserva(Ruta *r, int puntos) {
         }
         r->pts.f = f;
     } else {
-        double *d = a_realloc(r->pts.d, (size_t)cap * sizeof(double));
+        // Dos dobles por punto (x e y); cap cuenta puntos, no dobles.
+        double *d = a_realloc(r->pts.d, (size_t)cap * 2 * sizeof(double));
         if (!d) {
             r->rota = 1;
             return 0;
@@ -436,6 +437,40 @@ Rect ruta_caja(const Ruta *r) { return r ? r->caja : rect_vacio(); }
 
 // ------------------------------------------------------------------ aplanado
 
+// Tope de subdivisión de una curva: 12 niveles son 4096 hojas como mucho y
+// bastan para dejar el polígono a menos de 0,2 px de la curva incluso en una
+// página enorme (cada nivel divide el error entre 4). Sin tope, una curva
+// degenerada (cuerda corta y puntos de control enormes) nunca se considera
+// plana y llega a 2^24 hojas.
+#define APLANAR_NIVEL_MAX 12
+
+// Presupuesto de segmentos de curva por ruta dibujada: acota el trabajo total
+// aunque la ruta traiga muchas curvas degeneradas. Al agotarse, el aplanado se
+// corta y el dibujo se descarta entero, como cuando la ruta se trunca: nunca se
+// pinta a medias.
+#define APLANAR_SEGMENTOS_TOPE ((int64_t)1 << 20)
+
+// Estado compartido por el aplanado de una ruta: segmentos que quedan por
+// entregar y marca de corte. Se gasta un segmento por cada uno que se entrega
+// al receptor y el aplanado deja de subdividir en cuanto está cortado.
+typedef struct {
+    int64_t restante;  // segmentos que se pueden entregar todavía
+    int rota;          // el destino se truncó o el presupuesto se agotó
+} Presupuesto;
+
+static inline int presupuesto_cortado(const Presupuesto *pr) { return pr->rota; }
+
+// Gasta un segmento; 0 si ya no queda (y deja la ruta marcada como cortada).
+static inline int presupuesto_gasta(Presupuesto *pr) {
+    if (pr->rota) return 0;
+    if (pr->restante <= 0) {
+        pr->rota = 1;
+        return 0;
+    }
+    pr->restante--;
+    return 1;
+}
+
 typedef struct {
     void (*mover)(void *u, Punto p);
     void (*linea)(void *u, Punto p);
@@ -463,7 +498,16 @@ static inline int curva_toca_banda(Punto p0, Punto p1, Punto p2, Punto p3, const
 }
 
 static void aplanar_curva(const Receptor *rec, Punto p0, Punto p1, Punto p2, Punto p3,
-                          double tol, int nivel, const Banda *banda) {
+                          double tol, int nivel, const Banda *banda, Presupuesto *pr) {
+    if (presupuesto_cortado(pr)) return;
+    // Un punto no finito (una matriz con inf sobre una coordenada 0 da NaN)
+    // haría que la prueba de planitud fuese NaN y no se cumpliese nunca: se
+    // entrega la cuerda, si su destino es finito, y se corta aquí.
+    if (!isfinite(p0.x) || !isfinite(p0.y) || !isfinite(p1.x) || !isfinite(p1.y) ||
+        !isfinite(p2.x) || !isfinite(p2.y) || !isfinite(p3.x) || !isfinite(p3.y)) {
+        if (isfinite(p3.x) && isfinite(p3.y) && presupuesto_gasta(pr)) rec->linea(rec->u, p3);
+        return;
+    }
     // Solo en la curva entera: saltar una subcurva intermedia cambiaría la
     // dirección de la unión (trazo) o la fase del guion.
     if (nivel == 0 && banda && !curva_toca_banda(p0, p1, p2, p3, banda)) return;
@@ -471,8 +515,8 @@ static void aplanar_curva(const Receptor *rec, Punto p0, Punto p1, Punto p2, Pun
     double d1 = fabs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx);
     double d2 = fabs((p2.x - p0.x) * dy - (p2.y - p0.y) * dx);
     double dd = d1 + d2;
-    if (nivel >= 24 || dd * dd <= tol * tol * (dx * dx + dy * dy)) {
-        rec->linea(rec->u, p3);
+    if (nivel >= APLANAR_NIVEL_MAX || dd * dd <= tol * tol * (dx * dx + dy * dy)) {
+        if (presupuesto_gasta(pr)) rec->linea(rec->u, p3);
         return;
     }
     Punto p01 = {(p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5};
@@ -481,13 +525,13 @@ static void aplanar_curva(const Receptor *rec, Punto p0, Punto p1, Punto p2, Pun
     Punto p012 = {(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};
     Punto p123 = {(p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5};
     Punto pm = {(p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5};
-    aplanar_curva(rec, p0, p01, p012, pm, tol, nivel + 1, banda);
-    aplanar_curva(rec, pm, p123, p23, p3, tol, nivel + 1, banda);
+    aplanar_curva(rec, p0, p01, p012, pm, tol, nivel + 1, banda, pr);
+    aplanar_curva(rec, pm, p123, p23, p3, tol, nivel + 1, banda, pr);
 }
 
 // Recorre la ruta transformada por m y avisa al receptor de cada segmento.
 static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *rec,
-                         const Banda *banda) {
+                         const Banda *banda, Presupuesto *pr) {
     Punto actual = {0, 0}, inicio = {0, 0};
     int hay = 0;
     int k = 0;
@@ -522,7 +566,7 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
                 inicio = actual;
                 hay = 1;
             }
-            aplanar_curva(rec, actual, c1, c2, q, tol, 0, banda);
+            aplanar_curva(rec, actual, c1, c2, q, tol, 0, banda, pr);
             actual = q;
             break;
         }
@@ -538,16 +582,31 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
 // directamente a su función y el compilador puede alinearla. Se instancia para
 // los dos receptores calientes (relleno y trazo); los fríos (guion y guion
 // microscópico) siguen con la versión de punteros.
-#define DEFINE_APLANAR(NOMBRE, TIPO, MOVER, LINEA, CERRAR, CURVA)                    \
+//
+// ROTA(u) dice si el destino ya se truncó y MARCAR(u) lo marca cuando el
+// aplanado se corta: el dibujo incompleto se descarta entero.
+#define DEFINE_APLANAR(NOMBRE, TIPO, MOVER, LINEA, CERRAR, CURVA, ROTA, MARCAR)       \
     static void CURVA(TIPO *u, Punto p0, Punto p1, Punto p2, Punto p3, double tol,   \
-                      int nivel, const Banda *banda) {                               \
+                      int nivel, const Banda *banda, Presupuesto *pr) {               \
+        if (presupuesto_cortado(pr)) return;                                          \
+        if (!isfinite(p0.x) || !isfinite(p0.y) || !isfinite(p1.x) || !isfinite(p1.y) || \
+            !isfinite(p2.x) || !isfinite(p2.y) || !isfinite(p3.x) || !isfinite(p3.y)) { \
+            if (isfinite(p3.x) && isfinite(p3.y) && presupuesto_gasta(pr)) {          \
+                LINEA(u, p3);                                                        \
+                if (ROTA(u)) pr->rota = 1;                                            \
+            }                                                                        \
+            return;                                                                  \
+        }                                                                            \
         if (nivel == 0 && banda && !curva_toca_banda(p0, p1, p2, p3, banda)) return;  \
         double dx = p3.x - p0.x, dy = p3.y - p0.y;                                    \
         double d1 = fabs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx);                    \
         double d2 = fabs((p2.x - p0.x) * dy - (p2.y - p0.y) * dx);                    \
         double dd = d1 + d2;                                                         \
-        if (nivel >= 24 || dd * dd <= tol * tol * (dx * dx + dy * dy)) {              \
-            LINEA(u, p3);                                                            \
+        if (nivel >= APLANAR_NIVEL_MAX || dd * dd <= tol * tol * (dx * dx + dy * dy)) { \
+            if (presupuesto_gasta(pr)) {                                              \
+                LINEA(u, p3);                                                        \
+                if (ROTA(u)) pr->rota = 1;                                            \
+            }                                                                        \
             return;                                                                  \
         }                                                                            \
         Punto p01 = {(p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5};                       \
@@ -556,14 +615,16 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
         Punto p012 = {(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};                  \
         Punto p123 = {(p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5};                  \
         Punto pm = {(p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5};                \
-        CURVA(u, p0, p01, p012, pm, tol, nivel + 1, banda);                           \
-        CURVA(u, pm, p123, p23, p3, tol, nivel + 1, banda);                           \
+        CURVA(u, p0, p01, p012, pm, tol, nivel + 1, banda, pr);                       \
+        CURVA(u, pm, p123, p23, p3, tol, nivel + 1, banda, pr);                       \
     }                                                                                \
     static void NOMBRE(const Ruta *r, Matriz m, double tol, TIPO *u,                  \
                        const Banda *banda) {                                         \
+        Presupuesto pr = {APLANAR_SEGMENTOS_TOPE, 0};                                \
         Punto actual = {0, 0}, inicio = {0, 0};                                       \
         int hay = 0;                                                                 \
         int k = 0;                                                                   \
+        if (ROTA(u)) return;                                                          \
         for (int i = 0; i < r->n; i++) {                                              \
             switch (r->cmd[i]) {                                                     \
             case CMD_MOVER: {                                                        \
@@ -595,7 +656,7 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
                     inicio = actual;                                                 \
                     hay = 1;                                                         \
                 }                                                                    \
-                CURVA(u, actual, c1, c2, q, tol, 0, banda);                           \
+                CURVA(u, actual, c1, c2, q, tol, 0, banda, &pr);                      \
                 actual = q;                                                          \
                 break;                                                               \
             }                                                                        \
@@ -605,6 +666,7 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
                 break;                                                               \
             }                                                                        \
         }                                                                            \
+        if (pr.rota && !ROTA(u)) MARCAR(u);                                           \
     }
 
 // ------------------------------------------------------------------ mezcla
@@ -674,8 +736,10 @@ static void mezclar_u8_neon(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
 }
 #endif
 
+#if !RASTER_NEON
 // Color opaco: con cobertura plena no hay nada que mezclar (255*aa + d*(255-aa)
-// con aa = 255 es el color), así que se escribe tal cual.
+// con aa = 255 es el color), así que se escribe tal cual. Con NEON no se usa:
+// mezclar_u8_opaco_neon hace el mismo trabajo.
 static void mezclar_u8_opaco_escalar(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
     int sr = (int)(s & 255), sg = (int)((s >> 8) & 255), sb = (int)((s >> 16) & 255);
     for (int i = 0; i < n; i++) {
@@ -695,6 +759,7 @@ static void mezclar_u8_opaco_escalar(uint8_t *d, const uint8_t *a, int n, uint32
         d += 4;
     }
 }
+#endif
 
 #if RASTER_NEON
 // Cuatro píxeles: si los cuatro son plenos, un almacén vectorial escribe el
@@ -967,8 +1032,11 @@ static void rr_cerrar(void *u) {
     x->actual = x->inicio;
 }
 
+static int rr_rota(ReceptorRelleno *x) { return x->rz->truncado; }
+static void rr_marca(ReceptorRelleno *x) { x->rz->truncado = 1; }
+
 DEFINE_APLANAR(aplanar_ruta_relleno, ReceptorRelleno, rr_mover, rr_linea, rr_cerrar,
-               aplanar_curva_relleno)
+               aplanar_curva_relleno, rr_rota, rr_marca)
 
 // Añade al acumulador el área de la arista en todas las columnas. `negativo`
 // elige el acumulador del devanado negativo (solo se usa con la regla no nula).
@@ -1542,8 +1610,11 @@ static void rt_mover(void *u, Punto p) {
 static void rt_linea(void *u, Punto p) { tz_linea(&((ReceptorTrazo *)u)->tz, p); }
 static void rt_cerrar(void *u) { tz_cierra(&((ReceptorTrazo *)u)->tz); }
 
+static int rt_rota(ReceptorTrazo *x) { return ruta_rota(x->tz.contorno); }
+static void rt_marca(ReceptorTrazo *x) { x->tz.contorno->rota = 1; }
+
 DEFINE_APLANAR(aplanar_ruta_trazo, ReceptorTrazo, rt_mover, rt_linea, rt_cerrar,
-               aplanar_curva_trazo)
+               aplanar_curva_trazo, rt_rota, rt_marca)
 
 #undef DEFINE_APLANAR
 
@@ -1562,6 +1633,7 @@ typedef struct {
     int en_subcamino;
     Punto *puntos;
     int npts, cap;
+    Presupuesto *presupuesto;
 } ReceptorGuion;
 
 static void rg_punto(ReceptorGuion *g, Punto p) {
@@ -1656,6 +1728,7 @@ static void rg_linea(void *u, Punto p) {
     }
     rg_tramo(g, g->actual, p);
     g->actual = p;
+    if (ruta_rota(g->tz.contorno)) g->presupuesto->rota = 1;
 }
 
 static void rg_cerrar(void *u) {
@@ -1684,10 +1757,12 @@ typedef struct {
     Trazador tz;
     int y0, y1;
     float duty;
+    Presupuesto *presupuesto;
 } ReceptorCorto;
 
 static void rc_vierte(ReceptorCorto *x) {
     if (x->tz.contorno->n == 0) return;
+    if (x->presupuesto->rota) x->tz.contorno->rota = 1;  // dibujo incompleto: se descarta
     rellenar_banda(x->p, x->tz.contorno, REGLA_NO_NULA, x->y0, x->y1, matriz_identidad(),
                    x->p->trazo, x->duty);
     ruta_reiniciar(x->tz.contorno);
@@ -1700,7 +1775,11 @@ static void rc_mover(void *u, Punto p) {
     tz_empieza(&x->tz, p);
 }
 
-static void rc_linea(void *u, Punto p) { tz_linea(&((ReceptorCorto *)u)->tz, p); }
+static void rc_linea(void *u, Punto p) {
+    ReceptorCorto *x = u;
+    tz_linea(&x->tz, p);
+    if (ruta_rota(x->tz.contorno)) x->presupuesto->rota = 1;
+}
 
 static void rc_cerrar(void *u) {
     ReceptorCorto *x = u;
@@ -1949,8 +2028,10 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         rc.tz.limite = p->limite;
         rc.tz.union_ = p->union_;
         rc.tz.extremo = p->extremo;
+        Presupuesto pr = {APLANAR_SEGMENTOS_TOPE, 0};
+        rc.presupuesto = &pr;
         Receptor rec = {rc_mover, rc_linea, rc_cerrar, &rc};
-        aplanar_ruta(r, p->m, 0.2, &rec, &banda);
+        aplanar_ruta(r, p->m, 0.2, &rec, &banda, &pr);
         rc_fin(&rc);
     } else {
         ReceptorGuion g;
@@ -1966,10 +2047,13 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         g.fase = fmod(p->fase, g.total);
         if (g.fase < 0) g.fase += g.total;
         // Sin descarte por banda: saltar una curva cambiaría la fase del guion.
+        Presupuesto pr = {APLANAR_SEGMENTOS_TOPE, 0};
+        g.presupuesto = &pr;
         Receptor rec = {rg_mover, rg_linea, rg_cerrar, &g};
-        aplanar_ruta(r, p->m, 0.2, &rec, NULL);
+        aplanar_ruta(r, p->m, 0.2, &rec, NULL, &pr);
         rg_fin(&g);
         free(g.puntos);
+        if (pr.rota) contorno->rota = 1;  // dibujo incompleto: se descarta
         rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f);
     }
     ruta_libre(contorno);

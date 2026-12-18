@@ -34,7 +34,12 @@
 // Cotas de cordura contra ficheros hostiles; no son parámetros de la arena.
 #define PDF_PROFUNDIDAD_MAX 256              // anidamiento de arrays y diccionarios
 #define PDF_OBJETOS_MAX ((size_t)16 << 20)   // entradas de la tabla xref (16 M)
+#ifdef ANACLETO_PRUEBAS
+// En las pruebas el tope baja: así se puede provocar sin reservar gigabytes.
+#define PDF_DESCOMPRIMIDO_MAX ((size_t)1 << 20)  // bytes de un flujo decodificado
+#else
 #define PDF_DESCOMPRIMIDO_MAX ((size_t)8 << 30)  // bytes de un flujo decodificado
+#endif
 #define PDF_OBJSTM_BYTES_MAX ((size_t)64 << 20)  // caché LRU de object streams
 #define PDF_OBJSTM_ENTRADAS_MAX 8
 #define PDF_SECCIONES_XREF_MAX 256
@@ -235,6 +240,8 @@ static PdfObj *obj_num(PdfDoc *d, double v) {
     return o;
 }
 
+// Referencia indirecta. NULL si el número no es válido (el analizador lo
+// convierte en null) o si no hay memoria.
 static PdfObj *obj_ref(PdfDoc *d, long long num, long long gen) {
     if (num <= 0 || num > INT_MAX) return NULL;
     if (gen < 0) gen = 0;
@@ -693,6 +700,10 @@ static PdfObj *leer_valor(Lector *l) {
                         Token t3;
                         if (leer_token(l, &t3) == 1 && palabra_es(&t3, "R")) {
                             o = obj_ref(l->doc, t.ent, t2.ent);
+                            // Una referencia imposible (0 0 R, número fuera de
+                            // rango) vale null: no se descarta el contenedor
+                            // entero por un solo elemento.
+                            if (!o) o = obj_nuevo(l->doc, PDF_NULL);
                             break;
                         }
                     }
@@ -813,10 +824,13 @@ typedef struct {
 static int buffer_reservar(Buffer *b, size_t extra) {
     if (extra > SIZE_MAX - b->n) return 0;
     size_t necesitado = b->n + extra;
+    // Tope común de todo lo que se acumula: un flujo decodificado (LZW puede
+    // expandir un flujo pequeño sin límite) o la concatenación de /Contents.
+    if (necesitado > PDF_DESCOMPRIMIDO_MAX) return 0;
     if (necesitado <= b->cap) return 1;
     size_t cap = b->cap ? b->cap : 1024;
     while (cap < necesitado) {
-        if (cap > SIZE_MAX / 2) {
+        if (cap > PDF_DESCOMPRIMIDO_MAX / 2) {
             cap = necesitado;
             break;
         }
@@ -1750,17 +1764,30 @@ static int reparar(PdfDoc *d) {
 
     // 4. Sin /Root utilizable: el objeto que contenga /Catalog.
     if (!referencia_util(d, d->raiz_ref)) {
+        size_t cursor = 0;             // hasta dónde se ha buscado "obj"
+        size_t ultimo_obj = SIZE_MAX;  // inicio del último "obj" visto
         for (size_t i = 0; i + 8 <= d->tam;) {
             const uint8_t *q = buscar_bytes(d->datos + i, d->tam - i, (const uint8_t *)"/Catalog", 8);
             if (!q) break;
             size_t j = (size_t)(q - d->datos);
             i = j + 8;
-            // "obj" más cercano por delante de j
-            size_t k = j;
-            while (k >= 3 && memcmp(d->datos + k - 3, "obj", 3) != 0) k--;
-            if (k < 3) continue;
+            // "obj" más cercano por delante de j. El barrido solo avanza: con
+            // muchos /Catalog no se repite el retroceso desde j (antes O(tam²)).
+            while (cursor < j) {
+                const uint8_t *r =
+                    buscar_bytes(d->datos + cursor, j - cursor, (const uint8_t *)"obj", 3);
+                if (!r) {
+                    // Nada más antes de j: el siguiente barrido sigue aquí (dos
+                    // bytes atrás, por si un "obj" cruza el borde).
+                    cursor = j > 2 ? j - 2 : 0;
+                    break;
+                }
+                ultimo_obj = (size_t)(r - d->datos);
+                cursor = ultimo_obj + 3;
+            }
+            if (ultimo_obj == SIZE_MAX) continue;
             long long num = 0, gen = 0;
-            if (!cabecera_atras(d, k - 3, &num, &gen)) continue;
+            if (!cabecera_atras(d, ultimo_obj, &num, &gen)) continue;
             if (num <= 0 || num > INT_MAX) continue;
             const PdfObj *o = resolver_numero(d, (int)num);
             if (!o) continue;
@@ -2044,7 +2071,13 @@ uint8_t *pdf_pagina_contenido(const PdfPagina *p, size_t *n) {
             if (bien) bien = buffer_agregar(&b, datos, m);
             free(datos);
             primera = 0;
-            if (!bien) break;
+            if (!bien) {
+                // Se llegó al tope: mejor contenido vacío que medio contenido.
+                free(b.p);
+                b.p = NULL;
+                b.n = b.cap = 0;
+                break;
+            }
         }
     } else if (c && pdf_tipo(c) == PDF_STREAM) {
         size_t m = 0;

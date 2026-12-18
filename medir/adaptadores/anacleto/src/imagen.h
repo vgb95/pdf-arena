@@ -44,9 +44,12 @@ typedef enum {
 // analizador (pdf_imagen_fuente). Todo lo que puede ser enorme es de 64 bits.
 //
 // Propiedad de la memoria: datos, paleta, decodifica y smask apuntan a lo que
-// reserva el puente. El módulo no las libera ni las copia, y deben seguir vivas
-// durante toda la decodificación. n_paleta y n_decodifica declaran cuántos
-// bytes/valores válidos hay en cada una para poder validarlas.
+// reserva el puente. El módulo no las libera ni las copia mientras decodifica,
+// y deben seguir vivas durante toda la decodificación. Los búferes de datos
+// (datos y el de cada /SMask) los libera quien llama a pdf_imagen_fuente;
+// imagen_dibujar, como consumidor final, ya lo hace al terminar.
+// n_paleta y n_decodifica declaran cuántos bytes/valores válidos hay en cada
+// una para poder validarlas.
 typedef struct FuenteImagen {
     int64_t ancho, alto;       // píxeles; se admite hasta 2^31-1 por lado
     int bpc;                   // bits por componente: 1, 2, 4 u 8
