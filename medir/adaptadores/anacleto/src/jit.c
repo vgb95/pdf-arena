@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__aarch64__) || defined(__x86_64__)
 #include <sys/mman.h>
@@ -3872,14 +3873,22 @@ static int verificar(JitFunc *f, const Bloque *raiz) {
 
 #endif  // JIT_NATIVO
 
+static double jit_ahora_ms(void) {
+    return (double)clock() * (1000.0 / (double)CLOCKS_PER_SEC);
+}
+
 JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
+    int traza = getenv("ANACLETO_TRAZA") != NULL && n > 65536;
+    double t0 = traza ? jit_ahora_ms() : 0;
     Bloque *raiz = analizar(codigo, n);
     if (!raiz) return NULL;
 #ifndef JIT_NATIVO
     bloque_libre(raiz);
     return NULL;
 #else
+    double t1 = traza ? jit_ahora_ms() : 0;
     detectar_bucles(raiz);
+    double t2 = traza ? jit_ahora_ms() : 0;
     // Camino rápido portátil: bucle simbólico único de nivel superior con
     // detección de ciclos de Brent exacta (cierra órbitas periódicas en
     // decenas de iteraciones en lugar de miles).
@@ -3891,9 +3900,18 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                 n_bucles++;
             }
         }
+        if (traza)
+            fprintf(stderr, "jit: bytes=%zu raiz_n=%d n_bucles=%d idx=%d st=%d\n",
+                    n, raiz->n, n_bucles, idx_b,
+                    idx_b >= 0 ? raiz->items[idx_b].salida_temprana : -1);
         if (n_bucles == 1 && raiz->items[idx_b].salida_temprana && raiz->items[idx_b].a) {
             SimbPlan *pl = a_malloc(sizeof *pl);
-            if (pl && construir_simb_plan(raiz->items[idx_b].a, pl)) {
+            int plan_ok = pl && construir_simb_plan(raiz->items[idx_b].a, pl);
+            if (traza)
+                fprintf(stderr, "jit: plan_ok=%d ns=%d n_ins=%d n_estado=%d reps=%d\n",
+                        plan_ok, pl ? pl->n_slots : -1, pl ? pl->n_ins : -1,
+                        pl ? pl->n_estado : -1, raiz->items[idx_b].repeticiones);
+            if (plan_ok) {
                 Bloque *pre = bloque_nuevo();
                 Bloque *post = bloque_nuevo();
                 int ok_split = pre != NULL && post != NULL;
@@ -3931,7 +3949,15 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                                 fp->tam_plan = fp_plan->tam;
                                 free(fp_plan);
                             }
-                            if (verificar(fp, raiz)) {
+                            double t3 = traza ? jit_ahora_ms() : 0;
+                            int ver_ok = verificar(fp, raiz);
+                            double t4 = traza ? jit_ahora_ms() : 0;
+                            if (traza)
+                                fprintf(stderr,
+                                        "jit: fn_plan=%d ver_ok=%d | analizar=%.1fms bucles=%.1fms plan=%.1fms ver=%.1fms\n",
+                                        fp->fn_plan != NULL, ver_ok,
+                                        t1 - t0, t2 - t1, t3 - t2, t4 - t3);
+                            if (ver_ok) {
                                 bloque_libre_superficial(pre);
                                 bloque_libre_superficial(post);
                                 bloque_libre(raiz);

@@ -183,6 +183,8 @@ jobs:
       - name: Comparar Anacleto a 1000 px con la referencia calculada
         continue-on-error: true
         timeout-minutes: 30
+        env:
+          ANACLETO_TRAZA: 1
         run: python medir/test_anacleto.py --referencia calculada --lado 1000 --pdfs babel,oraculo,guiones,ovillo --limite 300
 
       # always(): los pasos con continue-on-error no marcan el job como
