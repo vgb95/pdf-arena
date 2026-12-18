@@ -225,21 +225,24 @@ static int leer_vertice(LectorBits *lb, const SombraDef *def, float *dst) {
 
 // ---------------------------------------------------------------- malla
 
-// Estado del rasterizado de mallas: ventana del recorte y búfer de cobertura.
-//
-// Sin hilos: los triángulos llegan y se pintan en el orden del flujo, que es el
-// orden de la malla, así que el resultado no depende de ninguna planificación.
-// El búfer de peso hace de z-búfer: donde un píxel ya está cubierto, lo nuevo
-// se compone encima.
+static inline uint32_t empaquetar_rgb(const float rgb[3]) {
+    return (UINT32_C(255) << 24) | ((uint32_t)a_byte(rgb[2]) << 16) |
+           ((uint32_t)a_byte(rgb[1]) << 8) | (uint32_t)a_byte(rgb[0]);
+}
+
+// Estado del rasterizado de mallas: ventana del recorte y búfer de submuestras
+// en orden estricto de pintado (el último triángulo que cubre una submuestra
+// sobrescribe el anterior, sin sumar coberturas ni mezclar capas plegadas).
 typedef struct {
     LienzoSombra *l;
     const SombraDef *def;
-    Matriz m;     // del espacio del sombreado al lienzo
-    float *acum;  // 4 floats por píxel: r, g, b premultiplicados y peso
+    Matriz m;       // del espacio del sombreado al lienzo
+    uint32_t *sub;  // n_sub muestras RGBA empaquetadas por píxel (a=255 si pintada, 0 si vacía)
+    int sub_propio; // 1 si `sub` lo reservó Malla y debe liberarlo malla_terminar
     int x0, y0, ancho, alto;
-    int muestras;    // 2x2 por píxel en lienzos pequeños; 1 (centro) en los grandes
-    int con_peso;    // el búfer de cobertura ya existe
-    int puede_pesar; // cabe en memoria si llega a hacer falta
+    int muestras;    // 2 (2x2 por píxel) en lienzos pequeños; 1 (centro) en los grandes
+    int n_sub;       // muestras * muestras (1 o 4)
+    int puede_sub;   // cabe en memoria el búfer de submuestras
 } Malla;
 
 static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def, Matriz mat,
@@ -251,15 +254,25 @@ static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def, Matri
     m->y0 = y0;
     m->ancho = x1 - x0 + 1;
     m->alto = y1 - y0 + 1;
-    m->acum = NULL;
-    m->con_peso = 0;
+    m->sub = NULL;
+    m->sub_propio = 0;
     size_t n = (size_t)m->ancho * (size_t)m->alto;
-    // 2x2 muestras solo si el lienzo es pequeño (pocos píxeles por triángulo).
     m->muestras = n <= ((size_t)1 << 20) ? 2 : 1;
-    // El búfer de cobertura se crea solo si aparece una cobertura parcial:
-    // con muestreo en el centro no hace falta y ahorra cientos de MB.
-    // Hasta 512 MB: más allá se pinta directamente.
-    m->puede_pesar = n <= (size_t)32 * 1024 * 1024;
+    m->n_sub = m->muestras * m->muestras;
+    m->puede_sub = n > 0 && n * (size_t)m->n_sub <= (size_t)32 * 1024 * 1024;
+}
+
+static inline int malla_asegurar_sub(Malla *m) {
+    if (m->sub) return 1;
+    if (!m->puede_sub) return 0;
+    size_t total = (size_t)m->ancho * (size_t)m->alto * (size_t)m->n_sub;
+    m->sub = a_calloc(total, sizeof(uint32_t));
+    if (m->sub) {
+        m->sub_propio = 1;
+        return 1;
+    }
+    m->puede_sub = 0;
+    return 0;
 }
 
 // Lleva al espacio del lienzo n vértices consecutivos del flujo (x, y y los
@@ -273,64 +286,86 @@ static void malla_transforma(const Malla *m, float *v, int n, int paso) {
     }
 }
 
-static void malla_terminar(Malla *m) {
-    if (!m->con_peso) return;
-    for (int y = 0; y < m->alto; y++) {
-        for (int x = 0; x < m->ancho; x++) {
-            float *p = m->acum + 4 * ((size_t)y * (size_t)m->ancho + (size_t)x);
-            if (!(p[3] > 0.0f)) continue;
-            float w = p[3] > 1.0f ? 1.0f : p[3];
-            int px = m->x0 + x, py = m->y0 + y;
-            float fondo[3];
-            lienzo_leer(m->l, px, py, fondo);
-            float rgb[3] = {
-                p[0] + (1.0f - w) * fondo[0],
-                p[1] + (1.0f - w) * fondo[1],
-                p[2] + (1.0f - w) * fondo[2],
-            };
-            // El búfer ya trae el color premultiplicado (w·C) y el peso w: la
-            // cobertura se guarda como alfa en vez de forzar el píxel a opaco.
-            // Sobre fondo transparente queda (w·C, w) en 8 bits, y la
-            // composición final sobre blanco da w·C + (1-w)·blanco: el borde no
-            // sale a oscuras ni pierde tono en una SMask.
-            unsigned char *q = lienzo_pixel(m->l, px, py);
-            float alfa = m->l->canales == 4 ? w + (1.0f - w) * (q[3] / 255.0f) : 1.0f;
-            lienzo_poner(m->l, px, py, rgb);
-            if (m->l->canales == 4) q[3] = a_byte(alfa);
+static void malla_volcar_sub(LienzoSombra *l, const uint32_t *sub, int n_sub,
+                             int x0, int y0, int ancho, int alto) {
+    if (!l || !sub) return;
+    for (int y = 0; y < alto; y++) {
+        int py = y0 + y;
+        const uint32_t *fila = sub + (size_t)y * (size_t)ancho * (size_t)n_sub;
+        for (int x = 0; x < ancho; x++) {
+            const uint32_t *s = fila + (size_t)x * (size_t)n_sub;
+            unsigned sr = 0, sg = 0, sb = 0, hits = 0;
+            for (int k = 0; k < n_sub; k++) {
+                uint32_t v = s[k];
+                if (v) {
+                    sr += v & 255u;
+                    sg += (v >> 8) & 255u;
+                    sb += (v >> 16) & 255u;
+                    hits++;
+                }
+            }
+            if (!hits) continue;
+            unsigned char *q = lienzo_pixel(l, x0 + x, py);
+            if (hits == (unsigned)n_sub) {
+                unsigned inv = (unsigned)n_sub;
+                unsigned char r = (unsigned char)((sr + (inv >> 1)) / inv);
+                unsigned char g = (unsigned char)((sg + (inv >> 1)) / inv);
+                unsigned char b = (unsigned char)((sb + (inv >> 1)) / inv);
+                if (l->canales == 1) {
+                    q[0] = (unsigned char)(0.299f * r + 0.587f * g + 0.114f * b + 0.5f);
+                } else {
+                    q[0] = r; q[1] = g; q[2] = b;
+                    if (l->canales == 4) q[3] = 255;
+                }
+            } else {
+                float w = (float)hits / (float)n_sub;
+                float iw = 1.0f - w;
+                float pr = (float)sr / (float)(255.0f * n_sub);
+                float pg = (float)sg / (float)(255.0f * n_sub);
+                float pb = (float)sb / (float)(255.0f * n_sub);
+                float fondo[3];
+                lienzo_leer(l, x0 + x, py, fondo);
+                float rgb[3] = {pr + iw * fondo[0], pg + iw * fondo[1], pb + iw * fondo[2]};
+                float alfa = l->canales == 4 ? w + iw * (q[3] / 255.0f) : 1.0f;
+                lienzo_poner(l, x0 + x, py, rgb);
+                if (l->canales == 4) q[3] = a_byte(alfa);
+            }
         }
     }
-    free(m->acum);
 }
 
-static void malla_frag(Malla *m, int x, int y, float cob, const float rgb[3]) {
-    if (!m->con_peso && m->puede_pesar && cob < 0.999f) {
-        // Primera cobertura parcial: crear el búfer. Lo ya pintado sin
-        // cobertura parcial está en el lienzo y se lee como fondo al componer.
-        size_t n = (size_t)m->ancho * (size_t)m->alto;
-        m->acum = a_calloc(n * 4, sizeof(float));
-        if (m->acum) m->con_peso = 1;
-        else m->puede_pesar = 0;
+static void malla_terminar(Malla *m) {
+    if (!m->sub) return;
+    if (m->sub_propio) {
+        malla_volcar_sub(m->l, m->sub, m->n_sub, m->x0, m->y0, m->ancho, m->alto);
+        free(m->sub);
+        m->sub = NULL;
+        m->sub_propio = 0;
     }
-    if (m->con_peso) {
-        float *p = m->acum + 4 * ((size_t)(y - m->y0) * (size_t)m->ancho + (size_t)(x - m->x0));
-        if (p[3] + cob <= 1.0f) {
-            p[0] += cob * rgb[0];
-            p[1] += cob * rgb[1];
-            p[2] += cob * rgb[2];
-            p[3] += cob;
+}
+
+static inline void malla_frag_mask(Malla *m, int x, int y, unsigned mask, const float rgb[3]) {
+    if (malla_asegurar_sub(m)) {
+        uint32_t px = empaquetar_rgb(rgb);
+        uint32_t *s = m->sub + ((size_t)(y - m->y0) * (size_t)m->ancho + (size_t)(x - m->x0)) *
+                                   (size_t)m->n_sub;
+        if (m->n_sub == 1) {
+            if (mask) s[0] = px;
         } else {
-            // El píxel ya está cubierto: lo nuevo se compone encima, como en un
-            // z-búfer donde manda el orden del flujo.
-            float inv = p[3] > 1e-6f ? 1.0f / p[3] : 0.0f;
-            float ar = p[0] * inv, ag = p[1] * inv, ab = p[2] * inv;
-            p[0] = cob * rgb[0] + (1.0f - cob) * ar;
-            p[1] = cob * rgb[1] + (1.0f - cob) * ag;
-            p[2] = cob * rgb[2] + (1.0f - cob) * ab;
-            p[3] = 1.0f;
+            if (mask == 0xFu) {
+                s[0] = px; s[1] = px; s[2] = px; s[3] = px;
+            } else {
+                if (mask & 1u) s[0] = px;
+                if (mask & 2u) s[1] = px;
+                if (mask & 4u) s[2] = px;
+                if (mask & 8u) s[3] = px;
+            }
         }
-    } else {
-        lienzo_mezclar(m->l, x, y, rgb, cob);
+        return;
     }
+    unsigned hits = (mask & 1u) + ((mask >> 1) & 1u) + ((mask >> 2) & 1u) + ((mask >> 3) & 1u);
+    float cob = (float)hits / (float)m->n_sub;
+    lienzo_mezclar(m->l, x, y, rgb, cob);
 }
 
 // Constantes de un triángulo Gouraud que no cambian de un píxel a otro.
@@ -348,35 +383,33 @@ typedef struct {
 static void malla_pixel(Malla *m, const Gouraud *g, int x, int y, double r0, double r1,
                         double r2, double *comp, float rgb[3]) {
     if (!(r0 >= -g->u0 && r1 >= -g->u1 && r2 >= -g->u2)) return;
-    float cob;
-    if (r0 >= g->u0 && r1 >= g->u1 && r2 >= g->u2) {
-        cob = 1.0f;
-    } else if (g->n == 1) {
-        cob = (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) ? 1.0f : 0.0f;
+    unsigned mask = 0;
+    if (m->muestras == 1) {
+        if (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) mask = 1u;
+    } else if (r0 >= g->u0 && r1 >= g->u1 && r2 >= g->u2) {
+        mask = 0xFu;
     } else {
-        int dentro = 0;
-        for (int sy = 0; sy < g->n; sy++) {
-            double oy = (sy + 0.5) * g->paso_m - 0.5;
+        unsigned bit = 1u;
+        for (int sy = 0; sy < 2; sy++) {
+            double oy = sy ? 0.25 : -0.25;
             double e0 = r0 + oy * g->d0y, e1 = r1 + oy * g->d1y, e2 = r2 + oy * g->d2y;
-            for (int sx = 0; sx < g->n; sx++) {
-                double ox = (sx + 0.5) * g->paso_m - 0.5;
+            for (int sx = 0; sx < 2; sx++, bit <<= 1) {
+                double ox = sx ? 0.25 : -0.25;
                 if (e0 + ox * g->d0x > 0.0 && e1 + ox * g->d1x > 0.0 &&
                     e2 + ox * g->d2x > 0.0)
-                    dentro++;
+                    mask |= bit;
             }
         }
-        cob = (float)dentro / (float)(g->n * g->n);
     }
-    if (!(cob > 0.0f)) return;
+    if (!mask) return;
     double l0 = r0 * g->inv_area, l1 = r1 * g->inv_area, l2 = r2 * g->inv_area;
     if (l0 < 0.0) l0 = 0.0;
     if (l1 < 0.0) l1 = 0.0;
     if (l2 < 0.0) l2 = 0.0;
     double suma = l0 + l1 + l2;
     if (suma > 0.0) {
-        l0 /= suma;
-        l1 /= suma;
-        l2 /= suma;
+        double isuma = 1.0 / suma;
+        l0 *= isuma; l1 *= isuma; l2 *= isuma;
     } else {
         l0 = l1 = l2 = 1.0 / 3.0;
     }
@@ -384,7 +417,7 @@ static void malla_pixel(Malla *m, const Gouraud *g, int x, int y, double r0, dou
     for (int k = 0; k < ncomp; k++)
         comp[k] = l0 * g->ca[k] + l1 * g->cb[k] + l2 * g->cc[k];
     aplicar_color(m->def, comp, rgb);
-    malla_frag(m, x, y, cob, rgb);
+    malla_frag_mask(m, x, y, mask, rgb);
 }
 
 // Rasteriza un triángulo con colores por vértice (Gouraud).
@@ -528,7 +561,7 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
                             rgb[0] = recortar01((float)comp[0]);
                             rgb[1] = recortar01((float)comp[1]);
                             rgb[2] = recortar01((float)comp[2]);
-                            malla_frag(m, x + i, y + j, 1.0f, rgb);
+                            malla_frag_mask(m, x + i, y + j, 0xFu, rgb);
                             comp[0] += dc[0];
                             comp[1] += dc[1];
                             comp[2] += dc[2];
@@ -536,7 +569,7 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
                     } else {
                         for (int i = 0; i < ancho; i++) {
                             aplicar_color(def, comp, rgb);
-                            malla_frag(m, x + i, y + j, 1.0f, rgb);
+                            malla_frag_mask(m, x + i, y + j, 0xFu, rgb);
                             for (int k = 0; k < ncomp; k++) comp[k] += dc[k];
                         }
                     }
@@ -887,10 +920,11 @@ typedef struct {
     const VertEscala *ve;
     Matriz mat;
     int w, h;
+    int muestras, n_sub;
     uint64_t fila_bits;
     uint64_t n_filas;
     int n_franjas;
-    unsigned char *bufs[8];
+    uint32_t *subs[8];
     AEstado estados[8];
 } TareaTipo5;
 
@@ -911,9 +945,17 @@ static void tipo5_franja(void *ctx, int i, int n) {
         t->estados[i] = A_ERR_MEMORIA;
         return;
     }
-    LienzoSombra ls = {t->w, t->h, 4, t->bufs[i]};
     Malla m;
-    malla_iniciar(&m, &ls, def, t->mat, 0, 0, t->w - 1, t->h - 1);
+    memset(&m, 0, sizeof m);
+    m.def = def;
+    m.m = t->mat;
+    m.x0 = 0; m.y0 = 0;
+    m.ancho = t->w; m.alto = t->h;
+    m.muestras = t->muestras;
+    m.n_sub = t->n_sub;
+    m.sub = t->subs[i];
+    m.sub_propio = 0;
+    m.puede_sub = 1;
     LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
     lb_ir_bit(&lb, r0 * t->fila_bits);
     int na = leer_fila_rapida(&lb, def, t->ve, fila_a);
@@ -939,7 +981,6 @@ static void tipo5_franja(void *ctx, int i, int n) {
         fila_b = tmp;
         na = nb;
     }
-    malla_terminar(&m);
     free(fila_a);
     free(fila_b);
     t->estados[i] = est;
@@ -963,8 +1004,9 @@ static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos
     vert_escala_init(&ve, def);
     int paso = 2 + ncomp;
 
-    // Camino paralelo cuando las filas tienen longitud constante y el lienzo es
-    // RGBA8 de tamaño moderado (evita contención preservando el orden exacto).
+    // Camino paralelo cuando las filas tienen longitud constante: cada hilo
+    // rasteriza a su búfer de submuestras y luego se fusionan en orden estricto
+    // (la submuestra más reciente gana, preservando la oclusión exacta de pliegues).
     uint64_t fila_bits = (uint64_t)def->columnas * bits_vertice;
     if (def->alinear_filas) fila_bits = (fila_bits + 7u) & ~(uint64_t)7u;
     uint64_t n_filas = fila_bits ? ((uint64_t)def->datos_len * 8u) / fila_bits : 0;
@@ -982,13 +1024,16 @@ static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos
         t.mat.f -= (double)m->y0;
         t.w = m->ancho;
         t.h = m->alto;
+        t.muestras = m->muestras;
+        t.n_sub = m->n_sub;
         t.fila_bits = fila_bits;
         t.n_filas = n_filas;
         t.n_franjas = nf;
+        size_t total_sub = npix * (size_t)m->n_sub;
         int ok = 1;
         for (int i = 0; i < nf; i++) {
-            t.bufs[i] = a_calloc(npix, 4);
-            if (!t.bufs[i]) { ok = 0; break; }
+            t.subs[i] = a_calloc(total_sub, sizeof(uint32_t));
+            if (!t.subs[i]) { ok = 0; break; }
         }
         Pool *pool = ok ? pool_nuevo(nf) : NULL;
         if (pool) {
@@ -999,34 +1044,22 @@ static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos
                 if (t.estados[i] != A_OK) { est = t.estados[i]; break; }
             }
             if (est == A_OK) {
-                for (int i = 0; i < nf; i++) {
-                    const unsigned char *src = t.bufs[i];
-                    for (int y = 0; y < m->alto; y++) {
-                        int py = m->y0 + y;
-                        const unsigned char *sf = src + (size_t)y * (size_t)m->ancho * 4;
-                        unsigned char *df =
-                            m->l->datos + ((size_t)py * (size_t)m->l->ancho + (size_t)m->x0) * 4;
-                        for (int x = 0; x < m->ancho; x++, sf += 4, df += 4) {
-                            unsigned sa = sf[3];
-                            if (sa == 0) continue;
-                            if (sa == 255) {
-                                df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = 255;
-                            } else {
-                                float a = (float)sa / 255.0f;
-                                float ia = 1.0f - a;
-                                df[0] = a_byte((float)sf[0] / 255.0f + ia * ((float)df[0] / 255.0f));
-                                df[1] = a_byte((float)sf[1] / 255.0f + ia * ((float)df[1] / 255.0f));
-                                df[2] = a_byte((float)sf[2] / 255.0f + ia * ((float)df[2] / 255.0f));
-                                df[3] = a_byte(a + ia * ((float)df[3] / 255.0f));
-                            }
-                        }
+                uint32_t *base = t.subs[0];
+                for (int i = 1; i < nf; i++) {
+                    const uint32_t *src = t.subs[i];
+                    for (size_t k = 0; k < total_sub; k++) {
+                        uint32_t v = src[k];
+                        if (v) base[k] = v;
                     }
+                    free(t.subs[i]);
+                    t.subs[i] = NULL;
                 }
-                for (int i = 0; i < nf; i++) free(t.bufs[i]);
+                malla_volcar_sub(m->l, base, m->n_sub, m->x0, m->y0, m->ancho, m->alto);
+                free(base);
                 return A_OK;
             }
         }
-        for (int i = 0; i < nf; i++) free(t.bufs[i]);
+        for (int i = 0; i < nf; i++) free(t.subs[i]);
     }
 
     size_t tam = (size_t)def->columnas * (size_t)paso;

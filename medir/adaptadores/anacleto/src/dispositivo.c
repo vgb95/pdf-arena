@@ -1372,7 +1372,7 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     // lleva al de píxeles.
     Matriz base_texto = matriz_mul(t->matriz, e->ctm);
     double tam_px = fmax(hypot(base_texto.a, base_texto.b), hypot(base_texto.c, base_texto.d));
-    if (tam_px < 0.05) return;
+    if (tam_px < 0.2) return;
     Rect recorte_op = recorte_operacion(d, e, clip);
     if (rect_vacio_p(recorte_op)) return;
     Color c_relleno = color_con_alfa(t->color, e->opacidad_relleno);
@@ -2012,7 +2012,7 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
                                        Matriz m, Rect area) {
     if (!d->doc || !d->destino || !d->pool) return 0;
     int hilos = pool_nucleos(d->pool);
-    if (hilos < 2) return 0;
+    if (hilos < 1) hilos = 1;
     obj = pdf_resolver(d->doc, obj);
     if (!obj || pdf_tipo(obj) != PDF_STREAM) return 0;
     if (pdf_bool(pdf_dict_get(obj, "ImageMask"), 0)) return 0;
@@ -2020,7 +2020,11 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
     const PdfObj *bo = pdf_dict_get(obj, "BitsPerComponent");
     if (bo && (int)pdf_num(bo, 0) != 8) return 0;
     const PdfObj *cs = pdf_dict_get(obj, "ColorSpace");
-    const char *csn = cs ? pdf_nombre(cs) : NULL;
+    const char *csn = NULL;
+    if (cs && pdf_tipo(cs) == PDF_ARRAY && pdf_array_len(cs) == 1)
+        csn = pdf_nombre(pdf_array_get(cs, 0));
+    else if (cs)
+        csn = pdf_nombre(cs);
     if (!csn || strcmp(csn, "DeviceRGB") != 0) return 0;
     const PdfObj *dec = pdf_dict_get(obj, "Decode");
     if (dec) {
