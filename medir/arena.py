@@ -102,6 +102,7 @@ LECTORES = {
     'sioyek': 'su motor, MuPDF 1.20.0, con sus pasos',
     'churro': 'PHP puro: ni una extensión de dibujo, solo zlib',
     'vibepdf': 'el mejor peor lector de PDFs del mundo',
+    'pdfinitivo': 'motor propio en Rust',
 }
 
 
@@ -113,6 +114,7 @@ AUTORES = {
     'churro': 'williamgds',
     'kret-pdf-engine': 'no0bie',
     'vibepdf': 'vgb95',
+    'pdfinitivo': 'WinixRunFun',
 }
 
 # Lectores cuyas celdas de resultados se tapan con un emoji en la web y en la hoja (decisión del
@@ -131,7 +133,7 @@ def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'quijote', 'sioyek', 'vibepdf'):
+                  'kret-pdf-engine', 'quijote', 'sioyek', 'vibepdf', 'pdfinitivo'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -232,6 +234,15 @@ def compilar(_args):
             cmake, '-S', os.path.join(ADAPT, 'kret-pdf-engine'), '-B', dir_kret, '-DCMAKE_BUILD_TYPE=Release',
             f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
             cmake, '--build', dir_kret, '--parallel'])]))
+    # PDFinitivo: Cargo descarga el motor de su repositorio, en la etiqueta fijada aquí, y lo compila.
+    cargo = shutil.which('cargo')
+    if cargo:
+        dir_pdfinitivo = os.path.join(LECT, 'pdfinitivo')
+        trabajos.append(('pdfinitivo', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
+            cargo, 'install', '--git', 'https://github.com/WinixRunFun/PDFinitivo.git', '--tag', 'v0.1.0',
+            '--locked', '--force', '--root', dir_pdfinitivo, 'pdfinitivo-arena']) + ' && ' + ' '.join(
+            shlex.quote(x) for x in ['cp', os.path.join(dir_pdfinitivo, 'bin', 'pdfinitivo-arena'),
+                                     os.path.join(BIN, 'pdfinitivo')])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -474,6 +485,7 @@ TEXTO_LECTORES = """\
 - **[Quijote](medir/adaptadores/quijote/README.md)**: dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
 - **[Churro](medir/adaptadores/churro/README.md)**: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`).
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
+- **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.
 """
 
 TEXTO_HOJA = (
