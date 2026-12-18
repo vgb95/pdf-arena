@@ -1,0 +1,78 @@
+// dispositivo.h: la vtable de dibujo que consume el intérprete de contenido.
+//
+// Conecta el intérprete con el rasterizador (raster.h), los sombreados
+// (sombra.h), los patrones (patron.h), las imágenes (imagen.h), los grupos de
+// transparencia (trans.h), las fuentes (fuente.h) y el reparto en hilos
+// (hilos.h).
+//
+// DispositivoAnacleto (definida en dispositivo.c) guarda:
+//   - el lienzo de la página y el lienzo de destino actual, que puede ser el de
+//     un grupo aislado;
+//   - el origen del destino en espacio de dispositivo: los lienzos de grupo son
+//     más pequeños que la página y sus píxeles se cuentan desde su esquina;
+//   - la pila de estado paralela a la del intérprete (matriz, recorte, colores,
+//     grosor, guion, opacidad, fuente, tamaño y modo de render);
+//   - la pila de grupos abiertos, cada uno con su modo de fusión, su máscara
+//     suave y su caja;
+//   - una reserva de lienzos de grupo reutilizables con la zona sucia de cada
+//     uno: el fractal abre 12 M de grupos y no se puede asignar ni limpiar una
+//     página entera por grupo;
+//   - una arena de guiones: al fijar un guion se copia y no se libera hasta
+//     destruir el dispositivo, así q/Q son copias de valores.
+//
+// El recorte preciso vive en la pila del rasterizador, por lienzo. Al entrar en
+// un grupo se hereda la caja del recorte, no su forma exacta.
+#ifndef ANACLETO_DISPOSITIVO_H
+#define ANACLETO_DISPOSITIVO_H
+
+#include "anacleto.h"
+#include "contenido.h"
+#include "fuente.h"
+#include "hilos.h"
+#include "imagen.h"
+#include "patron.h"
+#include "raster.h"
+
+// Implementación de la vtable Dispositivo de contenido.h. Es opaca: se crea
+// con dispositivo_nuevo y se destruye con dispositivo_libre.
+typedef struct DispositivoAnacleto DispositivoAnacleto;
+
+// Crea un dispositivo que dibuja sobre `lienzo` y, si `pool` no es NULL,
+// reparte el rasterizado de las formas grandes en bandas de filas entre los
+// núcleos del pool. No toma posesión del lienzo.
+// Devuelve NULL si no hay memoria.
+Dispositivo *dispositivo_nuevo(Lienzo *lienzo, Pool *pool);
+
+// Libera el dispositivo, sus pilas y su reserva de lienzos de grupo.
+// No libera el lienzo de la página ni los de grupos abiertos sin cerrar.
+void dispositivo_libre(Dispositivo *d);
+
+// Fija el documento del que se leen las imágenes y los sombreados. Sin él,
+// imagen y sombreado no dibujan nada.
+void dispositivo_documento(Dispositivo *d, PdfDoc *doc);
+
+// Concatena `m` a la matriz actual (cm).
+void dispositivo_matriz(Dispositivo *d, Matriz m);
+
+// q y Q: guarda o restaura el estado, incluido el recorte del rasterizador.
+void dispositivo_guardar(Dispositivo *d);
+void dispositivo_restaurar(Dispositivo *d);
+
+// Fijan el estado que usan las entradas de la vtable que no lo llevan como
+// argumento. Los colores van sin premultiplicar y con alfa en [0,1].
+void dispositivo_color_relleno(Dispositivo *d, Color c);
+void dispositivo_color_trazo(Dispositivo *d, Color c);
+void dispositivo_grosor(Dispositivo *d, double grosor);
+void dispositivo_guion(Dispositivo *d, const double *guion, int n, double fase);
+void dispositivo_opacidad(Dispositivo *d, double relleno, double trazo);
+void dispositivo_fuente(Dispositivo *d, Fuente *f, double tamano);
+void dispositivo_modo_render(Dispositivo *d, int modo);
+
+// Relleno con un patrón de mosaico: el motivo `p` se pinta recortado por `r`
+// y por el recorte actual, con `m` como matriz del motivo en espacio de
+// usuario. Es una entrada extra que el intérprete usa cuando el color de
+// relleno es un patrón (la vtable solo lleva colores).
+void dispositivo_rellenar_patron(Dispositivo *d, const Ruta *r, int regla,
+                                const PatronDef *p, Matriz m);
+
+#endif  // ANACLETO_DISPOSITIVO_H

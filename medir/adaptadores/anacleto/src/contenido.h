@@ -1,0 +1,144 @@
+// contenido.h: intérprete de flujos de contenido de página.
+//
+// Traduce el contenido de una página (o de un Form XObject) a operaciones de un
+// dispositivo abstracto: este módulo no rasteriza nada. Las rutas llegan al
+// dispositivo en coordenadas de página (el espacio de usuario del PDF) y cada
+// operación lleva la matriz y el clip vigentes ya resueltos.
+#ifndef CONTENIDO_H
+#define CONTENIDO_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "anacleto.h"
+#include "pdf.h"
+
+// De pdf.h este módulo usa: PdfDoc, PdfPagina, PdfObj, PdfTipo con las
+// constantes PDF_ARRAY, PDF_DICT, PDF_STREAM, PDF_NOMBRE, PDF_NUM, PDF_BOOL y
+// PDF_CADENA; y las funciones pdf_pagina_recursos, pdf_pagina_contenido,
+// pdf_pagina_caja, pdf_resolver, pdf_tipo, pdf_num, pdf_bool, pdf_nombre,
+// pdf_cadena, pdf_array_len, pdf_array_get, pdf_dict_get y pdf_stream.
+
+// ------------------------------------------------------------------ rutas
+
+// Un segmento de camino. Las coordenadas ya están en espacio de página.
+typedef enum {
+    SEG_MOVER = 0,  // p0: destino
+    SEG_LINEA,      // p0: destino
+    SEG_CURVA,      // p0, p1: controles; p2: destino
+    SEG_CERRAR,     // p0: punto inicial del subcamino
+} SegTipo;
+
+typedef struct {
+    SegTipo tipo;
+    Punto p0, p1, p2;
+} Segmento;
+
+// Lista de segmentos. Vive en la arena del intérprete: solo es válida durante
+// la llamada al dispositivo que la recibe.
+typedef struct {
+    Segmento *seg;
+    size_t n, cap;
+    Rect caja;
+} Ruta;
+
+// ------------------------------------------------------------------ recortes
+
+typedef enum {
+    REGLA_NO_CERO = 0,
+    REGLA_PAR = 1,
+} ReglaRelleno;
+
+typedef struct {
+    const Ruta *ruta;
+    int regla;  // ReglaRelleno
+} Recorte;
+
+// Clip vigente: todos los recortes acumulados (intersección) y su caja.
+typedef struct {
+    const Recorte *recortes;
+    size_t n;
+    Rect caja;  // intersección de las cajas; rect_vacio_p si no queda nada
+} Clip;
+
+// ------------------------------------------------------------------ operaciones
+
+typedef struct {
+    const char *fuente;   // nombre del recurso de fuente, terminado en cero
+    PdfObj *fuente_obj;   // objeto de la fuente, ya resuelto (puede ser NULL)
+    double tamano;
+    Matriz matriz;        // espacio de texto (em) -> página
+    const uint8_t *cadena;
+    size_t n;
+    Color color;
+    int modo_render;      // Tr
+} Texto;
+
+typedef struct {
+    PdfObj *objeto;       // XObject de imagen; NULL en imágenes inline
+    const uint8_t *datos; // datos en bruto de la imagen inline
+    size_t n_datos;
+    int ancho, alto;
+    int bpc;
+    int componentes;
+    const char *filtro;   // filtro inline ("Fl", "AHx"...) o NULL
+    int con_mascara;      // /IM true
+    Matriz matriz;        // cuadrado unidad -> página
+} ImagenPintada;
+
+typedef struct {
+    PdfObj *objeto;       // diccionario de sombreado, ya resuelto
+    Matriz matriz;
+} Sombreado;
+
+typedef struct {
+    PdfObj *mascara;          // /SMask del ExtGState, ya resuelto, o NULL
+    int mascara_luminancia;
+    const char *fusion;       // /BM del grupo, terminado en cero ("Normal"...)
+    int aislado;              // /I
+    int knockout;             // /K
+    Rect caja;                // /BBox del grupo, en espacio de página
+} Grupo;
+
+// Destino de las operaciones. Todos los callbacks son opcionales (NULL).
+typedef struct Dispositivo {
+    void (*rellenar)(void *ctx, const Ruta *ruta, int regla, Color color,
+                     double opacidad, const Clip *clip);
+    void (*trazar)(void *ctx, const Ruta *ruta, Color color, double opacidad,
+                   double grosor, int extremo, int union_, double inglete,
+                   const double *guion, int n_guion, double fase,
+                   const Clip *clip);
+    // Aviso de un recorte nuevo, en el momento de instalarlo. El Clip de cada
+    // operación ya lo incluye, así que el dispositivo no necesita llevarlo.
+    void (*recortar)(void *ctx, const Ruta *ruta, int regla);
+    void (*texto)(void *ctx, const Texto *texto, const Clip *clip);
+    void (*imagen)(void *ctx, const ImagenPintada *imagen, const Clip *clip);
+    void (*sombreado)(void *ctx, const Sombreado *sombreado, const Clip *clip);
+    void (*grupo_inicio)(void *ctx, const Grupo *grupo);
+    void (*grupo_fin)(void *ctx);
+} Dispositivo;
+
+// ------------------------------------------------------------------ límites
+
+typedef struct {
+    int64_t limite_operaciones;  // <= 0: sin límite
+    int profundidad_maxima;      // <= 0: valor por defecto
+} AjustesContenido;
+
+// Por defecto no hay límite de operaciones: la arena ya corta por tiempo y un
+// fractal legítimo encadena miles de millones. La profundidad sí se acota.
+#define CONTENIDO_OPERACIONES_POR_DEFECTO INT64_C(0)
+#define CONTENIDO_PROFUNDIDAD_POR_DEFECTO 256
+
+// Ejecuta el contenido de una página con los límites por defecto.
+AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
+                           const Dispositivo *dispositivo, void *ctx);
+
+// Ejecuta un buffer de contenido suelto, para pruebas. `recursos` puede ser
+// NULL y `ajustes` también (se usan los valores por defecto).
+AEstado contenido_ejecutar_bytes(PdfDoc *documento, const uint8_t *datos,
+                                 size_t n, PdfObj *recursos,
+                                 const Dispositivo *dispositivo, void *ctx,
+                                 const AjustesContenido *ajustes);
+
+#endif  // CONTENIDO_H

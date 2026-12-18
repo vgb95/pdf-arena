@@ -1,0 +1,56 @@
+# Pruebas de Anacleto: compila los módulos de medir/adaptadores/anacleto, enlaza cada
+# prueba con su módulo y la ejecuta en Linux y macOS. Sin dependencias externas, así que
+# no hay nada que cachear.
+name: Anacleto
+
+on:
+  push:
+    paths:
+      - 'medir/adaptadores/anacleto/**'
+      - '.github/workflows/anacleto.yml'
+  pull_request:
+    paths:
+      - 'medir/adaptadores/anacleto/**'
+      - '.github/workflows/anacleto.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    name: Pruebas (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Compilar y ejecutar las pruebas
+        shell: bash
+        run: |
+          mkdir -p registros
+          sh medir/adaptadores/anacleto/pruebas/ejecutar.sh 2>&1 | tee registros/pruebas.txt
+
+      - name: Comprobar la sintaxis sin avisos (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for fuente in medir/adaptadores/anacleto/src/*.c; do
+            [ -e "$fuente" ] || continue
+            cc -std=c11 -Wall -Wextra -Werror -fsyntax-only \
+               -I medir/adaptadores/anacleto/include -I medir/adaptadores/anacleto/src "$fuente"
+          done
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-${{ matrix.os }}
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7

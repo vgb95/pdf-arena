@@ -1,0 +1,580 @@
+// Pruebas del módulo de imágenes de Anacleto.
+//
+// Imágenes pequeñas construidas a mano (sin PDFs ni herramientas externas):
+// espacios de color, bpc, /Decode, Indexed, /ImageMask, /SMask, predictores,
+// filtros (ASCIIHex, ASCII85, RunLength, LZW y Flate), reducción por cajas de
+// 46x46 (la proporción del gigapixel), contadores de 64 bits y dibujo
+// bilineal con recorte. Devuelve 0 si todo pasa.
+
+#include "imagen.h"
+
+#include <stdio.h>
+
+static int fallos;
+static int comprobaciones;
+
+#define COMPROBAR(cond)                                                        \
+    do {                                                                       \
+        comprobaciones++;                                                      \
+        if (!(cond)) {                                                         \
+            fallos++;                                                          \
+            fprintf(stderr, "FALLO %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+        }                                                                      \
+    } while (0)
+
+#define COMPROBAR_IGUAL(a, b)                                                         \
+    do {                                                                              \
+        comprobaciones++;                                                             \
+        long long va = (long long)(a), vb = (long long)(b);                            \
+        if (va != vb) {                                                               \
+            fallos++;                                                                 \
+            fprintf(stderr, "FALLO %s:%d: %s = %lld, se esperaba %lld\n", __FILE__,    \
+                    __LINE__, #a, va, vb);                                             \
+        }                                                                             \
+    } while (0)
+
+// ------------------------------------------------------------------ utilidades
+
+static FuenteImagen fuente(int64_t ancho, int64_t alto, int bpc, ImEspacio espacio,
+                           int componentes, const uint8_t *datos, size_t n) {
+    FuenteImagen f;
+    memset(&f, 0, sizeof f);
+    f.ancho = ancho;
+    f.alto = alto;
+    f.bpc = bpc;
+    f.espacio = espacio;
+    f.componentes = componentes;
+    f.datos = datos;
+    f.n_datos = n;
+    f.filtros[0] = IM_FILTRO_CRUDO;
+    f.n_filtros = 1;
+    f.predictor = 1;
+    return f;
+}
+
+// Puente falso con el analizador: el objeto de prueba es una FuenteImagen.
+AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
+    (void)d;
+    *f = *(const FuenteImagen *)obj;
+    return A_OK;
+}
+
+static uint32_t adler32_de(const uint8_t *p, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; i++) {
+        a = (a + p[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+// Flujo zlib con bloques almacenados (sin compresión).
+static size_t zlib_almacenado(const uint8_t *texto, size_t n, uint8_t *salida) {
+    size_t k = 0;
+    salida[k++] = 0x78;
+    salida[k++] = 0x01;
+    size_t resto = n;
+    const uint8_t *p = texto;
+    do {
+        size_t trozo = resto > 65535 ? 65535 : resto;
+        int ultimo = trozo == resto;
+        salida[k++] = (uint8_t)(ultimo ? 1 : 0);
+        salida[k++] = (uint8_t)(trozo & 0xff);
+        salida[k++] = (uint8_t)(trozo >> 8);
+        uint16_t nl = (uint16_t)~(uint16_t)trozo;
+        salida[k++] = (uint8_t)(nl & 0xff);
+        salida[k++] = (uint8_t)(nl >> 8);
+        memcpy(salida + k, p, trozo);
+        k += trozo;
+        p += trozo;
+        resto -= trozo;
+    } while (resto > 0);
+    uint32_t adler = adler32_de(texto, n);
+    salida[k++] = (uint8_t)(adler >> 24);
+    salida[k++] = (uint8_t)(adler >> 16);
+    salida[k++] = (uint8_t)(adler >> 8);
+    salida[k++] = (uint8_t)adler;
+    return k;
+}
+
+typedef struct {
+    uint8_t *p;
+    size_t n;
+    uint32_t acc;
+    int nbits;
+} EscritorBits;
+
+// Añade los 'bits' menos significativos de 'valor', del menos al más
+// significativo (el orden en que deflate los espera).
+static void eb_poner(EscritorBits *e, uint32_t valor, int bits) {
+    for (int i = 0; i < bits; i++) {
+        if ((valor >> i) & 1u) e->acc |= 1u << e->nbits;
+        e->nbits++;
+        if (e->nbits == 8) {
+            e->p[e->n++] = (uint8_t)e->acc;
+            e->acc = 0;
+            e->nbits = 0;
+        }
+    }
+}
+
+// Escribe un código Huffman: los códigos van del bit más significativo al menos.
+static void eb_codigo(EscritorBits *e, uint32_t codigo, int bits) {
+    for (int i = bits - 1; i >= 0; i--) eb_poner(e, (codigo >> i) & 1u, 1);
+}
+
+// Flujo zlib con un único bloque de Huffman fijo (RFC 1951).
+static size_t zlib_fijo(const uint8_t *texto, size_t n, uint8_t *salida) {
+    size_t k = 0;
+    salida[k++] = 0x78;
+    salida[k++] = 0x01;
+    EscritorBits e = {salida + k, 0, 0, 0};
+    eb_poner(&e, 1, 1);  // BFINAL
+    eb_poner(&e, 1, 2);  // BTYPE = 01 (fijo)
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = texto[i];
+        if (c <= 143) eb_codigo(&e, 0x30u + c, 8);
+        else eb_codigo(&e, 0x190u + (c - 144), 9);
+    }
+    eb_codigo(&e, 0, 7);  // fin de bloque (símbolo 256)
+    if (e.nbits) e.p[e.n++] = (uint8_t)e.acc;
+    k += e.n;
+    uint32_t adler = adler32_de(texto, n);
+    salida[k++] = (uint8_t)(adler >> 24);
+    salida[k++] = (uint8_t)(adler >> 16);
+    salida[k++] = (uint8_t)(adler >> 8);
+    salida[k++] = (uint8_t)adler;
+    return k;
+}
+
+// ------------------------------------------------------------------ pruebas
+
+static void prueba_gris(void) {
+    static const uint8_t datos[4] = {0, 85, 170, 255};
+    FuenteImagen f = fuente(2, 2, 8, IM_ESPACIO_GRAY, 1, datos, sizeof datos);
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    COMPROBAR_IGUAL(im.ancho, 2);
+    COMPROBAR_IGUAL(im.alto, 2);
+    if (im.rgb) {
+        for (int i = 0; i < 4; i++) {
+            COMPROBAR_IGUAL(im.rgb[i * 3], datos[i]);
+            COMPROBAR_IGUAL(im.rgb[i * 3 + 1], datos[i]);
+            COMPROBAR_IGUAL(im.rgb[i * 3 + 2], datos[i]);
+        }
+    }
+    COMPROBAR(im.alfa == NULL);
+    imagen_reducida_liberar(&im);
+
+    // Pedir más que la fuente se queda en el tamaño de la fuente.
+    COMPROBAR(imagen_decodificar(&f, 10, 10, &im) == A_OK);
+    COMPROBAR_IGUAL(im.ancho, 2);
+    COMPROBAR_IGUAL(im.alto, 2);
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_bpc(void) {
+    ImagenReducida im;
+    // 1 bit: 10101010
+    static const uint8_t uno[1] = {0xAA};
+    FuenteImagen f = fuente(8, 1, 1, IM_ESPACIO_GRAY, 1, uno, 1);
+    COMPROBAR(imagen_decodificar(&f, 8, 1, &im) == A_OK);
+    if (im.rgb)
+        for (int i = 0; i < 8; i++) COMPROBAR_IGUAL(im.rgb[i * 3], (i & 1) ? 0 : 255);
+    imagen_reducida_liberar(&im);
+
+    // 2 bits: 00 01 10 11 -> 0, 85, 170, 255
+    static const uint8_t dos[1] = {0x1B};
+    f = fuente(4, 1, 2, IM_ESPACIO_GRAY, 1, dos, 1);
+    COMPROBAR(imagen_decodificar(&f, 4, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 0);
+        COMPROBAR_IGUAL(im.rgb[3], 85);
+        COMPROBAR_IGUAL(im.rgb[6], 170);
+        COMPROBAR_IGUAL(im.rgb[9], 255);
+    }
+    imagen_reducida_liberar(&im);
+
+    // 4 bits: 0 1 2 3 -> 0, 17, 34, 51
+    static const uint8_t cuatro[2] = {0x01, 0x23};
+    f = fuente(4, 1, 4, IM_ESPACIO_GRAY, 1, cuatro, 2);
+    COMPROBAR(imagen_decodificar(&f, 4, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 0);
+        COMPROBAR_IGUAL(im.rgb[3], 17);
+        COMPROBAR_IGUAL(im.rgb[6], 34);
+        COMPROBAR_IGUAL(im.rgb[9], 51);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_rgb(void) {
+    static const uint8_t datos[6] = {255, 0, 0, 0, 255, 0};
+    FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_RGB, 3, datos, sizeof datos);
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 255);
+        COMPROBAR_IGUAL(im.rgb[1], 0);
+        COMPROBAR_IGUAL(im.rgb[2], 0);
+        COMPROBAR_IGUAL(im.rgb[3], 0);
+        COMPROBAR_IGUAL(im.rgb[4], 255);
+        COMPROBAR_IGUAL(im.rgb[5], 0);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_cmyk(void) {
+    static const uint8_t blanco[4] = {0, 0, 0, 0};
+    static const uint8_t negro[4] = {0, 0, 0, 255};
+    static const uint8_t rojo[4] = {0, 255, 255, 0};
+    ImagenReducida im;
+
+    FuenteImagen f = fuente(1, 1, 8, IM_ESPACIO_CMYK, 4, blanco, 4);
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 255);
+        COMPROBAR_IGUAL(im.rgb[1], 255);
+        COMPROBAR_IGUAL(im.rgb[2], 255);
+    }
+    imagen_reducida_liberar(&im);
+
+    f = fuente(1, 1, 8, IM_ESPACIO_CMYK, 4, negro, 4);
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 0);
+        COMPROBAR_IGUAL(im.rgb[1], 0);
+        COMPROBAR_IGUAL(im.rgb[2], 0);
+    }
+    imagen_reducida_liberar(&im);
+
+    f = fuente(1, 1, 8, IM_ESPACIO_CMYK, 4, rojo, 4);
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 255);
+        COMPROBAR_IGUAL(im.rgb[1], 0);
+        COMPROBAR_IGUAL(im.rgb[2], 0);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_decode(void) {
+    static const uint8_t datos[2] = {0, 255};
+    static const double invertir[2] = {1.0, 0.0};
+    FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_GRAY, 1, datos, 2);
+    f.decodifica = invertir;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 255);
+        COMPROBAR_IGUAL(im.rgb[3], 0);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_indexed(void) {
+    static const uint8_t datos[2] = {1, 0};
+    static const uint8_t paleta[6] = {255, 0, 0, 0, 255, 0};  // rojo, verde
+    FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_RGB, 1, datos, 2);
+    f.indexed = 1;
+    f.n_entradas = 2;
+    f.paleta = paleta;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 0);
+        COMPROBAR_IGUAL(im.rgb[1], 255);
+        COMPROBAR_IGUAL(im.rgb[2], 0);
+        COMPROBAR_IGUAL(im.rgb[3], 255);
+        COMPROBAR_IGUAL(im.rgb[4], 0);
+        COMPROBAR_IGUAL(im.rgb[5], 0);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_mascara(void) {
+    static const uint8_t datos[1] = {0x80};  // píxel 0 pintado, píxel 1 no
+    FuenteImagen f = fuente(2, 1, 1, IM_ESPACIO_GRAY, 1, datos, 1);
+    f.mascara = 1;
+    f.relleno = (Color){1.0f, 0.0f, 0.0f, 1.0f};
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb && im.alfa) {
+        COMPROBAR_IGUAL(im.rgb[0], 255);
+        COMPROBAR_IGUAL(im.rgb[1], 0);
+        COMPROBAR_IGUAL(im.alfa[0], 255);
+        COMPROBAR_IGUAL(im.alfa[1], 0);
+    } else {
+        COMPROBAR(im.rgb != NULL);
+        COMPROBAR(im.alfa != NULL);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_smask(void) {
+    static const uint8_t rgb[3] = {255, 255, 255};
+    static const uint8_t gris[1] = {128};
+    FuenteImagen mascara = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, gris, 1);
+    FuenteImagen f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, rgb, 3);
+    f.smask = &mascara;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.alfa) COMPROBAR_IGUAL(im.alfa[0], 128);
+    else COMPROBAR(im.alfa != NULL);
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_reduccion(void) {
+    ImagenReducida im;
+    uint8_t datos[16];
+    for (int i = 0; i < 16; i++) datos[i] = (uint8_t)i;
+    FuenteImagen f = fuente(4, 4, 8, IM_ESPACIO_GRAY, 1, datos, 16);
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 3);   // (0+1+4+5)/4 = 2,5
+        COMPROBAR_IGUAL(im.rgb[3], 5);   // (2+3+6+7)/4 = 4,5
+        COMPROBAR_IGUAL(im.rgb[6], 11);  // 10,5
+        COMPROBAR_IGUAL(im.rgb[9], 13);  // 12,5
+    }
+    imagen_reducida_liberar(&im);
+
+    uint8_t cinco[25];
+    for (int i = 0; i < 25; i++) cinco[i] = (uint8_t)i;
+    f = fuente(5, 5, 8, IM_ESPACIO_GRAY, 1, cinco, 25);
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 3);   // 12/4
+        COMPROBAR_IGUAL(im.rgb[3], 6);   // 33/6 = 5,5
+        COMPROBAR_IGUAL(im.rgb[6], 16);  // 93/6 = 15,5
+        COMPROBAR_IGUAL(im.rgb[9], 18);  // 162/9 = 18
+    }
+    imagen_reducida_liberar(&im);
+}
+
+// La proporción exacta del gigapixel: cajas de 46x46.
+static void prueba_cajas_46(void) {
+    enum { LADO = 92 };
+    uint8_t *datos = a_malloc(LADO * LADO);
+    if (!datos) {
+        COMPROBAR(datos != NULL);
+        return;
+    }
+    for (int y = 0; y < LADO; y++)
+        for (int x = 0; x < LADO; x++) datos[y * LADO + x] = (uint8_t)(x + y);
+    FuenteImagen f = fuente(LADO, LADO, 8, IM_ESPACIO_GRAY, 1, datos, LADO * LADO);
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 45);           // media de x+y en 0..45
+        COMPROBAR_IGUAL(im.rgb[3], 91);           // x 46..91, y 0..45
+        COMPROBAR_IGUAL(im.rgb[6], 91);           // x 0..45, y 46..91
+        COMPROBAR_IGUAL(im.rgb[9], 137);          // x, y en 46..91
+    }
+    imagen_reducida_liberar(&im);
+    free(datos);
+}
+
+static void prueba_predictor_png(void) {
+    // 4x2 en gris con predictor PNG (12): la segunda fila es Up sobre la primera.
+    static const uint8_t datos[10] = {0, 10, 20, 30, 40, 2, 1, 1, 1, 1};
+    FuenteImagen f = fuente(4, 2, 8, IM_ESPACIO_GRAY, 1, datos, sizeof datos);
+    f.predictor = 12;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 4, 2, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 10);
+        COMPROBAR_IGUAL(im.rgb[3], 20);
+        COMPROBAR_IGUAL(im.rgb[6], 30);
+        COMPROBAR_IGUAL(im.rgb[9], 40);
+        COMPROBAR_IGUAL(im.rgb[12], 11);
+        COMPROBAR_IGUAL(im.rgb[15], 21);
+        COMPROBAR_IGUAL(im.rgb[18], 31);
+        COMPROBAR_IGUAL(im.rgb[21], 41);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_predictor_tiff(void) {
+    // 3x1 en RGB con predictor TIFF (2): diferencia horizontal por componente.
+    static const uint8_t datos[3] = {10, 20, 30};
+    FuenteImagen f = fuente(3, 1, 8, IM_ESPACIO_RGB, 3, datos, 3);
+    f.predictor = 2;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 3, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 10);
+        COMPROBAR_IGUAL(im.rgb[1], 30);
+        COMPROBAR_IGUAL(im.rgb[2], 60);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_asciihex(void) {
+    static const uint8_t datos[] = "486f6c61>";  // "Hola"
+    FuenteImagen f = fuente(4, 1, 8, IM_ESPACIO_GRAY, 1, datos, sizeof datos - 1);
+    f.filtros[0] = IM_FILTRO_ASCIIHEX;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 4, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 'H');
+        COMPROBAR_IGUAL(im.rgb[3], 'o');
+        COMPROBAR_IGUAL(im.rgb[6], 'l');
+        COMPROBAR_IGUAL(im.rgb[9], 'a');
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_ascii85(void) {
+    static const uint8_t datos[] = "88i<Q~>";  // "Hola"
+    FuenteImagen f = fuente(4, 1, 8, IM_ESPACIO_GRAY, 1, datos, sizeof datos - 1);
+    f.filtros[0] = IM_FILTRO_ASCII85;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 4, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 'H');
+        COMPROBAR_IGUAL(im.rgb[3], 'o');
+        COMPROBAR_IGUAL(im.rgb[6], 'l');
+        COMPROBAR_IGUAL(im.rgb[9], 'a');
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_runlength(void) {
+    static const uint8_t datos[] = {2, 'a', 'b', 'c', 254, 'z', 128};  // "abczzz"
+    FuenteImagen f = fuente(6, 1, 8, IM_ESPACIO_GRAY, 1, datos, sizeof datos);
+    f.filtros[0] = IM_FILTRO_RUNLENGTH;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 6, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 'a');
+        COMPROBAR_IGUAL(im.rgb[3], 'b');
+        COMPROBAR_IGUAL(im.rgb[6], 'c');
+        COMPROBAR_IGUAL(im.rgb[9], 'z');
+        COMPROBAR_IGUAL(im.rgb[12], 'z');
+        COMPROBAR_IGUAL(im.rgb[15], 'z');
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_lzw(void) {
+    // Códigos 256, 'A', 'B', 258, 260, 257 en 9 bits, MSB primero: "ABABABA".
+    static const uint8_t datos[7] = {0x80, 0x10, 0x48, 0x50, 0x28, 0x24, 0x04};
+    FuenteImagen f = fuente(7, 1, 8, IM_ESPACIO_GRAY, 1, datos, sizeof datos);
+    f.filtros[0] = IM_FILTRO_LZW;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 7, 1, &im) == A_OK);
+    if (im.rgb) {
+        static const char esperado[] = "ABABABA";
+        for (int i = 0; i < 7; i++) COMPROBAR_IGUAL(im.rgb[i * 3], esperado[i]);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_flate(void) {
+    enum { N = 256 };
+    uint8_t texto[N];
+    for (int i = 0; i < N; i++) texto[i] = (uint8_t)(i * 7);
+    uint8_t comprimido[1024];
+    ImagenReducida im;
+
+    // Bloques almacenados.
+    size_t n = zlib_almacenado(texto, N, comprimido);
+    FuenteImagen f = fuente(N, 1, 8, IM_ESPACIO_GRAY, 1, comprimido, n);
+    f.filtros[0] = IM_FILTRO_FLATE;
+    COMPROBAR(imagen_decodificar(&f, N, 1, &im) == A_OK);
+    if (im.rgb)
+        for (int i = 0; i < N; i++) COMPROBAR_IGUAL(im.rgb[i * 3], texto[i]);
+    imagen_reducida_liberar(&im);
+
+    // Bloque de Huffman fijo.
+    n = zlib_fijo(texto, N, comprimido);
+    f = fuente(N, 1, 8, IM_ESPACIO_GRAY, 1, comprimido, n);
+    f.filtros[0] = IM_FILTRO_FLATE;
+    COMPROBAR(imagen_decodificar(&f, N, 1, &im) == A_OK);
+    if (im.rgb)
+        for (int i = 0; i < N; i++) COMPROBAR_IGUAL(im.rgb[i * 3], texto[i]);
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_dibujo(void) {
+    uint8_t cuadro[12] = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
+    ImagenReducida im = {2, 2, cuadro, NULL};
+    uint8_t lienzo[4 * 4 * 3];
+    memset(lienzo, 0, sizeof lienzo);
+    Lienzo l = {4, 4, lienzo};
+    Matriz m = {4, 0, 0, -4, 0, 4};  // el cuadrado unidad ocupa 4x4, y hacia abajo
+
+    COMPROBAR(imagen_dibujar_reducida(&im, &l, m, rect_vacio()) == A_OK);
+    COMPROBAR_IGUAL(lienzo[0], 255);  // arriba a la izquierda: rojo
+    COMPROBAR_IGUAL(lienzo[1], 0);
+    COMPROBAR_IGUAL(lienzo[2], 0);
+    COMPROBAR_IGUAL(lienzo[3 * 3 + 1], 255);          // arriba a la derecha: verde
+    COMPROBAR_IGUAL(lienzo[(3 * 4) * 3 + 2], 255);    // abajo a la izquierda: azul
+    COMPROBAR_IGUAL(lienzo[(3 * 4 + 3) * 3 + 0], 255);  // abajo a la derecha: blanco
+
+    // Con recorte no se toca lo que cae fuera.
+    memset(lienzo, 0, sizeof lienzo);
+    COMPROBAR(imagen_dibujar_reducida(&im, &l, m, (Rect){2, 2, 4, 4}) == A_OK);
+    COMPROBAR_IGUAL(lienzo[0], 0);
+    COMPROBAR_IGUAL(lienzo[(3 * 4 + 3) * 3 + 0], 255);
+
+    // Y a través del puente pdf_imagen_fuente.
+    static const uint8_t rgb4[12] = {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
+    FuenteImagen f = fuente(2, 2, 8, IM_ESPACIO_RGB, 3, rgb4, 12);
+    memset(lienzo, 0, sizeof lienzo);
+    COMPROBAR(imagen_dibujar(NULL, (const PdfObj *)&f, &l, m, rect_vacio()) == A_OK);
+    COMPROBAR_IGUAL(lienzo[0], 255);
+    COMPROBAR_IGUAL(lienzo[(3 * 4 + 3) * 3 + 0], 255);
+}
+
+static void prueba_medir(void) {
+    FuenteImagen f = fuente(46341, 46341, 8, IM_ESPACIO_RGB, 3, NULL, 0);
+    CuentaImagen c;
+    COMPROBAR(imagen_medir(&f, &c) == A_OK);
+    COMPROBAR_IGUAL(c.pixeles, 2147488281ULL);  // 46341² desborda 32 bits
+    COMPROBAR(c.pixeles > 0x7fffffffULL);
+    COMPROBAR_IGUAL(c.bytes, 6442464843ULL);    // 139023 bytes por fila x 46341
+}
+
+static void prueba_rechazos(void) {
+    static const uint8_t datos[1] = {0};
+    ImagenReducida im;
+
+    FuenteImagen f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, datos, 1);
+    f.filtros[0] = IM_FILTRO_DCT;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_LIMITE);
+    imagen_reducida_liberar(&im);
+
+    f = fuente(1, 1, 3, IM_ESPACIO_RGB, 3, datos, 1);  // 3 bits no existe
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_FORMATO);
+    imagen_reducida_liberar(&im);
+
+    f = fuente(4, 2, 8, IM_ESPACIO_GRAY, 1, datos, 1);  // faltan 7 bytes
+    COMPROBAR(imagen_decodificar(&f, 4, 2, &im) == A_ERR_FORMATO);
+    imagen_reducida_liberar(&im);
+}
+
+int main(void) {
+    prueba_gris();
+    prueba_bpc();
+    prueba_rgb();
+    prueba_cmyk();
+    prueba_decode();
+    prueba_indexed();
+    prueba_mascara();
+    prueba_smask();
+    prueba_reduccion();
+    prueba_cajas_46();
+    prueba_predictor_png();
+    prueba_predictor_tiff();
+    prueba_asciihex();
+    prueba_ascii85();
+    prueba_runlength();
+    prueba_lzw();
+    prueba_flate();
+    prueba_dibujo();
+    prueba_medir();
+    prueba_rechazos();
+    printf("%d comprobaciones, %d fallos\n", comprobaciones, fallos);
+    return fallos ? 1 : 0;
+}

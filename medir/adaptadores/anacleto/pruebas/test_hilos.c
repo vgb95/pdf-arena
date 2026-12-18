@@ -1,0 +1,366 @@
+// test_hilos.c: pruebas del módulo de hilos de Anacleto.
+//
+// Cubre el reparto entre núcleos (10^6 valores sumados en paralelo), la
+// barrera de fin de tarea con tareas repetidas, los atómicos, el acumulador por
+// hilo y el reparto por franjas. Devuelve 0 si todo pasa.
+//
+//   cc -std=c11 -Wall -Wextra -O2 -pthread -I include -I src \
+//      src/hilos.c pruebas/test_hilos.c -o test_hilos && ./test_hilos
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#else
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+#include "hilos.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fallos;
+
+#define COMPROBAR(cond)                                                      \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "%s:%d: falla: %s\n", __FILE__, __LINE__, #cond); \
+            fallos++;                                                        \
+        }                                                                    \
+    } while (0)
+
+// ------------------------------------------------------------------- franjas
+
+static void prueba_franjas(void) {
+    static const long totales[] = {0, 1, 5, 100, 1000000};
+    static const int partes[] = {1, 2, 3, 7, 16, 100};
+    for (size_t t = 0; t < sizeof totales / sizeof totales[0]; t++) {
+        for (size_t k = 0; k < sizeof partes / sizeof partes[0]; k++) {
+            int piezas = partes[k];
+            long total = totales[t];
+            long cubierto = 0;
+            for (int i = 0; i < piezas; i++) {
+                Franja f = franja_de(i, piezas, total);
+                COMPROBAR(f.inicio == cubierto);
+                COMPROBAR(f.fin >= f.inicio);
+                COMPROBAR(franja_largo(f) == total / piezas + (i < total % piezas ? 1 : 0));
+                cubierto = f.fin;
+            }
+            COMPROBAR(cubierto == total);
+        }
+    }
+    Franja fuera = franja_de(5, 4, 10);
+    COMPROBAR(fuera.inicio == 10 && fuera.fin == 10);
+    Franja una = franja_de(0, 0, 7);
+    COMPROBAR(una.inicio == 0 && una.fin == 7);
+}
+
+// --------------------------------------------------------------- pool básico
+
+typedef struct {
+    int *orden;
+    int siguiente;
+} CtxOrden;
+
+// Solo vale sin concurrencia (pool NULL o de un núcleo): siguiente no es atómico.
+static void apunta(void *vc, int i, int n) {
+    (void)n;
+    CtxOrden *c = vc;
+    c->orden[c->siguiente++] = i;
+}
+
+static void cuenta_llamada(void *vc, int i, int n) {
+    (void)i;
+    (void)n;
+    (*(int *)vc)++;
+}
+
+static void prueba_basico(void) {
+    enum { N = 64 };
+    int orden[N];
+    CtxOrden c = {orden, 0};
+
+    pool_paralelo(NULL, apunta, &c, N);
+    COMPROBAR(c.siguiente == N);
+    for (int i = 0; i < N; i++) COMPROBAR(orden[i] == i);
+
+    int veces = 0;
+    pool_paralelo(NULL, cuenta_llamada, &veces, 0);
+    COMPROBAR(veces == 0);
+    pool_paralelo(NULL, cuenta_llamada, &veces, 1);
+    COMPROBAR(veces == 1);
+
+    Pool *p = pool_nuevo(1);
+    COMPROBAR(p != NULL);
+    COMPROBAR(pool_nucleos(p) == 1);
+    pool_paralelo(p, cuenta_llamada, &veces, 1);
+    COMPROBAR(veces == 2);
+    pool_libre(p);
+    pool_libre(NULL);
+}
+
+// ------------------------------------------------------------ núcleos y tope
+
+static void prueba_entorno(void) {
+    const char *nombre = "ANACLETO_HILOS";
+    char viejo[64];
+    int habia = 0;
+    const char *v = getenv(nombre);
+    if (v && strlen(v) < sizeof viejo) {
+        snprintf(viejo, sizeof viejo, "%s", v);
+        habia = 1;
+    }
+
+    int sistema = hilos_nucleos_sistema();
+    COMPROBAR(sistema >= 1);
+
+    unsetenv(nombre);
+    COMPROBAR(hilos_nucleos_entorno(0) == sistema);
+    COMPROBAR(hilos_nucleos_entorno(1) == 1);
+    COMPROBAR(hilos_nucleos_entorno(sistema + 1000) == sistema);
+
+    setenv(nombre, "1", 1);
+    COMPROBAR(hilos_nucleos_entorno(0) == 1);
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    COMPROBAR(pool_nucleos(p) == 1);
+    enum { N = 32 };
+    int orden[N];
+    CtxOrden c = {orden, 0};
+    pool_paralelo(p, apunta, &c, N);
+    COMPROBAR(c.siguiente == N);
+    for (int i = 0; i < N; i++) COMPROBAR(orden[i] == i);
+    pool_libre(p);
+
+    setenv(nombre, "2", 1);
+    int dos = hilos_nucleos_entorno(0);
+    COMPROBAR(dos >= 1 && dos <= 2 && dos <= sistema);
+
+    setenv(nombre, "0", 1);
+    COMPROBAR(hilos_nucleos_entorno(0) == sistema);
+    setenv(nombre, "basura", 1);
+    COMPROBAR(hilos_nucleos_entorno(0) == sistema);
+
+    Pool *grande = pool_nuevo(1000000);
+    COMPROBAR(pool_nucleos(grande) == sistema);
+    pool_libre(grande);
+
+    if (habia) setenv(nombre, viejo, 1);
+    else unsetenv(nombre);
+}
+
+// -------------------------------------------------------- reparto sin perder
+
+typedef struct {
+    int *visto;
+} CtxIndices;
+
+static void marca_indice(void *vc, int i, int n) {
+    (void)n;
+    CtxIndices *c = vc;
+    c->visto[i]++;  // cada i lo toca un solo hilo
+}
+
+static void prueba_indices(void) {
+    enum { N = 1000 };
+    int visto[N];
+    memset(visto, 0, sizeof visto);
+    CtxIndices c = {visto};
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    pool_paralelo(p, marca_indice, &c, N);
+    for (int i = 0; i < N; i++) COMPROBAR(visto[i] == 1);
+    pool_libre(p);
+}
+
+// ------------------------------------------------ suma de 10^6 en paralelo
+
+enum { VALORES = 1000000, BLOQUES = 1000 };
+
+static double valores[VALORES];
+
+typedef struct {
+    double parcial[BLOQUES];
+    Acumulador *acum;
+    AtomicoDoble atomico;
+} CtxSuma;
+
+// Valores múltiplos de 1/1024: cualquier orden de suma da el mismo resultado
+// exacto mientras el numerador no pase de 2^53.
+static double suma_bloque(int i) {
+    int ini = i * (VALORES / BLOQUES);
+    double s = 0.0;
+    for (int k = ini; k < ini + VALORES / BLOQUES; k++) s += valores[k];
+    return s;
+}
+
+static double total_secuencial(void) {
+    double s = 0.0;
+    for (int i = 0; i < VALORES; i++) s += valores[i];
+    return s;
+}
+
+static void bloque_en_parcial(void *vc, int i, int n) {
+    (void)n;
+    CtxSuma *c = vc;
+    c->parcial[i] = suma_bloque(i);
+}
+
+static void bloque_en_acumulador(void *vc, int i, int n) {
+    (void)n;
+    CtxSuma *c = vc;
+    acumulador_suma(c->acum, pool_hilo(), suma_bloque(i));
+}
+
+static void bloque_en_atomico(void *vc, int i, int n) {
+    (void)n;
+    CtxSuma *c = vc;
+    atomico_doble_suma(&c->atomico, suma_bloque(i));
+}
+
+static void prueba_suma_millon(void) {
+    for (int i = 0; i < VALORES; i++) valores[i] = (double)(i % 1000) / 1024.0;
+    double esperado = total_secuencial();
+
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    CtxSuma c;
+    memset(&c, 0, sizeof c);
+
+    pool_paralelo(p, bloque_en_parcial, &c, BLOQUES);
+    double total = 0.0;
+    for (int i = 0; i < BLOQUES; i++) total += c.parcial[i];
+    COMPROBAR(total == esperado);
+
+    c.acum = acumulador_nuevo(pool_nucleos(p));
+    COMPROBAR(c.acum != NULL);
+    pool_paralelo(p, bloque_en_acumulador, &c, BLOQUES);
+    COMPROBAR(acumulador_total(c.acum) == esperado);
+    acumulador_libre(c.acum);
+
+    atomico_doble_inicia(&c.atomico, 0.0);
+    pool_paralelo(p, bloque_en_atomico, &c, BLOQUES);
+    COMPROBAR(atomico_doble_carga(&c.atomico) == esperado);
+
+    pool_libre(p);
+}
+
+// ----------------------------------------------------------------- atómicos
+
+static void uno_en_doble(void *vc, int i, int n) {
+    (void)i;
+    (void)n;
+    atomico_doble_suma((AtomicoDoble *)vc, 1.0);
+}
+
+static void prueba_atomico_doble(void) {
+    enum { N = 200000 };
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    AtomicoDoble total;
+    atomico_doble_inicia(&total, 0.0);
+    pool_paralelo(p, uno_en_doble, &total, N);
+    COMPROBAR(atomico_doble_carga(&total) == (double)N);
+    pool_libre(p);
+}
+
+static void uno_en_contador(void *vc, int i, int n) {
+    (void)i;
+    (void)n;
+    atomico_largo_suma((AtomicoLargo *)vc, 1);
+}
+
+static void prueba_contador(void) {
+    enum { N = 1000000 };
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    AtomicoLargo contador;
+    atomico_largo_inicia(&contador, 0);
+    pool_paralelo(p, uno_en_contador, &contador, N);
+    COMPROBAR(atomico_largo_carga(&contador) == N);
+    pool_libre(p);
+}
+
+// ------------------------------------------------------ acumulador por hilo
+
+typedef struct {
+    Acumulador *acum;
+    int hilos[1000];
+} CtxHilo;
+
+static void uno_por_hilo(void *vc, int i, int n) {
+    (void)n;
+    CtxHilo *c = vc;
+    int h = pool_hilo();
+    c->hilos[i] = h;
+    acumulador_suma(c->acum, h, 1.0);
+}
+
+static void prueba_hilo_actual(void) {
+    enum { N = 1000 };
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    int nucleos = pool_nucleos(p);
+    Acumulador *a = acumulador_nuevo(nucleos);
+    COMPROBAR(a != NULL);
+    CtxHilo c;
+    memset(&c, 0, sizeof c);
+    c.acum = a;
+    pool_paralelo(p, uno_por_hilo, &c, N);
+    for (int i = 0; i < N; i++) COMPROBAR(c.hilos[i] >= 0 && c.hilos[i] < nucleos);
+    COMPROBAR(acumulador_total(a) == (double)N);
+    acumulador_libre(a);
+    pool_libre(p);
+}
+
+// ------------------------------------------------ barrera en tareas repetidas
+
+static void prueba_tareas_repetidas(void) {
+    Pool *p = pool_nuevo(4);
+    COMPROBAR(p != NULL);
+    AtomicoLargo contador;
+    atomico_largo_inicia(&contador, 0);
+    long esperado = 0;
+    for (int r = 0; r < 500; r++) {
+        int n = 1 + r % 13;
+        pool_paralelo(p, uno_en_contador, &contador, n);
+        esperado += n;
+    }
+    COMPROBAR(atomico_largo_carga(&contador) == esperado);
+    pool_libre(p);
+}
+
+static void prueba_pools_repetidos(void) {
+    for (int r = 0; r < 10; r++) {
+        Pool *p = pool_nuevo(4);
+        COMPROBAR(p != NULL);
+        AtomicoLargo contador;
+        atomico_largo_inicia(&contador, 0);
+        pool_paralelo(p, uno_en_contador, &contador, 100);
+        COMPROBAR(atomico_largo_carga(&contador) == 100);
+        pool_libre(p);
+    }
+}
+
+int main(void) {
+    COMPROBAR(pool_hilo() == 0);
+    prueba_franjas();
+    prueba_basico();
+    prueba_entorno();
+    prueba_indices();
+    prueba_suma_millon();
+    prueba_atomico_doble();
+    prueba_contador();
+    prueba_hilo_actual();
+    prueba_tareas_repetidas();
+    prueba_pools_repetidos();
+    if (fallos) {
+        fprintf(stderr, "test_hilos: %d fallos\n", fallos);
+        return 1;
+    }
+    printf("test_hilos: todo bien\n");
+    return 0;
+}

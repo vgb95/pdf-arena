@@ -1,0 +1,864 @@
+// sombra.c: sombreados PDF evaluados por píxel (tipos 1 a 7).
+//
+// Ataca a tres monstruos de la arena:
+//   - la malla (tipo 5): retícula de 3000x3000 vértices con coordenadas de 16
+//     bits, /Decode y pliegues. Se lee en flujo, fila a fila, y se rasteriza con
+//     cobertura y un búfer de peso que resuelve el orden de los pliegues.
+//   - el oráculo (tipo 1): una función carísima por píxel. Se evalúa por celdas
+//     con tolerancia y solo se baja a píxel donde la función deja de ser suave.
+//   - el fractal (tipo 1): la misma vía con funciones suaves y recortes pequeños.
+//
+// Los gradientes (tipos 2 y 3) y las mallas de parches (tipos 4, 6 y 7) van por
+// el mismo camino general.
+#include "sombra.h"
+
+// ---------------------------------------------------------------- constantes
+
+#define CELDA 16        // lado de la celda adaptativa del tipo 1
+#define TOL_CELDA (0.25 / 255.0)  // variación de color tolerada dentro de una celda
+#define PARCHE_PASOS 8  // teselado de los parches Coons y tensor
+
+// ---------------------------------------------------------------- lienzo
+
+static inline int lienzo_valido(const Lienzo *l) {
+    return l && l->datos && l->ancho > 0 && l->alto > 0 &&
+           (l->canales == 1 || l->canales == 3 || l->canales == 4);
+}
+
+static inline unsigned char *lienzo_pixel(const Lienzo *l, int x, int y) {
+    return l->datos + ((size_t)y * (size_t)l->ancho + (size_t)x) * (size_t)l->canales;
+}
+
+static inline unsigned char a_byte(float v) {
+    if (!(v > 0.0f)) return 0;  // también atrapa NaN
+    if (v >= 1.0f) return 255;
+    return (unsigned char)(v * 255.0f + 0.5f);
+}
+
+static inline void lienzo_poner(Lienzo *l, int x, int y, const float rgb[3]) {
+    unsigned char *p = lienzo_pixel(l, x, y);
+    if (l->canales == 1) {
+        p[0] = a_byte(0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]);
+    } else {
+        p[0] = a_byte(rgb[0]);
+        p[1] = a_byte(rgb[1]);
+        p[2] = a_byte(rgb[2]);
+        if (l->canales == 4) p[3] = 255;
+    }
+}
+
+static inline void lienzo_leer(const Lienzo *l, int x, int y, float rgb[3]) {
+    const unsigned char *p = lienzo_pixel(l, x, y);
+    if (l->canales == 1) {
+        rgb[0] = rgb[1] = rgb[2] = p[0] / 255.0f;
+    } else {
+        rgb[0] = p[0] / 255.0f;
+        rgb[1] = p[1] / 255.0f;
+        rgb[2] = p[2] / 255.0f;
+    }
+}
+
+static inline void lienzo_mezclar(Lienzo *l, int x, int y, const float rgb[3], float c) {
+    if (!(c > 0.0f)) return;
+    if (c >= 0.999f) {
+        lienzo_poner(l, x, y, rgb);
+        return;
+    }
+    unsigned char *p = lienzo_pixel(l, x, y);
+    float fondo[3];
+    lienzo_leer(l, x, y, fondo);
+    float r[3];
+    for (int i = 0; i < 3; i++) r[i] = c * rgb[i] + (1.0f - c) * fondo[i];
+    if (l->canales == 1) {
+        p[0] = a_byte(0.299f * r[0] + 0.587f * r[1] + 0.114f * r[2]);
+    } else {
+        p[0] = a_byte(r[0]);
+        p[1] = a_byte(r[1]);
+        p[2] = a_byte(r[2]);
+        if (l->canales == 4) p[3] = a_byte(c + (1.0f - c) * (p[3] / 255.0f));
+    }
+}
+
+// ---------------------------------------------------------------- geometría
+
+// Inversa de una matriz afín. Devuelve 0 si es singular o no finita.
+static int matriz_inversa(Matriz m, Matriz *inv) {
+    double det = m.a * m.d - m.b * m.c;
+    double escala = fabs(m.a * m.d) + fabs(m.b * m.c);
+    if (!isfinite(det) || fabs(det) <= 1e-15 * (escala > 0.0 ? escala : 1.0)) return 0;
+    double id = 1.0 / det;
+    inv->a = m.d * id;
+    inv->b = -m.b * id;
+    inv->c = -m.c * id;
+    inv->d = m.a * id;
+    inv->e = -(inv->a * m.e + inv->c * m.f);
+    inv->f = -(inv->b * m.e + inv->d * m.f);
+    return 1;
+}
+
+// Píxeles cuyo centro cae dentro del recorte y del lienzo.
+static int rango_pixeles(Rect clip, int ancho, int alto, int *x0, int *y0, int *x1, int *y1) {
+    if (!(clip.x0 <= clip.x1) || !(clip.y0 <= clip.y1)) return 0;  // también atrapa NaN
+    double cx0 = fmax(clip.x0, -1.0), cy0 = fmax(clip.y0, -1.0);
+    double cx1 = fmin(clip.x1, (double)ancho + 1.0), cy1 = fmin(clip.y1, (double)alto + 1.0);
+    if (!(cx0 <= cx1) || !(cy0 <= cy1)) return 0;
+    int ix0 = (int)ceil(cx0 - 0.5), iy0 = (int)ceil(cy0 - 0.5);
+    int ix1 = (int)ceil(cx1 - 0.5) - 1, iy1 = (int)ceil(cy1 - 0.5) - 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > ancho - 1) ix1 = ancho - 1;
+    if (iy1 > alto - 1) iy1 = alto - 1;
+    if (ix0 > ix1 || iy0 > iy1) return 0;
+    *x0 = ix0; *y0 = iy0; *x1 = ix1; *y1 = iy1;
+    return 1;
+}
+
+// ---------------------------------------------------------------- color
+
+void sombra_color_estandar(void *ctx, const double *comp, float rgb[3]) {
+    int n = (int)(intptr_t)ctx;
+    if (n <= 0) {
+        rgb[0] = rgb[1] = rgb[2] = 0.0f;
+        return;
+    }
+    switch (n) {
+    case 1:
+        rgb[0] = rgb[1] = rgb[2] = (float)comp[0];
+        break;
+    case 4: {
+        double k = comp[3];
+        rgb[0] = (float)((1.0 - comp[0]) * (1.0 - k));
+        rgb[1] = (float)((1.0 - comp[1]) * (1.0 - k));
+        rgb[2] = (float)((1.0 - comp[2]) * (1.0 - k));
+        break;
+    }
+    default:
+        for (int i = 0; i < 3; i++) rgb[i] = (float)(i < n ? comp[i] : 0.0);
+        break;
+    }
+}
+
+static inline void aplicar_color(const SombraDef *def, const double *comp, float rgb[3]) {
+    if (!def->a_rgb && def->ncomp == 3) {
+        for (int i = 0; i < 3; i++) {
+            float v = (float)comp[i];
+            rgb[i] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+        }
+        return;
+    }
+    if (def->a_rgb) def->a_rgb(def->ctx_color, comp, rgb);
+    else sombra_color_estandar((void *)(intptr_t)def->ncomp, comp, rgb);
+    for (int i = 0; i < 3; i++) {
+        if (!(rgb[i] > 0.0f)) rgb[i] = 0.0f;
+        else if (rgb[i] > 1.0f) rgb[i] = 1.0f;
+    }
+}
+
+// ---------------------------------------------------------------- lector de bits
+
+// Flujo de bits empaquetado como en las mallas PDF: el bit más significativo
+// primero, en orden de bytes.
+typedef struct {
+    const unsigned char *datos;
+    size_t len, pos;
+    uint64_t ac;  // acumulador: los `bits` bits bajos son los que quedan por leer
+    int bits;
+    int fin;      // se intentó leer más allá del final
+} LectorBits;
+
+static inline void lb_rellenar(LectorBits *lb) {
+    while (lb->bits <= 56 && lb->pos < lb->len) {
+        lb->ac = (lb->ac << 8) | lb->datos[lb->pos++];
+        lb->bits += 8;
+    }
+}
+
+static inline uint32_t lb_leer(LectorBits *lb, int n) {
+    if (n <= 0) return 0;
+    if (lb->bits < n) {
+        lb_rellenar(lb);
+        if (lb->bits < n) {
+            lb->fin = 1;
+            return 0;
+        }
+    }
+    uint32_t v = (uint32_t)((lb->ac >> (lb->bits - n)) & (((uint64_t)1 << n) - 1));
+    lb->bits -= n;
+    return v;
+}
+
+static inline void lb_alinear(LectorBits *lb) {
+    lb->bits -= lb->bits & 7;  // descarta los bits que sobran del byte en curso
+}
+
+// Lee un vértice de malla: x, y y los componentes de color, decodificados.
+static int leer_vertice(LectorBits *lb, const SombraDef *def, float *dst) {
+    int bc = def->bits_coord, bm = def->bits_comp;
+    uint32_t vx = lb_leer(lb, bc);
+    uint32_t vy = lb_leer(lb, bc);
+    double mx = (double)(((uint64_t)1 << bc) - 1);
+    dst[0] = (float)(def->decode[0] + (double)vx * (def->decode[1] - def->decode[0]) / mx);
+    dst[1] = (float)(def->decode[2] + (double)vy * (def->decode[3] - def->decode[2]) / mx);
+    double mc = (double)(((uint64_t)1 << bm) - 1);
+    for (int k = 0; k < def->ncomp; k++) {
+        uint32_t v = lb_leer(lb, bm);
+        dst[2 + k] = (float)(def->decode[4 + 2 * k] +
+                            (double)v * (def->decode[5 + 2 * k] - def->decode[4 + 2 * k]) / mc);
+    }
+    return !lb->fin;
+}
+
+// ---------------------------------------------------------------- malla
+
+// Estado del rasterizado de mallas: ventana del recorte y búfer de cobertura.
+//
+// Sin hilos: los triángulos llegan y se pintan en el orden del flujo, que es el
+// orden de la malla, así que el resultado no depende de ninguna planificación.
+// El búfer de peso hace de z-búfer: donde un píxel ya está cubierto, lo nuevo
+// se compone encima.
+typedef struct {
+    Lienzo *l;
+    const SombraDef *def;
+    float *acum;  // 4 floats por píxel: r, g, b premultiplicados y peso
+    int x0, y0, ancho, alto;
+    int muestras;  // 2x2 por píxel en lienzos pequeños; 1 (centro) en los grandes
+    int con_peso;
+} Malla;
+
+static void malla_iniciar(Malla *m, Lienzo *l, const SombraDef *def,
+                          int x0, int y0, int x1, int y1) {
+    m->l = l;
+    m->def = def;
+    m->x0 = x0;
+    m->y0 = y0;
+    m->ancho = x1 - x0 + 1;
+    m->alto = y1 - y0 + 1;
+    m->acum = NULL;
+    m->con_peso = 0;
+    size_t n = (size_t)m->ancho * (size_t)m->alto;
+    // 2x2 muestras solo si el lienzo es pequeño (pocos píxeles por triángulo).
+    m->muestras = n <= ((size_t)1 << 20) ? 2 : 1;
+    // Hasta 512 MB de búfer: más allá se pinta directamente, sin acumular.
+    if (n <= (size_t)32 * 1024 * 1024) {
+        m->acum = a_calloc(n * 4, sizeof(float));
+        if (m->acum) m->con_peso = 1;
+    }
+}
+
+static void malla_terminar(Malla *m) {
+    if (!m->con_peso) return;
+    for (int y = 0; y < m->alto; y++) {
+        for (int x = 0; x < m->ancho; x++) {
+            float *p = m->acum + 4 * ((size_t)y * (size_t)m->ancho + (size_t)x);
+            if (!(p[3] > 0.0f)) continue;
+            float w = p[3] > 1.0f ? 1.0f : p[3];
+            float fondo[3];
+            lienzo_leer(m->l, m->x0 + x, m->y0 + y, fondo);
+            float rgb[3] = {
+                p[0] + (1.0f - w) * fondo[0],
+                p[1] + (1.0f - w) * fondo[1],
+                p[2] + (1.0f - w) * fondo[2],
+            };
+            lienzo_poner(m->l, m->x0 + x, m->y0 + y, rgb);
+        }
+    }
+    free(m->acum);
+}
+
+static inline void malla_frag(Malla *m, int x, int y, float cob, const float rgb[3]) {
+    if (m->con_peso) {
+        float *p = m->acum + 4 * ((size_t)(y - m->y0) * (size_t)m->ancho + (size_t)(x - m->x0));
+        if (p[3] + cob <= 1.0f) {
+            p[0] += cob * rgb[0];
+            p[1] += cob * rgb[1];
+            p[2] += cob * rgb[2];
+            p[3] += cob;
+        } else {
+            // El píxel ya está cubierto: lo nuevo se compone encima, como en un
+            // z-búfer donde manda el orden del flujo.
+            float inv = p[3] > 1e-6f ? 1.0f / p[3] : 0.0f;
+            float ar = p[0] * inv, ag = p[1] * inv, ab = p[2] * inv;
+            p[0] = cob * rgb[0] + (1.0f - cob) * ar;
+            p[1] = cob * rgb[1] + (1.0f - cob) * ag;
+            p[2] = cob * rgb[2] + (1.0f - cob) * ab;
+            p[3] = 1.0f;
+        }
+    } else {
+        lienzo_mezclar(m->l, x, y, rgb, cob);
+    }
+}
+
+// Rasteriza un triángulo con colores por vértice (Gouraud).
+static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Punto *pc,
+                           const float *ca, const float *cb, const float *cc) {
+    const SombraDef *def = m->def;
+    int ncomp = def->ncomp;
+    double ax = pa->x, ay = pa->y;
+    double bx = pb->x, by = pb->y;
+    double cx = pc->x, cy = pc->y;
+    if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by) ||
+        !isfinite(cx) || !isfinite(cy)) return;
+    double area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (!(fabs(area) > 1e-12)) return;
+    if (area < 0.0) {
+        double t;
+        t = bx; bx = cx; cx = t;
+        t = by; by = cy; cy = t;
+        const float *tc = cb; cb = cc; cc = tc;
+        area = -area;
+    }
+    // Caja de los píxeles que el triángulo puede tocar.
+    double xmin = fmin(ax, fmin(bx, cx)), xmax = fmax(ax, fmax(bx, cx));
+    double ymin = fmin(ay, fmin(by, cy)), ymax = fmax(ay, fmax(by, cy));
+    if (!(xmin <= xmax) || !(ymin <= ymax)) return;
+    double bx0 = (double)m->x0, by0 = (double)m->y0;
+    double bx1 = (double)(m->x0 + m->ancho), by1 = (double)(m->y0 + m->alto);
+    if (xmin < bx0 - 1.0) xmin = bx0 - 1.0;
+    if (xmax > bx1 + 1.0) xmax = bx1 + 1.0;
+    if (ymin < by0 - 1.0) ymin = by0 - 1.0;
+    if (ymax > by1 + 1.0) ymax = by1 + 1.0;
+    int ix0 = (int)ceil(xmin) - 1, ix1 = (int)ceil(xmax) - 1;
+    int iy0 = (int)ceil(ymin) - 1, iy1 = (int)ceil(ymax) - 1;
+    if (ix0 < m->x0) ix0 = m->x0;
+    if (iy0 < m->y0) iy0 = m->y0;
+    if (ix1 > m->x0 + m->ancho - 1) ix1 = m->x0 + m->ancho - 1;
+    if (iy1 > m->y0 + m->alto - 1) iy1 = m->y0 + m->alto - 1;
+    if (ix0 > ix1 || iy0 > iy1) return;
+
+    // Aristas orientadas en sentido positivo: dentro si las tres son >= 0.
+    double d0x = -(cy - by), d0y = cx - bx;
+    double d1x = -(ay - cy), d1y = ax - cx;
+    double d2x = -(by - ay), d2y = bx - ax;
+    double u0 = 0.5 * (fabs(d0x) + fabs(d0y));
+    double u1 = 0.5 * (fabs(d1x) + fabs(d1y));
+    double u2 = 0.5 * (fabs(d2x) + fabs(d2y));
+    double px = ix0 + 0.5, py = iy0 + 0.5;
+    double f0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    double f1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+    double f2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    double inv_area = 1.0 / area;
+    // Muestras por píxel: las del lienzo y, si el triángulo es grande, más.
+    int n = m->muestras;
+    if (area >= 16.0 && n < 2) n = 2;
+    if (area >= 256.0 && n < 4) n = 4;
+    double paso_m = 1.0 / n;
+    double comp[SOMBRA_MAX_COMP];
+    float rgb[3];
+    for (int y = iy0; y <= iy1; y++) {
+        double r0 = f0, r1 = f1, r2 = f2;
+        for (int x = ix0; x <= ix1; x++) {
+            if (r0 >= -u0 && r1 >= -u1 && r2 >= -u2) {
+                float cob;
+                if (r0 >= u0 && r1 >= u1 && r2 >= u2) {
+                    cob = 1.0f;
+                } else if (n == 1) {
+                    cob = (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) ? 1.0f : 0.0f;
+                } else {
+                    int dentro = 0;
+                    for (int sy = 0; sy < n; sy++) {
+                        double oy = (sy + 0.5) * paso_m - 0.5;
+                        double e0 = r0 + oy * d0y, e1 = r1 + oy * d1y, e2 = r2 + oy * d2y;
+                        for (int sx = 0; sx < n; sx++) {
+                            double ox = (sx + 0.5) * paso_m - 0.5;
+                            if (e0 + ox * d0x > 0.0 && e1 + ox * d1x > 0.0 &&
+                                e2 + ox * d2x > 0.0) dentro++;
+                        }
+                    }
+                    cob = (float)dentro / (float)(n * n);
+                }
+                if (cob > 0.0f) {
+                    double l0 = r0 * inv_area, l1 = r1 * inv_area, l2 = r2 * inv_area;
+                    if (l0 < 0.0) l0 = 0.0;
+                    if (l1 < 0.0) l1 = 0.0;
+                    if (l2 < 0.0) l2 = 0.0;
+                    double suma = l0 + l1 + l2;
+                    if (suma > 0.0) {
+                        l0 /= suma; l1 /= suma; l2 /= suma;
+                    } else {
+                        l0 = l1 = l2 = 1.0 / 3.0;
+                    }
+                    for (int k = 0; k < ncomp; k++)
+                        comp[k] = l0 * ca[k] + l1 * cb[k] + l2 * cc[k];
+                    aplicar_color(def, comp, rgb);
+                    malla_frag(m, x, y, cob, rgb);
+                }
+            }
+            r0 += d0x; r1 += d1x; r2 += d2x;
+        }
+        f0 += d0y; f1 += d1y; f2 += d2y;
+    }
+}
+
+// ---------------------------------------------------------------- tipo 1
+
+static inline void tipo1_pixel(Lienzo *l, const SombraDef *def, Matriz inv,
+                               FuncEval fn, void *fnctx, int x, int y,
+                               double xmin, double xmax, double ymin, double ymax,
+                               double *comp, float rgb[3]) {
+    Punto p = matriz_aplica(inv, (Punto){x + 0.5, y + 0.5});
+    if (p.x < xmin || p.x > xmax || p.y < ymin || p.y > ymax) return;
+    double in[2] = {p.x, p.y};
+    fn(fnctx, in, comp);
+    aplicar_color(def, comp, rgb);
+    lienzo_poner(l, x, y, rgb);
+}
+
+static AEstado pintar_tipo1(Lienzo *l, const SombraDef *def, Matriz inv,
+                            FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
+    if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    int ncomp = def->ncomp;
+    double xmin = fmin(def->dominio[0], def->dominio[1]);
+    double xmax = fmax(def->dominio[0], def->dominio[1]);
+    double ymin = fmin(def->dominio[2], def->dominio[3]);
+    double ymax = fmax(def->dominio[2], def->dominio[3]);
+    double comp[SOMBRA_MAX_COMP];
+    float rgb[3];
+    for (int cy = iy0; cy <= iy1; cy += CELDA) {
+        int cy1 = cy + CELDA - 1;
+        if (cy1 > iy1) cy1 = iy1;
+        for (int cx = ix0; cx <= ix1; cx += CELDA) {
+            int cx1 = cx + CELDA - 1;
+            if (cx1 > ix1) cx1 = ix1;
+            // Celdas diminutas: no compensa sondear.
+            if ((cx1 - cx + 1) * (cy1 - cy + 1) <= 16) {
+                for (int y = cy; y <= cy1; y++)
+                    for (int x = cx; x <= cx1; x++)
+                        tipo1_pixel(l, def, inv, fn, fnctx, x, y, xmin, xmax, ymin, ymax, comp, rgb);
+                continue;
+            }
+            int sx[3] = {cx, (cx + cx1) / 2, cx1};
+            int sy[3] = {cy, (cy + cy1) / 2, cy1};
+            double v[9][SOMBRA_MAX_COMP];
+            int dentro = 0;
+            for (int j = 0; j < 3; j++) {
+                for (int i = 0; i < 3; i++) {
+                    Punto p = matriz_aplica(inv, (Punto){sx[i] + 0.5, sy[j] + 0.5});
+                    if (p.x >= xmin && p.x <= xmax && p.y >= ymin && p.y <= ymax) {
+                        double in[2] = {p.x, p.y};
+                        fn(fnctx, in, v[j * 3 + i]);
+                        dentro++;
+                    } else {
+                        v[j * 3 + i][0] = 0.0;
+                    }
+                }
+            }
+            int suave = dentro == 9;
+            for (int k = 0; k < ncomp && suave; k++) {
+                double mn = v[0][k], mx = v[0][k];
+                for (int s = 1; s < 9; s++) {
+                    if (v[s][k] < mn) mn = v[s][k];
+                    if (v[s][k] > mx) mx = v[s][k];
+                }
+                if (mx - mn > TOL_CELDA) suave = 0;
+            }
+            if (!suave) {
+                for (int y = cy; y <= cy1; y++)
+                    for (int x = cx; x <= cx1; x++)
+                        tipo1_pixel(l, def, inv, fn, fnctx, x, y, xmin, xmax, ymin, ymax, comp, rgb);
+                continue;
+            }
+            double du = sx[2] > sx[0] ? 1.0 / (double)(sx[2] - sx[0]) : 0.0;
+            double dv = sy[2] > sy[0] ? 1.0 / (double)(sy[2] - sy[0]) : 0.0;
+            for (int y = cy; y <= cy1; y++) {
+                double fv = (y - sy[0]) * dv, gv = 1.0 - fv;
+                for (int x = cx; x <= cx1; x++) {
+                    double fu = (x - sx[0]) * du, gu = 1.0 - fu;
+                    double w00 = gu * gv, w10 = fu * gv, w01 = gu * fv, w11 = fu * fv;
+                    for (int k = 0; k < ncomp; k++)
+                        comp[k] = w00 * v[0][k] + w10 * v[2][k] + w01 * v[6][k] + w11 * v[8][k];
+                    aplicar_color(def, comp, rgb);
+                    lienzo_poner(l, x, y, rgb);
+                }
+            }
+        }
+    }
+    return A_OK;
+}
+
+// ---------------------------------------------------------------- tipos 2 y 3
+
+static AEstado pintar_tipo2(Lienzo *l, const SombraDef *def, Matriz inv,
+                            FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
+    if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    double px0 = def->coords[0], py0 = def->coords[1];
+    double dx = def->coords[2] - px0, dy = def->coords[3] - py0;
+    double dd = dx * dx + dy * dy;
+    double comp[SOMBRA_MAX_COMP];
+    float rgb[3];
+    for (int y = iy0; y <= iy1; y++) {
+        Punto p = matriz_aplica(inv, (Punto){ix0 + 0.5, y + 0.5});
+        double t, dt;
+        if (dd > 0.0) {
+            t = ((p.x - px0) * dx + (p.y - py0) * dy) / dd;
+            dt = (inv.a * dx + inv.b * dy) / dd;  // t es afín en x: se avanza
+        } else {
+            t = 0.0;
+            dt = 0.0;
+        }
+        for (int x = ix0; x <= ix1; x++, t += dt) {
+            double tt = t;
+            if (tt < 0.0) {
+                if (!def->extender[0]) continue;
+                tt = 0.0;
+            } else if (tt > 1.0) {
+                if (!def->extender[1]) continue;
+                tt = 1.0;
+            }
+            fn(fnctx, &tt, comp);
+            aplicar_color(def, comp, rgb);
+            lienzo_poner(l, x, y, rgb);
+        }
+    }
+    return A_OK;
+}
+
+// Mayor raíz del polinomio radial cuyo radio no sea negativo.
+static int raiz_radial(double A, double B, double C, double r0, double dr, double *t) {
+    double t0, t1;
+    if (fabs(A) < 1e-12) {
+        if (fabs(B) < 1e-12) {
+            if (fabs(C) > 1e-12) return 0;
+            *t = 0.0;
+            return 1;
+        }
+        t0 = t1 = -C / B;
+    } else {
+        double disc = B * B - 4.0 * A * C;
+        if (disc < 0.0) return 0;
+        double s = sqrt(disc);
+        t0 = (-B - s) / (2.0 * A);
+        t1 = (-B + s) / (2.0 * A);
+        if (t0 > t1) {
+            double tmp = t0; t0 = t1; t1 = tmp;
+        }
+    }
+    if (r0 + t1 * dr >= 0.0) {
+        *t = t1;
+        return 1;
+    }
+    if (r0 + t0 * dr >= 0.0) {
+        *t = t0;
+        return 1;
+    }
+    return 0;
+}
+
+static AEstado pintar_tipo3(Lienzo *l, const SombraDef *def, Matriz inv,
+                            FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
+    if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    double x0 = def->coords[0], y0 = def->coords[1], r0 = def->coords[2];
+    double x1 = def->coords[3], y1 = def->coords[4], r1 = def->coords[5];
+    double dx = x1 - x0, dy = y1 - y0, dr = r1 - r0;
+    double A = dx * dx + dy * dy - dr * dr;
+    double dd = dx * dx + dy * dy;
+    int axial = fabs(r0) < 1e-12 && fabs(r1) < 1e-12;  // dos círculos punto: como el axial
+    double comp[SOMBRA_MAX_COMP];
+    float rgb[3];
+    for (int y = iy0; y <= iy1; y++) {
+        Punto p = matriz_aplica(inv, (Punto){ix0 + 0.5, y + 0.5});
+        for (int x = ix0; x <= ix1; x++, p.x += inv.a, p.y += inv.b) {
+            double qx = p.x - x0, qy = p.y - y0;
+            double t;
+            if (axial) {
+                if (!(dd > 0.0)) continue;
+                t = (qx * dx + qy * dy) / dd;
+            } else {
+                double B = -2.0 * (qx * dx + qy * dy + r0 * dr);
+                double C = qx * qx + qy * qy - r0 * r0;
+                if (!raiz_radial(A, B, C, r0, dr, &t)) continue;
+            }
+            if (t < 0.0) {
+                if (!def->extender[0]) continue;
+                t = 0.0;
+            } else if (t > 1.0) {
+                if (!def->extender[1]) continue;
+                t = 1.0;
+            }
+            fn(fnctx, &t, comp);
+            aplicar_color(def, comp, rgb);
+            lienzo_poner(l, x, y, rgb);
+        }
+    }
+    return A_OK;
+}
+
+// ---------------------------------------------------------------- tipo 5
+
+static int leer_fila(LectorBits *lb, const SombraDef *def, float *fila) {
+    int paso = 2 + def->ncomp;
+    if (def->alinear_filas) lb_alinear(lb);
+    for (int i = 0; i < def->columnas; i++) {
+        if (!leer_vertice(lb, def, fila + (size_t)i * (size_t)paso)) return i;
+    }
+    return def->columnas;
+}
+
+static AEstado pintar_tipo5(Malla *m, const SombraDef *def) {
+    if (!def->datos || def->datos_len == 0) return A_ERR_FORMATO;
+    if (def->bits_coord < 1 || def->bits_coord > 32) return A_ERR_FORMATO;
+    if (def->bits_comp < 1 || def->bits_comp > 16) return A_ERR_FORMATO;
+    if (def->bits_flag < 0 || def->bits_flag > 8) return A_ERR_FORMATO;
+    if (def->columnas < 2) return A_ERR_FORMATO;
+    int ncomp = def->ncomp;
+    if (ncomp < 1 || ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    int paso = 2 + ncomp;
+    size_t tam = (size_t)def->columnas * (size_t)paso;
+    float *fila_a = a_malloc(tam * sizeof(float));
+    float *fila_b = a_malloc(tam * sizeof(float));
+    if (!fila_a || !fila_b) {
+        free(fila_a);
+        free(fila_b);
+        return A_ERR_MEMORIA;
+    }
+    LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
+    int na = leer_fila(&lb, def, fila_a);
+    AEstado est = na >= 2 ? A_OK : A_ERR_FORMATO;
+    while (est == A_OK) {
+        int nb = leer_fila(&lb, def, fila_b);
+        int n = na < nb ? na : nb;
+        for (int i = 0; i + 1 < n; i++) {
+            const float *a0 = fila_a + (size_t)i * (size_t)paso;
+            const float *a1 = a0 + paso;
+            const float *b0 = fila_b + (size_t)i * (size_t)paso;
+            const float *b1 = b0 + paso;
+            Punto p0 = {a0[0], a0[1]}, p1 = {b0[0], b0[1]};
+            Punto p2 = {a1[0], a1[1]}, p3 = {b1[0], b1[1]};
+            malla_triangulo(m, &p0, &p1, &p2, a0 + 2, b0 + 2, a1 + 2);
+            malla_triangulo(m, &p2, &p1, &p3, a1 + 2, b0 + 2, b1 + 2);
+        }
+        if (nb < def->columnas) break;
+        float *tmp = fila_a;
+        fila_a = fila_b;
+        fila_b = tmp;
+        na = nb;
+    }
+    free(fila_a);
+    free(fila_b);
+    return est;
+}
+
+// ---------------------------------------------------------------- tipo 4
+
+static AEstado pintar_tipo4(Malla *m, const SombraDef *def) {
+    if (!def->datos || def->datos_len == 0) return A_ERR_FORMATO;
+    if (def->bits_coord < 1 || def->bits_coord > 32) return A_ERR_FORMATO;
+    if (def->bits_comp < 1 || def->bits_comp > 16) return A_ERR_FORMATO;
+    if (def->bits_flag < 2 || def->bits_flag > 8) return A_ERR_FORMATO;
+    int ncomp = def->ncomp;
+    if (ncomp < 1 || ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    int paso = 2 + ncomp;
+    size_t bytes = (size_t)paso * sizeof(float);
+    float base[SOMBRA_MAX_COMP + 2], ult[SOMBRA_MAX_COMP + 2];
+    float pen[SOMBRA_MAX_COMP + 2], nuevo[SOMBRA_MAX_COMP + 2];
+    LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
+    int64_t n = 0;
+    while (!lb.fin) {
+        int flag = (int)lb_leer(&lb, def->bits_flag);
+        if (!leer_vertice(&lb, def, nuevo)) break;
+        if (flag == 0 && n >= 3) n = 0;  // empieza otra figura
+        if (n == 0) memcpy(base, nuevo, bytes);
+        if (n >= 2) {
+            Punto p0, p1, p2;
+            const float *c0, *c1, *c2;
+            if (flag == 2) {
+                p0 = (Punto){pen[0], pen[1]};
+                p1 = (Punto){ult[0], ult[1]};
+                c0 = pen; c1 = ult;
+            } else {
+                p0 = (Punto){base[0], base[1]};
+                p1 = (Punto){ult[0], ult[1]};
+                c0 = base; c1 = ult;
+            }
+            p2 = (Punto){nuevo[0], nuevo[1]};
+            c2 = nuevo;
+            malla_triangulo(m, &p0, &p1, &p2, c0, c1, c2);
+        }
+        memcpy(pen, ult, bytes);
+        memcpy(ult, nuevo, bytes);
+        n++;
+    }
+    return A_OK;
+}
+
+// ---------------------------------------------------------------- tipos 6 y 7
+
+static void pesos_bezier(double t, double b[4]) {
+    double s = 1.0 - t;
+    b[0] = s * s * s;
+    b[1] = 3.0 * s * s * t;
+    b[2] = 3.0 * s * t * t;
+    b[3] = t * t * t;
+}
+
+// Curva de Bézier cúbica de un escalar.
+static double bezier3(const double p[4], double t) {
+    double s = 1.0 - t;
+    return s * s * s * p[0] + 3.0 * s * s * t * p[1] + 3.0 * s * t * t * p[2] + t * t * t * p[3];
+}
+
+// Parche Coons de 12 puntos: p0..p3 borde inferior, p3..p6 derecho,
+// p6..p9 superior (recorrido al revés para u creciente) y p9..p0 izquierdo.
+static double coons_eval(const double p[12], double u, double v) {
+    double abajo[4] = {p[0], p[1], p[2], p[3]};
+    double arriba[4] = {p[9], p[8], p[7], p[6]};
+    double izquierda[4] = {p[0], p[11], p[10], p[9]};
+    double derecha[4] = {p[3], p[4], p[5], p[6]};
+    double bilineal = (1.0 - u) * (1.0 - v) * p[0] + u * (1.0 - v) * p[3] +
+                      u * v * p[6] + (1.0 - u) * v * p[9];
+    return (1.0 - v) * bezier3(abajo, u) + v * bezier3(arriba, u) +
+           (1.0 - u) * bezier3(izquierda, v) + u * bezier3(derecha, v) - bilineal;
+}
+
+// Parche tensor de 16 puntos: rejilla 4x4, filas de abajo arriba.
+static double tensor_eval(const double p[16], double u, double v) {
+    double bu[4], bv[4];
+    pesos_bezier(u, bu);
+    pesos_bezier(v, bv);
+    double s = 0.0;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) s += bu[i] * bv[j] * p[4 * j + i];
+    return s;
+}
+
+// Tesela un parche (Coons o tensor) en una rejilla de triángulos Gouraud.
+static void parche_emitir(Malla *m, int tensor, const float *ctrl, int nvert, int ncomp) {
+    int paso = 2 + ncomp;
+    int N = PARCHE_PASOS;
+    float rejilla[2][(PARCHE_PASOS + 1) * (2 + SOMBRA_MAX_COMP)];
+    int fila_ant = 0, fila_act = 1;
+    for (int j = 0; j <= N; j++) {
+        double v = (double)j / (double)N;
+        float *fila = rejilla[fila_act];
+        for (int i = 0; i <= N; i++) {
+            double u = (double)i / (double)N;
+            float *destino = fila + (size_t)i * (size_t)paso;
+            for (int k = 0; k < paso; k++) {
+                double ctrl_k[16];
+                for (int q = 0; q < nvert; q++) ctrl_k[q] = ctrl[(size_t)q * (size_t)paso + (size_t)k];
+                destino[k] = (float)(tensor ? tensor_eval(ctrl_k, u, v) : coons_eval(ctrl_k, u, v));
+            }
+        }
+        if (j > 0) {
+            const float *ant = rejilla[fila_ant];
+            for (int i = 0; i < N; i++) {
+                const float *a0 = ant + (size_t)i * (size_t)paso;
+                const float *a1 = a0 + paso;
+                const float *b0 = fila + (size_t)i * (size_t)paso;
+                const float *b1 = b0 + paso;
+                Punto p0 = {a0[0], a0[1]}, p1 = {b0[0], b0[1]};
+                Punto p2 = {a1[0], a1[1]}, p3 = {b1[0], b1[1]};
+                malla_triangulo(m, &p0, &p1, &p2, a0 + 2, b0 + 2, a1 + 2);
+                malla_triangulo(m, &p2, &p1, &p3, a1 + 2, b0 + 2, b1 + 2);
+            }
+        }
+        int tmp = fila_ant;
+        fila_ant = fila_act;
+        fila_act = tmp;
+    }
+}
+
+static AEstado pintar_parches(Malla *m, const SombraDef *def, int tensor) {
+    if (!def->datos || def->datos_len == 0) return A_ERR_FORMATO;
+    if (def->bits_coord < 1 || def->bits_coord > 32) return A_ERR_FORMATO;
+    if (def->bits_comp < 1 || def->bits_comp > 16) return A_ERR_FORMATO;
+    if (def->bits_flag < 2 || def->bits_flag > 8) return A_ERR_FORMATO;
+    int ncomp = def->ncomp;
+    if (ncomp < 1 || ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    int nvert = tensor ? 16 : 12;
+    if (def->vertices_parche > 0 && def->vertices_parche != nvert) return A_ERR_FORMATO;
+    int paso = 2 + ncomp;
+    float *ctrl = a_malloc((size_t)nvert * (size_t)paso * sizeof(float));
+    if (!ctrl) return A_ERR_MEMORIA;
+    LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
+    int anterior_valido = 0;
+    while (!lb.fin) {
+        int flag = def->bits_flag > 0 ? (int)lb_leer(&lb, def->bits_flag) : 0;
+        int compartidos = 4 * flag;  // convención: cada arista compartida son 4 vértices
+        if (compartidos > nvert) compartidos = nvert;
+        if (compartidos > 0) {
+            if (!anterior_valido) {
+                compartidos = 0;
+            } else {
+                memmove(ctrl, ctrl + (size_t)(nvert - compartidos) * (size_t)paso,
+                        (size_t)compartidos * (size_t)paso * sizeof(float));
+            }
+        }
+        int completo = 1;
+        for (int i = compartidos; i < nvert; i++) {
+            if (!leer_vertice(&lb, def, ctrl + (size_t)i * (size_t)paso)) {
+                completo = 0;
+                break;
+            }
+        }
+        if (!completo) break;
+        parche_emitir(m, tensor, ctrl, nvert, ncomp);
+        anterior_valido = 1;
+    }
+    free(ctrl);
+    return A_OK;
+}
+
+// ---------------------------------------------------------------- API
+
+struct Sombra {
+    SombraDef def;
+};
+
+static int tipo_valido(int t) {
+    return t >= (int)SOMBRA_FUNCION && t <= (int)SOMBRA_PARCHE_TENSOR;
+}
+
+static AEstado pintar_def(Lienzo *l, const SombraDef *def, Matriz m, Rect clip,
+                          FuncEval fn, void *fnctx) {
+    if (!def || !lienzo_valido(l) || !tipo_valido((int)def->tipo)) return A_ERR_FORMATO;
+    int ix0, iy0, ix1, iy1;
+    if (!rango_pixeles(clip, l->ancho, l->alto, &ix0, &iy0, &ix1, &iy1)) return A_OK;
+    switch (def->tipo) {
+    case SOMBRA_FUNCION:
+    case SOMBRA_AXIAL:
+    case SOMBRA_RADIAL: {
+        if (!fn) return A_ERR_FORMATO;
+        Matriz inv;
+        if (!matriz_inversa(m, &inv)) return A_OK;  // matriz singular: no se pinta
+        if (def->tipo == SOMBRA_FUNCION)
+            return pintar_tipo1(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1);
+        if (def->tipo == SOMBRA_AXIAL)
+            return pintar_tipo2(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1);
+        return pintar_tipo3(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1);
+    }
+    default: {
+        if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+        Malla malla;
+        malla_iniciar(&malla, l, def, ix0, iy0, ix1, iy1);
+        AEstado est;
+        if (def->tipo == SOMBRA_MALLA_RETICULA) est = pintar_tipo5(&malla, def);
+        else if (def->tipo == SOMBRA_MALLA_LIBRE) est = pintar_tipo4(&malla, def);
+        else est = pintar_parches(&malla, def, def->tipo == SOMBRA_PARCHE_TENSOR);
+        malla_terminar(&malla);
+        return est;
+    }
+    }
+}
+
+Sombra *sombra_preparar(const SombraDef *def) {
+    if (!def || !tipo_valido((int)def->tipo)) return NULL;
+    Sombra *s = a_malloc(sizeof *s);
+    if (s) s->def = *def;
+    return s;
+}
+
+AEstado sombra_pintar(Lienzo *l, const Sombra *s, Matriz m, Rect clip,
+                      FuncEval fn, void *fnctx) {
+    if (!s) return A_ERR_FORMATO;
+    return pintar_def(l, &s->def, m, clip, fn, fnctx);
+}
+
+void sombra_destruir(Sombra *s) {
+    free(s);
+}
+
+AEstado sombra_dibujar(Lienzo *l, const SombraDef *def, Matriz m, Rect clip,
+                       FuncEval fn, void *fnctx) {
+    if (!def) return A_ERR_FORMATO;
+    return pintar_def(l, def, m, clip, fn, fnctx);
+}
