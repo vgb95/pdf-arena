@@ -1660,9 +1660,10 @@ static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub 
     }
     pintor_rellenar(p, r, REGLA_NO_NULA);
     printf("diag %s\n", nombre);
-    int malos = 0;
     long suma = 0, suma_ref = 0;
-    for (int y = 0; y < alto; y++)
+    for (int y = 0; y < alto; y++) {
+        long fa = 0, fr = 0;
+        int nm = 0, mx[10], ma[10], mr[10];
         for (int x = 0; x < ancho; x++) {
             int ref = 0;
             for (int sy = 0; sy < 4; sy++)
@@ -1670,17 +1671,25 @@ static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub 
                     if (diag_w(s, ns, x + (sx + 0.5) / 4, y + (sy + 0.5) / 4) != 0) ref++;
             ref = ref * 255 / 16;
             int alfa = pixel(l, x, y)[3];
-            suma += alfa;
-            suma_ref += ref;
-            if (abs(alfa - ref) > 160) {
-                printf("  (%d,%d) alfa %d ref %d\n", x, y, alfa, ref);
-                if (++malos > 30) {
-                    printf("  ...\n");
-                    y = alto;
-                    break;
+            fa += alfa;
+            fr += ref;
+            if (abs(alfa - ref) > 80) {
+                if (nm < 10) {
+                    mx[nm] = x;
+                    ma[nm] = alfa;
+                    mr[nm] = ref;
                 }
+                nm++;
             }
         }
+        suma += fa;
+        suma_ref += fr;
+        if (nm) {
+            printf("  y=%2d alfa %5ld ref %5ld:", y, fa, fr);
+            for (int i = 0; i < nm && i < 10; i++) printf(" %d(%d/%d)", mx[i], ma[i], mr[i]);
+            printf("%s\n", nm > 10 ? " ..." : "");
+        }
+    }
     printf("  suma alfa %ld, referencia %ld\n", suma, suma_ref);
     ruta_libre(r);
     pintor_libre(p);

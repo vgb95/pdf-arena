@@ -247,6 +247,25 @@ static void prueba_muchos_subcaminos(void) {
     comprueba(suma > tope / 2, "muchos subcaminos: cubre buena parte del lienzo");
     printf("  muchos subcaminos: %.2f s, alfa %ld de %ld\n", dt, suma, tope);
 
+    // DIAGNÓSTICO TEMPORAL: los mismos triángulos en tandas de 100 (ruta
+    // pequeña: camino directo, sin caché de aplanado) frente a la ruta única.
+    lienzo_borrar(l);
+    uint32_t semilla2 = 0x51ab3u;
+    for (int i = 0; i < subcaminos; i += 100) {
+        Ruta *tanda = ruta_nueva();
+        for (int j = i; j < i + 100 && j < subcaminos; j++) {
+            double x = azar_rango(&semilla2, 0, ancho - 2);
+            double y = azar_rango(&semilla2, 0, alto - 2);
+            ruta_mover(tanda, x, y);
+            ruta_linea(tanda, x + 1.5, y + 0.25);
+            ruta_linea(tanda, x + 0.25, y + 1.5);
+            ruta_cerrar(tanda);
+        }
+        pintor_rellenar(p, tanda, REGLA_NO_NULA);
+        ruta_libre(tanda);
+    }
+    printf("  muchos subcaminos directo: alfa %ld de %ld\n", suma_alfa_u8(l), tope);
+
     ruta_libre(r);
     pintor_libre(p);
     lienzo_libre(l);

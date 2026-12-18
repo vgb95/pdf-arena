@@ -397,6 +397,23 @@ static void prueba_xref_clasica(void) {
             COMPROBAR(pdf_array_get(arr, 4) == NULL, "array fuera de rango");
             COMPROBAR(pdf_array_get(arr, -1) == NULL, "array con índice negativo");
             COMPROBAR(pdf_dict_get(fuente, "NoExiste") == NULL, "clave que no está");
+            // El iterador ve todas las entradas y el valor crudo que da
+            // resuelve al mismo objeto que pdf_dict_get.
+            int pares = 0;
+            const char *clave = NULL;
+            const PdfObj *valor = NULL;
+            while (pdf_dict_en(fuente, pares, &clave, &valor)) {
+                COMPROBAR(clave != NULL && valor != NULL, "pdf_dict_en: par %d", pares);
+                if (!clave || !valor) break;
+                COMPROBAR(pdf_resolver(d, valor) == pdf_dict_get(fuente, clave),
+                          "pdf_dict_en: %s coincide con pdf_dict_get", clave);
+                pares++;
+            }
+            COMPROBAR(pares == 9, "pdf_dict_en: recorrió las 9 entradas (%d)", pares);
+            COMPROBAR(pdf_dict_en(fuente, pares, &clave, &valor) == 0 && clave == NULL &&
+                          valor == NULL,
+                      "pdf_dict_en: fuera de rango no toca las salidas");
+            COMPROBAR(pdf_dict_en(NULL, 0, &clave, &valor) == 0, "pdf_dict_en(NULL)");
 
             size_t m = 0;
             uint8_t *datos = pdf_pagina_contenido(p, &m);
