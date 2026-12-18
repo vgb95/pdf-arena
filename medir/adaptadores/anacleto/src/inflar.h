@@ -15,6 +15,14 @@ ptrdiff_t inflar(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int cru
 // Da exactamente el mismo resultado que inflar().
 ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int crudo, int hilos);
 
+// Infla un stream DEFLATE RGB de 8 bits (sin predictor) en paralelo usando
+// búferes en anillo de tamaño fijo y reduce directamente por cajas a dst_w×dst_h,
+// sin reservar nunca la imagen descomprimida completa. Devuelve 0 si tuvo éxito
+// o -1 si no se pudo aplicar (y conviene usar el camino secuencial).
+int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hilos,
+                                 int64_t src_w, int64_t src_h,
+                                 int dst_w, int dst_h, uint8_t *out_rgb);
+
 #ifdef ANACLETO_PRUEBAS
 // Solo para las pruebas: copia una repetición LZ77 con el camino rápido del
 // inflador. 'd' ya tiene 'dist' bytes válidos delante; 'pos' es la posición de

@@ -121,4 +121,8 @@ int pdf_dict_en(const PdfObj *o, int i, const char **clave, const PdfObj **valor
 // bruto (decide quien dibuja). Lo libera quien llama con free().
 uint8_t *pdf_stream(const PdfObj *o, size_t *n);
 
+// Puntero directo (sin copiar ni descomprimir) a los bytes en bruto del flujo
+// dentro del mmap del documento; vive hasta pdf_cerrar. NULL si no es flujo.
+const uint8_t *pdf_stream_crudo(const PdfObj *o, size_t *n);
+
 #endif  // ANACLETO_PDF_H

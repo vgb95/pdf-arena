@@ -1870,8 +1870,9 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
                 }
                 LienzoSombra ls = {w, h, 4, lienzo_datos(tmp)};
                 Matriz m_tmp = matriz_mul(m_base, traslacion(-(double)x0, -(double)y0));
-                sombra_pintar(&ls, g->sombra, m_tmp, (Rect){0, 0, (double)w, (double)h},
-                              g->funcion ? evalua_sombra : NULL, &ev);
+                sombra_pintar_paralelo(&ls, g->sombra, m_tmp, (Rect){0, 0, (double)w, (double)h},
+                                       g->funcion ? evalua_sombra : NULL, &ev,
+                                       d->pool ? pool_nucleos(d->pool) : 1);
                 LienzoTrans destino, fuente;
                 if (lienzo_trans_de(d->destino, &destino) && lienzo_trans_de(tmp, &fuente)) {
                     MascaraSuave ms = {w, h, (ptrdiff_t)w, alfa_m};
@@ -1900,8 +1901,9 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
 
     LienzoSombra ls = {lienzo_ancho(d->destino), lienzo_alto(d->destino), 4,
                        lienzo_datos(d->destino)};
-    sombra_pintar(&ls, g->sombra, m_base, rect_trasladar(area, -d->origen.x, -d->origen.y),
-                  g->funcion ? evalua_sombra : NULL, &ev);
+    sombra_pintar_paralelo(&ls, g->sombra, m_base, rect_trasladar(area, -d->origen.x, -d->origen.y),
+                           g->funcion ? evalua_sombra : NULL, &ev,
+                           d->pool ? pool_nucleos(d->pool) : 1);
     PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
 }
 

@@ -94,6 +94,10 @@ AEstado sombra_dibujar(LienzoSombra *l, const SombraDef *def, Matriz m, Rect cli
 Sombra *sombra_preparar(const SombraDef *def);
 AEstado sombra_pintar(LienzoSombra *l, const Sombra *s, Matriz m, Rect clip,
                       FuncEval fn, void *fnctx);
+// Igual que sombra_pintar, repartiendo sombreados de función grandes entre
+// 'n_hilos' hilos (<= 1 equivale a sombra_pintar).
+AEstado sombra_pintar_paralelo(LienzoSombra *l, const Sombra *s, Matriz m, Rect clip,
+                               FuncEval fn, void *fnctx, int n_hilos);
 void sombra_destruir(Sombra *s);
 
 // Conversión de color por defecto. `ctx` es el número de componentes como

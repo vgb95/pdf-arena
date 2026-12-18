@@ -338,9 +338,11 @@ typedef struct {
     uint64_t pos;          // bytes producidos en el tramo
     const uint8_t *previa;  // ventana de 32 KB anterior al tramo
     int ventana;           // 1 si 'previa' tiene los 32 KB completos
-    uint8_t *anillo;       // [ventana 32 KB][trabajo] en el pase de longitudes
+    uint8_t *anillo;       // [ventana 32 KB][trabajo] en el pase de longitudes / flujo
     size_t anillo_cap;
     size_t anillo_usado;
+    void (*consumir)(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_pos);
+    void *consumir_ctx;
 } Salida;
 
 // Reserva 'n' bytes contiguos de salida; NULL si no caben.
@@ -348,6 +350,10 @@ static uint8_t *reservar(Salida *s, size_t n) {
     if (s->anillo) {
         if (n > s->anillo_cap || s->pos + n > s->limite) return NULL;
         if (s->anillo_usado + n > s->anillo_cap) {
+            if (s->consumir && s->anillo_usado) {
+                s->consumir(s->consumir_ctx, s->anillo + 32768, s->anillo_usado,
+                            s->base + s->pos - s->anillo_usado);
+            }
             // conservar los últimos 32 KB delante del área de trabajo
             memmove(s->anillo, s->anillo + s->anillo_usado, 32768);
             s->anillo_usado = 0;
@@ -750,7 +756,7 @@ typedef struct {
     uint64_t fin_bits;  // 0 en el último tramo
     int ultimo;
     int crudo;
-    int fase;           // 1: longitudes y colas; 2: escritura con ventana
+    int fase;           // 1: longitudes y colas; 2: escritura con ventana; 3: flujo con consumidor
     int fallo;
     uint64_t largo;
     uint64_t largo1;
@@ -762,6 +768,8 @@ typedef struct {
     int marcas_llenas;
     uint32_t adler;
     uint32_t adler_esperado;
+    void (*consumir)(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_pos);
+    void *consumir_ctx;
 } Tramo;
 
 // Decodifica un tramo completo; 0 si va bien.
@@ -774,16 +782,22 @@ static int decodificar_tramo(Tramo *t) {
     if (!d) return -1;
     lector_en(&l, t->src, t->n, t->inicio_bits);
     d->s.limite = t->cap;
-    if (t->fase == 1) {
+    if (t->fase == 1 || t->fase == 3) {
         anillo = malloc(32768 + ANILLO_CAP);
         if (!anillo) {
             free(d);
             return -1;
         }
-        memset(anillo, 0, 32768);
+        if (t->fase == 3 && t->ventana) memcpy(anillo, t->ventana, 32768);
+        else memset(anillo, 0, 32768);
         d->s.anillo = anillo;
         d->s.anillo_cap = ANILLO_CAP;
         d->s.ventana = t->inicio_bits ? 1 : 0;
+        if (t->fase == 3) {
+            d->s.base = t->base;
+            d->s.consumir = t->consumir;
+            d->s.consumir_ctx = t->consumir_ctx;
+        }
     } else {
         d->s.dst = t->dst;
         d->s.base = t->base;
@@ -796,7 +810,11 @@ static int decodificar_tramo(Tramo *t) {
     if (r == 0 && t->ultimo && !final) r = -1;
     if (r == 0) {
         t->largo = d->s.pos;
-        if (t->fase == 1) {
+        if (t->fase == 3 && d->s.consumir && d->s.anillo_usado) {
+            d->s.consumir(d->s.consumir_ctx, anillo + 32768, d->s.anillo_usado,
+                          d->s.base + d->s.pos - d->s.anillo_usado);
+        }
+        if (t->fase == 1 || t->fase == 3) {
             if (t->largo >= 32768) {
                 memcpy(t->cola, anillo + d->s.anillo_usado, 32768);
             } else if (!t->ultimo) {
@@ -1099,6 +1117,250 @@ salir:
     free(rascunho);
     if (r < 0) return inflar(src, n, dst, cap, crudo);
     return r;
+}
+
+// ------------------------------------------------------------------ flujo RGB8 paralelo + reducción por cajas
+
+typedef struct {
+    int64_t src_w, src_h;
+    int dst_w, dst_h;
+    int dy0, dy1;          // rango de filas destino asignado a este tramo
+    uint32_t *acc;         // (dy1 - dy0 + 1) * dst_w * 3
+    const uint16_t *dx_lut;
+    const uint16_t *dy_lut;
+    uint32_t adler;
+    int error;
+} ReductorTramo;
+
+static void rgb8_consumir(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_pos) {
+    ReductorTramo *rt = ctx;
+    if (rt->error || n == 0) return;
+    rt->adler = adler32_bloque(rt->adler, buf, n);
+    uint64_t fila_bytes = (uint64_t)rt->src_w * 3u;
+    uint64_t total_bytes = fila_bytes * (uint64_t)rt->src_h;
+    if (abs_pos >= total_bytes) return;
+    if (n > total_bytes - abs_pos) n = (size_t)(total_bytes - abs_pos);
+
+    int64_t sy = (int64_t)(abs_pos / fila_bytes);
+    uint64_t rem = abs_pos % fila_bytes;
+    int64_t sx = (int64_t)(rem / 3u);
+    int ch = (int)(rem % 3u);
+    const uint16_t *dx_lut = rt->dx_lut;
+    const uint16_t *dy_lut = rt->dy_lut;
+    int dy0 = rt->dy0, dst_w = rt->dst_w;
+    size_t i = 0;
+
+    // Alinea al inicio de un píxel (ch == 0).
+    while (i < n && ch != 0) {
+        int dy = dy_lut[sy] - dy0;
+        int dx = dx_lut[sx];
+        rt->acc[((size_t)dy * (size_t)dst_w + (size_t)dx) * 3u + (size_t)ch] += buf[i++];
+        if (++ch == 3) {
+            ch = 0;
+            if (++sx == rt->src_w) { sx = 0; sy++; }
+        }
+    }
+
+    // Bucle rápido por píxeles completos RGB.
+    while (i + 3 <= n && sy < rt->src_h) {
+        int dy = dy_lut[sy] - dy0;
+        uint32_t *fila_acc = rt->acc + (size_t)dy * (size_t)dst_w * 3u;
+        size_t px_fila = (size_t)(rt->src_w - sx);
+        size_t px_buf = (n - i) / 3u;
+        size_t m = px_fila < px_buf ? px_fila : px_buf;
+        for (size_t k = 0; k < m; k++, sx++, i += 3) {
+            uint32_t *p = fila_acc + (size_t)dx_lut[sx] * 3u;
+            p[0] += buf[i];
+            p[1] += buf[i + 1];
+            p[2] += buf[i + 2];
+        }
+        if (sx == rt->src_w) { sx = 0; sy++; }
+    }
+
+    // Cola parcial (1 o 2 bytes).
+    while (i < n && sy < rt->src_h) {
+        int dy = dy_lut[sy] - dy0;
+        int dx = dx_lut[sx];
+        rt->acc[((size_t)dy * (size_t)dst_w + (size_t)dx) * 3u + (size_t)ch] += buf[i++];
+        if (++ch == 3) {
+            ch = 0;
+            if (++sx == rt->src_w) { sx = 0; sy++; }
+        }
+    }
+}
+
+int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hilos,
+                                 int64_t src_w, int64_t src_h,
+                                 int dst_w, int dst_h, uint8_t *out_rgb) {
+    if (!src || !out_rgb || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return -1;
+    if (dst_w > 65535 || dst_h > 65535) return -1;
+    // Asegura que la suma máxima de una caja cabe holgadamente en uint32_t.
+    uint64_t max_bx = (uint64_t)src_w / (uint64_t)dst_w + 2u;
+    uint64_t max_by = (uint64_t)src_h / (uint64_t)dst_h + 2u;
+    if (max_bx > 4096u || max_by > 4096u || max_bx * max_by * 255u > UINT32_MAX) return -1;
+    if ((uint64_t)src_w > UINT64_MAX / 3u) return -1;
+    uint64_t fila_bytes = (uint64_t)src_w * 3u;
+    if ((uint64_t)src_h > UINT64_MAX / fila_bytes) return -1;
+    uint64_t total_esperado = fila_bytes * (uint64_t)src_h;
+
+    const uint8_t *p = src;
+    size_t m = n;
+    if (!crudo && cabecera_zlib(&p, &m)) return -1;
+    if (hilos <= 1 || m < (((size_t)4) << 20)) return -1;
+
+    size_t hilos_ef = (size_t)hilos;
+    size_t objetivo = m / (hilos_ef * 2);
+    if (objetivo < (((size_t)1) << 20)) objetivo = ((size_t)1) << 20;
+    size_t nt = (m + objetivo - 1) / objetivo;
+    if (nt < 2) nt = 2;
+    if (nt > MAX_TRAMOS) nt = MAX_TRAMOS;
+
+    uint64_t *fronteras = calloc(nt, sizeof *fronteras);
+    Tramo *tramos = calloc(nt, sizeof *tramos);
+    ReductorTramo *reductores = calloc(nt, sizeof *reductores);
+    pthread_t *ids = calloc(nt, sizeof *ids);
+    Decod *rascunho = calloc(1, sizeof *rascunho);
+    uint16_t *dx_lut = malloc((size_t)src_w * sizeof *dx_lut);
+    uint16_t *dy_lut = malloc((size_t)src_h * sizeof *dy_lut);
+    uint32_t *cnt_x = calloc((size_t)dst_w, sizeof *cnt_x);
+    uint32_t *cnt_y = calloc((size_t)dst_h, sizeof *cnt_y);
+    int res = -1;
+    size_t k;
+
+    if (!fronteras || !tramos || !reductores || !ids || !rascunho ||
+        !dx_lut || !dy_lut || !cnt_x || !cnt_y)
+        goto fin;
+
+    for (int64_t x = 0; x < src_w; x++) {
+        uint16_t dx = (uint16_t)((uint64_t)x * (uint64_t)dst_w / (uint64_t)src_w);
+        if (dx >= dst_w) dx = (uint16_t)(dst_w - 1);
+        dx_lut[x] = dx;
+        cnt_x[dx]++;
+    }
+    for (int64_t y = 0; y < src_h; y++) {
+        uint16_t dy = (uint16_t)((uint64_t)y * (uint64_t)dst_h / (uint64_t)src_h);
+        if (dy >= dst_h) dy = (uint16_t)(dst_h - 1);
+        dy_lut[y] = dy;
+        cnt_y[dy]++;
+    }
+
+    for (k = 1; k < nt; k++) {
+        uint64_t objetivo_bits = ((uint64_t)m * 8) * k / nt;
+        uint64_t minimo = fronteras[k - 1] + SEPARACION_MIN;
+        uint64_t hallada = 0;
+        if (minimo >= (uint64_t)m * 8) break;
+        if (objetivo_bits < minimo) objetivo_bits = minimo;
+        if (!buscar_frontera(p, m, minimo, objetivo_bits, &hallada, rascunho)) break;
+        fronteras[k] = hallada;
+    }
+    nt = k;
+    if (nt < 2) goto fin;
+
+    // Pase 1: longitudes exactas y colas de 32 KB (en paralelo, sin escribir imagen).
+    for (k = 0; k < nt; k++) {
+        Tramo *t = &tramos[k];
+        t->src = p;
+        t->n = m;
+        t->cap = total_esperado;
+        t->inicio_bits = fronteras[k];
+        t->fin_bits = (k + 1 < nt) ? fronteras[k + 1] : 0;
+        t->ultimo = (k + 1 == nt);
+        t->crudo = crudo;
+        t->fase = 1;
+    }
+    if (lanzar_y_esperar(tramos, ids, nt)) goto fin;
+    uint64_t base = 0;
+    for (k = 0; k < nt; k++) {
+        if (tramos[k].fallo) goto fin;
+        if (k + 1 < nt && tramos[k].largo < 32768) goto fin;
+        tramos[k].base = base;
+        tramos[k].largo1 = tramos[k].largo;
+        if (base > total_esperado || tramos[k].largo > total_esperado - base) goto fin;
+        base += tramos[k].largo;
+    }
+    if (base != total_esperado) goto fin;
+
+    // Pase 2: inflado en anillo en paralelo + acumulación directa en cajas.
+    for (k = 0; k < nt; k++) {
+        Tramo *t = &tramos[k];
+        ReductorTramo *rt = &reductores[k];
+        uint64_t p0 = t->base;
+        uint64_t p1 = t->largo1 ? t->base + t->largo1 - 1 : t->base;
+        int64_t sy0 = (int64_t)(p0 / fila_bytes);
+        int64_t sy1 = (int64_t)(p1 / fila_bytes);
+        if (sy0 >= src_h) sy0 = src_h - 1;
+        if (sy1 >= src_h) sy1 = src_h - 1;
+        rt->src_w = src_w;
+        rt->src_h = src_h;
+        rt->dst_w = dst_w;
+        rt->dst_h = dst_h;
+        rt->dy0 = dy_lut[sy0];
+        rt->dy1 = dy_lut[sy1];
+        rt->dx_lut = dx_lut;
+        rt->dy_lut = dy_lut;
+        rt->adler = 1;
+        int nrows = rt->dy1 - rt->dy0 + 1;
+        rt->acc = calloc((size_t)nrows * (size_t)dst_w * 3u, sizeof *rt->acc);
+        if (!rt->acc) goto fin;
+        t->fase = 3;
+        t->fallo = 0;
+        t->ventana = k ? tramos[k - 1].cola : NULL;
+        t->consumir = rgb8_consumir;
+        t->consumir_ctx = rt;
+    }
+    if (lanzar_y_esperar(tramos, ids, nt)) goto fin;
+    uint32_t adler = 1;
+    for (k = 0; k < nt; k++) {
+        if (tramos[k].fallo || tramos[k].largo != tramos[k].largo1 || reductores[k].error)
+            goto fin;
+        adler = adler32_combinar(adler, reductores[k].adler, tramos[k].largo);
+    }
+    // Verifica la suma de Adler32 completa: si algún tramo leyó una ventana
+    // especulativa distinta de la real, la suma falla y caemos al camino exacto.
+    if (!crudo && adler != tramos[nt - 1].adler_esperado) goto fin;
+
+    // Combina los acumuladores por fila destino y divide por la cuenta exacta.
+    uint64_t *fila_sum = malloc((size_t)dst_w * 3u * sizeof *fila_sum);
+    if (!fila_sum) goto fin;
+    for (int dy = 0; dy < dst_h; dy++) {
+        memset(fila_sum, 0, (size_t)dst_w * 3u * sizeof *fila_sum);
+        for (k = 0; k < nt; k++) {
+            ReductorTramo *rt = &reductores[k];
+            if (dy < rt->dy0 || dy > rt->dy1) continue;
+            const uint32_t *src_f = rt->acc + (size_t)(dy - rt->dy0) * (size_t)dst_w * 3u;
+            for (size_t i = 0; i < (size_t)dst_w * 3u; i++) fila_sum[i] += src_f[i];
+        }
+        uint64_t cy = cnt_y[dy];
+        uint8_t *dst_f = out_rgb + (size_t)dy * (size_t)dst_w * 3u;
+        for (int dx = 0; dx < dst_w; dx++) {
+            uint64_t cnt = cy * (uint64_t)cnt_x[dx];
+            if (cnt == 0) {
+                dst_f[dx * 3] = dst_f[dx * 3 + 1] = dst_f[dx * 3 + 2] = 0;
+            } else {
+                uint64_t half = cnt / 2u;
+                dst_f[dx * 3] = (uint8_t)((fila_sum[dx * 3] + half) / cnt);
+                dst_f[dx * 3 + 1] = (uint8_t)((fila_sum[dx * 3 + 1] + half) / cnt);
+                dst_f[dx * 3 + 2] = (uint8_t)((fila_sum[dx * 3 + 2] + half) / cnt);
+            }
+        }
+    }
+    free(fila_sum);
+    res = 0;
+
+fin:
+    if (reductores) {
+        for (k = 0; k < nt; k++) free(reductores[k].acc);
+    }
+    free(cnt_x);
+    free(cnt_y);
+    free(dx_lut);
+    free(dy_lut);
+    free(rascunho);
+    free(ids);
+    free(reductores);
+    free(tramos);
+    free(fronteras);
+    return res;
 }
 
 #ifdef ANACLETO_PRUEBAS

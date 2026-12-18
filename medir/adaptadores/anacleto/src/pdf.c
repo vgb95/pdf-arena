@@ -923,7 +923,8 @@ static int filtro_flate(const uint8_t *src, size_t n, Buffer *salida) {
     for (int intento = 0; intento < 32; intento++) {
         uint8_t *dst = a_malloc(cap);
         if (!dst) return 0;
-        ptrdiff_t r = inflar(src, n, dst, cap, 0);
+        ptrdiff_t r = n >= (256u * 1024u) ? inflar_paralelo(src, n, dst, cap, 0, 8)
+                                          : inflar(src, n, dst, cap, 0);
         if (r >= 0) {
             salida->p = dst;
             salida->n = (size_t)r;
@@ -3109,6 +3110,17 @@ uint8_t *pdf_stream(const PdfObj *o, size_t *n) {
     o = pdf_resolver(o->doc, o);
     if (!o || o->tipo != PDF_STREAM) return NULL;
     return decodificar_flujo(o->doc, o, n);
+}
+
+const uint8_t *pdf_stream_crudo(const PdfObj *o, size_t *n) {
+    if (n) *n = 0;
+    if (!o) return NULL;
+    o = pdf_resolver(o->doc, o);
+    if (!o || o->tipo != PDF_STREAM || !o->doc) return NULL;
+    if (o->u.flujo.inicio > o->doc->tam || o->u.flujo.largo > o->doc->tam - o->u.flujo.inicio)
+        return NULL;
+    if (n) *n = o->u.flujo.largo;
+    return o->doc->datos + o->u.flujo.inicio;
 }
 
 // ------------------------------------------------------------------ documento

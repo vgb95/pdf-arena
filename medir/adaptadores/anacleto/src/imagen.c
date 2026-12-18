@@ -11,6 +11,9 @@
 // resuelven por tramos con estado propio.
 
 #include "imagen.h"
+#include "inflar.h"
+#include "hilos.h"
+#include "pdf.h"
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -1780,15 +1783,81 @@ static void fuente_liberar(FuenteImagen *f) {
     f->n_clave_color = 0;
 }
 
-AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect clip) {
-    FuenteImagen f;
-    memset(&f, 0, sizeof f);
-    AEstado e = pdf_imagen_fuente(d, obj, &f);
-    if (e != A_OK) {
-        fuente_liberar(&f);
-        return e;
+// Camino rápido sin copia para imágenes RGB8 enormes comprimidas con un único
+// FlateDecode sin predictor, sin máscaras ni /Decode no trivial: infla en
+// paralelo usando búferes en anillo y reduce por cajas directamente sobre el
+// mmap del PDF, evitando reservar los gigabytes descomprimidos en memoria.
+static int intentar_flate_rgb8_directo(PdfDoc *d, const PdfObj *obj,
+                                       int ancho, int alto, ImagenReducida *im) {
+    obj = pdf_resolver(d, obj);
+    if (!obj || pdf_tipo(obj) != PDF_STREAM) return 0;
+    if (pdf_bool(pdf_dict_get(obj, "ImageMask"), 0)) return 0;
+    if (pdf_dict_get(obj, "SMask") || pdf_dict_get(obj, "Mask")) return 0;
+    const PdfObj *bo = pdf_dict_get(obj, "BitsPerComponent");
+    if (bo && (int)pdf_num(bo, 0) != 8) return 0;
+    const PdfObj *cs = pdf_dict_get(obj, "ColorSpace");
+    const char *csn = cs ? pdf_nombre(cs) : NULL;
+    if (!csn || strcmp(csn, "DeviceRGB") != 0) return 0;
+    const PdfObj *dec = pdf_dict_get(obj, "Decode");
+    if (dec) {
+        if (pdf_tipo(dec) != PDF_ARRAY || pdf_array_len(dec) != 6) return 0;
+        for (int i = 0; i < 6; i++) {
+            double esperado = (i & 1) ? 1.0 : 0.0;
+            if (pdf_num(pdf_array_get(dec, i), -1.0) != esperado) return 0;
+        }
     }
+    const PdfObj *fs = pdf_dict_get(obj, "Filter");
+    if (!fs) return 0;
+    const char *fn = NULL;
+    if (pdf_tipo(fs) == PDF_ARRAY) {
+        if (pdf_array_len(fs) != 1) return 0;
+        fn = pdf_nombre(pdf_array_get(fs, 0));
+    } else {
+        fn = pdf_nombre(fs);
+    }
+    if (!fn || (strcmp(fn, "FlateDecode") != 0 && strcmp(fn, "Fl") != 0)) return 0;
+    const PdfObj *dp = pdf_dict_get(obj, "DecodeParms");
+    if (!dp) dp = pdf_dict_get(obj, "DP");
+    if (dp) {
+        if (pdf_tipo(dp) == PDF_ARRAY) dp = pdf_array_get(dp, 0);
+        if (dp && pdf_tipo(dp) == PDF_DIC && (int)pdf_num(pdf_dict_get(dp, "Predictor"), 1) > 1)
+            return 0;
+    }
+    double sw_d = pdf_num(pdf_dict_get(obj, "Width"), 0);
+    double sh_d = pdf_num(pdf_dict_get(obj, "Height"), 0);
+    if (!(sw_d >= 1 && sh_d >= 1) || sw_d > 1e8 || sh_d > 1e8) return 0;
+    int64_t sw = (int64_t)sw_d, sh = (int64_t)sh_d;
+    // Solo para imágenes grandes que compensen el paralelismo en anillo.
+    if (sw < 1024 || sh < 1024 || sw <= ancho || sh <= alto) return 0;
+    if ((uint64_t)sw * (uint64_t)sh * 3u < (16u * 1024u * 1024u)) return 0;
 
+    size_t raw_n = 0;
+    const uint8_t *raw = pdf_stream_crudo(obj, &raw_n);
+    if (!raw || raw_n < (4u * 1024u * 1024u)) return 0;
+
+    int hilos = 1;
+    Pool *pool = pool_nuevo(0);
+    if (pool) {
+        hilos = pool_nucleos(pool);
+        pool_libre(pool);
+    }
+    if (hilos < 2) return 0;
+
+    uint8_t *rgb = a_malloc((size_t)ancho * (size_t)alto * 3u);
+    if (!rgb) return 0;
+    if (inflar_paralelo_rgb8_reducir(raw, raw_n, 0, hilos, sw, sh, ancho, alto, rgb) != 0) {
+        free(rgb);
+        return 0;
+    }
+    memset(im, 0, sizeof *im);
+    im->ancho = ancho;
+    im->alto = alto;
+    im->rgb = rgb;
+    im->alfa = NULL;
+    return 1;
+}
+
+AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect clip) {
     Punto esq[4] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
     for (int i = 0; i < 4; i++) {
@@ -1806,6 +1875,20 @@ AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect c
     else if (h > 0) alto = (int)ceil(h) + 1;
 
     ImagenReducida im;
+    if (intentar_flate_rgb8_directo(d, obj, ancho, alto, &im)) {
+        AEstado er = imagen_dibujar_reducida(&im, l, m, clip);
+        imagen_reducida_liberar(&im);
+        return er;
+    }
+
+    FuenteImagen f;
+    memset(&f, 0, sizeof f);
+    AEstado e = pdf_imagen_fuente(d, obj, &f);
+    if (e != A_OK) {
+        fuente_liberar(&f);
+        return e;
+    }
+
     e = imagen_decodificar(&f, ancho, alto, &im);
     if (e == A_OK) {
         e = imagen_dibujar_reducida(&im, l, m, clip);

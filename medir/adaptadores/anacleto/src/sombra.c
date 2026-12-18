@@ -13,6 +13,7 @@
 // Los gradientes (tipos 2 y 3) y las mallas de parches (tipos 4, 6 y 7) van por
 // el mismo camino general.
 #include "sombra.h"
+#include "hilos.h"
 
 // ---------------------------------------------------------------- constantes
 
@@ -571,27 +572,35 @@ static inline void tipo1_pixel(LienzoSombra *l, const SombraDef *def, Matriz inv
     lienzo_poner(l, x, y, rgb);
 }
 
-static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
-                            FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
-    if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+typedef struct {
+    LienzoSombra *l;
+    const SombraDef *def;
+    Matriz inv;
+    FuncEval fn;
+    void *fnctx;
+    int ix0, ix1, iy0, iy1;
+    int n_bandas;
+    double xmin, xmax, ymin, ymax;
+} TareaTipo1;
+
+static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
+    LienzoSombra *l = t->l;
+    const SombraDef *def = t->def;
     int ncomp = def->ncomp;
-    double xmin = fmin(def->dominio[0], def->dominio[1]);
-    double xmax = fmax(def->dominio[0], def->dominio[1]);
-    double ymin = fmin(def->dominio[2], def->dominio[3]);
-    double ymax = fmax(def->dominio[2], def->dominio[3]);
     double comp[SOMBRA_MAX_COMP];
     float rgb[3];
-    for (int cy = iy0; cy <= iy1; cy += CELDA) {
+    for (int cy = y_ini; cy <= y_fin; cy += CELDA) {
         int cy1 = cy + CELDA - 1;
-        if (cy1 > iy1) cy1 = iy1;
-        for (int cx = ix0; cx <= ix1; cx += CELDA) {
+        if (cy1 > y_fin) cy1 = y_fin;
+        for (int cx = t->ix0; cx <= t->ix1; cx += CELDA) {
             int cx1 = cx + CELDA - 1;
-            if (cx1 > ix1) cx1 = ix1;
+            if (cx1 > t->ix1) cx1 = t->ix1;
             // Celdas diminutas: no compensa sondear.
             if ((cx1 - cx + 1) * (cy1 - cy + 1) <= 16) {
                 for (int y = cy; y <= cy1; y++)
                     for (int x = cx; x <= cx1; x++)
-                        tipo1_pixel(l, def, inv, fn, fnctx, x, y, xmin, xmax, ymin, ymax, comp, rgb);
+                        tipo1_pixel(l, def, t->inv, t->fn, t->fnctx, x, y,
+                                    t->xmin, t->xmax, t->ymin, t->ymax, comp, rgb);
                 continue;
             }
             int sx[3] = {cx, (cx + cx1) / 2, cx1};
@@ -600,10 +609,10 @@ static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
             int dentro = 0;
             for (int j = 0; j < 3; j++) {
                 for (int i = 0; i < 3; i++) {
-                    Punto p = matriz_aplica(inv, (Punto){sx[i] + 0.5, sy[j] + 0.5});
-                    if (p.x >= xmin && p.x <= xmax && p.y >= ymin && p.y <= ymax) {
+                    Punto p = matriz_aplica(t->inv, (Punto){sx[i] + 0.5, sy[j] + 0.5});
+                    if (p.x >= t->xmin && p.x <= t->xmax && p.y >= t->ymin && p.y <= t->ymax) {
                         double in[2] = {p.x, p.y};
-                        fn(fnctx, in, v[j * 3 + i]);
+                        t->fn(t->fnctx, in, v[j * 3 + i]);
                         dentro++;
                     } else {
                         for (int k = 0; k < ncomp; k++) v[j * 3 + i][k] = 0.0;
@@ -622,7 +631,8 @@ static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
             if (!suave) {
                 for (int y = cy; y <= cy1; y++)
                     for (int x = cx; x <= cx1; x++)
-                        tipo1_pixel(l, def, inv, fn, fnctx, x, y, xmin, xmax, ymin, ymax, comp, rgb);
+                        tipo1_pixel(l, def, t->inv, t->fn, t->fnctx, x, y,
+                                    t->xmin, t->xmax, t->ymin, t->ymax, comp, rgb);
                 continue;
             }
             double du = sx[2] > sx[0] ? 1.0 / (double)(sx[2] - sx[0]) : 0.0;
@@ -640,6 +650,39 @@ static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
             }
         }
     }
+}
+
+static void tipo1_banda(void *ctx, int i, int n) {
+    (void)n;
+    const TareaTipo1 *t = ctx;
+    int y0 = t->iy0 + i * CELDA;
+    int y1 = y0 + CELDA - 1;
+    if (y1 > t->iy1) y1 = t->iy1;
+    if (y0 <= y1) tipo1_rango(t, y0, y1);
+}
+
+static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
+                            FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1,
+                            int n_hilos) {
+    if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
+    TareaTipo1 t = {
+        l, def, inv, fn, fnctx, ix0, ix1, iy0, iy1, 0,
+        fmin(def->dominio[0], def->dominio[1]),
+        fmax(def->dominio[0], def->dominio[1]),
+        fmin(def->dominio[2], def->dominio[3]),
+        fmax(def->dominio[2], def->dominio[3]),
+    };
+    int64_t area = (int64_t)(ix1 - ix0 + 1) * (int64_t)(iy1 - iy0 + 1);
+    int n_bandas = (iy1 - iy0) / CELDA + 1;
+    if (n_hilos > 1 && area >= 65536 && n_bandas >= 2) {
+        Pool *pool = pool_nuevo(n_hilos);
+        if (pool) {
+            pool_paralelo(pool, tipo1_banda, &t, n_bandas);
+            pool_libre(pool);
+            return A_OK;
+        }
+    }
+    tipo1_rango(&t, iy0, iy1);
     return A_OK;
 }
 
@@ -995,7 +1038,7 @@ static int tipo_valido(int t) {
 }
 
 static AEstado pintar_def(LienzoSombra *l, const SombraDef *def, Matriz m, Rect clip,
-                          FuncEval fn, void *fnctx) {
+                          FuncEval fn, void *fnctx, int n_hilos) {
     if (!def || !lienzo_sombra_valido(l) || !tipo_valido((int)def->tipo)) return A_ERR_FORMATO;
     int ix0, iy0, ix1, iy1;
     if (!rango_pixeles(clip, l->ancho, l->alto, &ix0, &iy0, &ix1, &iy1)) return A_OK;
@@ -1007,7 +1050,7 @@ static AEstado pintar_def(LienzoSombra *l, const SombraDef *def, Matriz m, Rect 
         Matriz inv;
         if (!matriz_inversa(m, &inv)) return A_OK;  // matriz singular: no se pinta
         if (def->tipo == SOMBRA_FUNCION)
-            return pintar_tipo1(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1);
+            return pintar_tipo1(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1, n_hilos);
         if (def->tipo == SOMBRA_AXIAL)
             return pintar_tipo2(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1);
         return pintar_tipo3(l, def, inv, fn, fnctx, ix0, iy0, ix1, iy1);
@@ -1036,7 +1079,13 @@ Sombra *sombra_preparar(const SombraDef *def) {
 AEstado sombra_pintar(LienzoSombra *l, const Sombra *s, Matriz m, Rect clip,
                       FuncEval fn, void *fnctx) {
     if (!s) return A_ERR_FORMATO;
-    return pintar_def(l, &s->def, m, clip, fn, fnctx);
+    return pintar_def(l, &s->def, m, clip, fn, fnctx, 1);
+}
+
+AEstado sombra_pintar_paralelo(LienzoSombra *l, const Sombra *s, Matriz m, Rect clip,
+                               FuncEval fn, void *fnctx, int n_hilos) {
+    if (!s) return A_ERR_FORMATO;
+    return pintar_def(l, &s->def, m, clip, fn, fnctx, n_hilos);
 }
 
 void sombra_destruir(Sombra *s) {
@@ -1046,5 +1095,5 @@ void sombra_destruir(Sombra *s) {
 AEstado sombra_dibujar(LienzoSombra *l, const SombraDef *def, Matriz m, Rect clip,
                        FuncEval fn, void *fnctx) {
     if (!def) return A_ERR_FORMATO;
-    return pintar_def(l, def, m, clip, fn, fnctx);
+    return pintar_def(l, def, m, clip, fn, fnctx, 1);
 }
