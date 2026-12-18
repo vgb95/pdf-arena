@@ -54,9 +54,11 @@ static FuenteImagen fuente(int64_t ancho, int64_t alto, int bpc, ImEspacio espac
 
 // Puente falso con el analizador: el objeto de prueba es una FuenteImagen.
 // imagen_dibujar libera lo que entrega el puente (los datos y los de la cadena
-// /SMask), así que se copian al montón como haría pdf_stream; la estructura del
-// /SMask es una ranura estática, como las del puente real.
+// /SMask o /Mask de imagen), así que se copian al montón como haría pdf_stream;
+// las estructuras de las máscaras son ranuras estáticas, como las del puente
+// real.
 static FuenteImagen puente_smask_falso;
+static FuenteImagen puente_mascara_falso;
 
 static uint8_t *copiar_datos(const uint8_t *p, size_t n) {
     if (!p) return NULL;
@@ -77,10 +79,26 @@ AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
         if (!s->datos && s->n_datos) {
             free((void *)f->datos);
             f->datos = NULL;
+            f->smask = NULL;
             return A_ERR_MEMORIA;
         }
         s->smask = NULL;  // las pruebas no anidan más
+        s->mascara_dura = NULL;
         f->smask = s;
+    }
+    if (f->mascara_dura) {
+        puente_mascara_falso = *f->mascara_dura;
+        FuenteImagen *s = &puente_mascara_falso;
+        s->datos = copiar_datos(s->datos, s->n_datos);
+        if (!s->datos && s->n_datos) {
+            free((void *)f->datos);
+            f->datos = NULL;
+            f->mascara_dura = NULL;
+            return A_ERR_MEMORIA;
+        }
+        s->smask = NULL;
+        s->mascara_dura = NULL;
+        f->mascara_dura = s;
     }
     return A_OK;
 }
@@ -470,6 +488,131 @@ static void prueba_smask(void) {
     imagen_reducida_liberar(&im);
 }
 
+// /Mask como array de clave de color: apaga las muestras que caen en todos los
+// rangos, sin tocar el color.
+static void prueba_mask_clave(void) {
+    static const uint8_t datos[6] = {255, 0, 0, 0, 255, 0};  // rojo, verde
+    static const double clave[6] = {255, 255, 0, 0, 0, 0};   // rojo puro
+    FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_RGB, 3, datos, sizeof datos);
+    f.clave_color = clave;
+    f.n_clave_color = 6;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb && im.alfa) {
+        COMPROBAR_IGUAL(im.alfa[0], 0);
+        COMPROBAR_IGUAL(im.alfa[1], 255);
+        COMPROBAR_IGUAL(im.rgb[3], 0);    // el píxel visible no se toca
+        COMPROBAR_IGUAL(im.rgb[4], 255);
+        COMPROBAR_IGUAL(im.rgb[5], 0);
+    } else {
+        COMPROBAR(im.rgb != NULL);
+        COMPROBAR(im.alfa != NULL);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Reducida a un píxel: el alfa es la fracción visible (1 de 2) y el color,
+    // la media premultiplicada (solo cuenta el píxel visible).
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb && im.alfa) {
+        COMPROBAR_IGUAL(im.alfa[0], 128);
+        COMPROBAR_IGUAL(im.rgb[0], 0);
+        COMPROBAR_IGUAL(im.rgb[1], 255);
+        COMPROBAR_IGUAL(im.rgb[2], 0);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Un componente fuera de su rango ya no apaga.
+    static const uint8_t azul[3] = {255, 0, 200};
+    static const double rango[6] = {200, 255, 0, 100, 0, 10};
+    f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, azul, sizeof azul);
+    f.clave_color = rango;
+    f.n_clave_color = 6;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.alfa) COMPROBAR_IGUAL(im.alfa[0], 255);
+    else COMPROBAR(im.alfa != NULL);
+    imagen_reducida_liberar(&im);
+
+    // También con muestras empaquetadas: gris de 4 bits, 0 y 15, clave [0 0].
+    static const uint8_t gris4[1] = {0x0F};
+    static const double clave4[2] = {0, 0};
+    f = fuente(2, 1, 4, IM_ESPACIO_GRAY, 1, gris4, 1);
+    f.clave_color = clave4;
+    f.n_clave_color = 2;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb && im.alfa) {
+        COMPROBAR_IGUAL(im.alfa[0], 0);
+        COMPROBAR_IGUAL(im.alfa[1], 255);
+        COMPROBAR_IGUAL(im.rgb[3], 255);
+    } else {
+        COMPROBAR(im.rgb != NULL);
+        COMPROBAR(im.alfa != NULL);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+// /Mask como imagen de 1 bit (/ImageMask implícita): multiplica el alfa.
+static void prueba_mask_imagen(void) {
+    static const uint8_t blanco[12] = {
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    };
+    static const uint8_t bits[2] = {0x80, 0x80};  // 2x2: 10 / 10
+    FuenteImagen dura = fuente(2, 2, 1, IM_ESPACIO_GRAY, 1, bits, sizeof bits);
+    dura.mascara = 1;  // el puente la rellena como /ImageMask
+    FuenteImagen f = fuente(2, 2, 8, IM_ESPACIO_RGB, 3, blanco, sizeof blanco);
+    f.mascara_dura = &dura;
+    ImagenReducida im;
+
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    if (im.alfa) {
+        COMPROBAR_IGUAL(im.alfa[0], 255);
+        COMPROBAR_IGUAL(im.alfa[1], 0);
+        COMPROBAR_IGUAL(im.alfa[2], 255);
+        COMPROBAR_IGUAL(im.alfa[3], 0);
+    } else {
+        COMPROBAR(im.alfa != NULL);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Reducida: la máscara se promedia con las mismas cajas (2 visibles de 4).
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.alfa) COMPROBAR_IGUAL(im.alfa[0], 128);
+    else COMPROBAR(im.alfa != NULL);
+    imagen_reducida_liberar(&im);
+
+    // /Decode [1 0]: invierte qué muestras son visibles.
+    static const double invierte[2] = {1.0, 0.0};
+    dura.decodifica = invierte;
+    dura.n_decodifica = 2;
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    if (im.alfa) {
+        COMPROBAR_IGUAL(im.alfa[0], 0);
+        COMPROBAR_IGUAL(im.alfa[1], 255);
+        COMPROBAR_IGUAL(im.alfa[2], 0);
+        COMPROBAR_IGUAL(im.alfa[3], 255);
+    } else {
+        COMPROBAR(im.alfa != NULL);
+    }
+    imagen_reducida_liberar(&im);
+}
+
+// /SMask y /Mask a la vez: los alfas se multiplican.
+static void prueba_mask_y_smask(void) {
+    static const uint8_t rgb[3] = {255, 255, 255};
+    static const uint8_t gris[1] = {128};
+    static const uint8_t visible[1] = {0x80};
+    FuenteImagen suave = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, gris, 1);
+    FuenteImagen dura = fuente(1, 1, 1, IM_ESPACIO_GRAY, 1, visible, 1);
+    dura.mascara = 1;
+    FuenteImagen f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, rgb, 3);
+    f.smask = &suave;
+    f.mascara_dura = &dura;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.alfa) COMPROBAR_IGUAL(im.alfa[0], 128);
+    else COMPROBAR(im.alfa != NULL);
+    imagen_reducida_liberar(&im);
+}
+
 static void prueba_reduccion(void) {
     ImagenReducida im;
     uint8_t datos[16];
@@ -773,15 +916,19 @@ static void prueba_dibujo_alfa(void) {
 }
 
 // Dos dibujos de la misma imagen: imagen_dibujar libera en cada llamada lo que
-// le entrega el puente (los datos y los de su /SMask), así que la segunda no
-// toca memoria liberada y al terminar no queda nada vivo. Con ASan
+// le entrega el puente (los datos y los de su /SMask y su /Mask), así que la
+// segunda no toca memoria liberada y al terminar no queda nada vivo. Con ASan
 // (detect_leaks) una fuga o un doble libre se ven al salir.
 static void prueba_dibujo_repetido(void) {
     static const uint8_t rgb[3] = {255, 0, 0};
     static const uint8_t gris[1] = {128};
+    static const uint8_t visible[1] = {0x80};
     FuenteImagen mascara = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, gris, 1);
+    FuenteImagen dura = fuente(1, 1, 1, IM_ESPACIO_GRAY, 1, visible, 1);
+    dura.mascara = 1;
     FuenteImagen f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, rgb, 3);
     f.smask = &mascara;
+    f.mascara_dura = &dura;
     Lienzo *l = lienzo_nuevo(1, 1);
     COMPROBAR(l != NULL);
     if (!l) return;
@@ -790,7 +937,8 @@ static void prueba_dibujo_repetido(void) {
         lienzo_borrar(l);
         COMPROBAR(imagen_dibujar(NULL, (const PdfObj *)&f, l, m, rect_vacio()) == A_OK);
         const uint8_t *d = lienzo_datos(l);
-        // Rojo premultiplicado por el alfa del /SMask (128/255).
+        // Rojo premultiplicado por el alfa del /SMask (128/255), que la /Mask
+        // visible no cambia.
         COMPROBAR_IGUAL(d[0], 128);
         COMPROBAR_IGUAL(d[3], 128);
     }
@@ -906,6 +1054,14 @@ static void prueba_rechazos(void) {
     f.n_decodifica = 1;
     COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_FORMATO);
     imagen_reducida_liberar(&im);
+
+    // Clave de color sin los dos valores de cada componente de RGB.
+    static const double clave[2] = {0.0, 255.0};
+    f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, datos, 1);
+    f.clave_color = clave;
+    f.n_clave_color = 2;  // hacen falta 6
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_FORMATO);
+    imagen_reducida_liberar(&im);
 }
 
 int main(void) {
@@ -917,6 +1073,9 @@ int main(void) {
     prueba_indexed();
     prueba_mascara();
     prueba_smask();
+    prueba_mask_clave();
+    prueba_mask_imagen();
+    prueba_mask_y_smask();
     prueba_reduccion();
     prueba_cajas_46();
     prueba_rgb_reduccion();

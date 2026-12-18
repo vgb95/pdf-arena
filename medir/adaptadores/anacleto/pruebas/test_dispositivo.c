@@ -147,9 +147,10 @@ static void escribe_pdf(Buf *b, size_t *off) {
     b_texto(b, "5 0 obj\n<< /Type /ExtGState /SMask << /S /Luminosity /G 6 0 R >> >>\n"
                "endobj\n");
 
-    // La máscara mide el doble que el grupo (BBox 200x200 frente a 100x100): el
-    // ajuste la escala a la mitad y su mitad izquierda cae en el grupo.
-    static const char mascara[] = "0.5 g 0 0 100 200 re f";
+    // La máscara mide el doble que el grupo (BBox 200x200 frente a 100x100) y
+    // pinta solo el cuadrante inferior izquierdo: el ajuste la escala a la mitad
+    // y, con el volteo de la página, cae en la mitad inferior del lienzo.
+    static const char mascara[] = "0.5 g 0 0 100 100 re f";
     off[6] = b->n;
     b_printf(b, "6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
                 "/Group << /S /Transparency /CS /DeviceGray >> /Resources << >> "
@@ -216,13 +217,16 @@ static void prueba_mascara_de_grupo(void) {
         e = contenido_ejecutar(doc, pagina, disp, disp);
         COMPROBAR(e == A_OK, "máscara: ejecuta el contenido (%d)", (int)e);
         const uint8_t *datos = lienzo_datos_const(lienzo);
-        const uint8_t *izq = datos + ((size_t)50 * 100 + 10) * 4;
-        const uint8_t *der = datos + ((size_t)50 * 100 + 90) * 4;
-        COMPROBAR(izq[3] > 100 && izq[3] < 160, "máscara: alfa a la izquierda (%d)",
-                  izq[3]);
-        COMPROBAR(izq[0] == izq[3] && izq[1] == 0 && izq[2] == 0,
-                  "máscara: rojo premultiplicado (%d %d %d %d)", izq[0], izq[1],
-                  izq[2], izq[3]);
+        const uint8_t *abajo = datos + ((size_t)75 * 100 + 10) * 4;
+        const uint8_t *arriba = datos + ((size_t)25 * 100 + 10) * 4;
+        const uint8_t *der = datos + ((size_t)75 * 100 + 90) * 4;
+        COMPROBAR(abajo[3] > 100 && abajo[3] < 160, "máscara: alfa abajo a la izquierda (%d)",
+                  abajo[3]);
+        COMPROBAR(abajo[0] == abajo[3] && abajo[1] == 0 && abajo[2] == 0,
+                  "máscara: rojo premultiplicado (%d %d %d %d)", abajo[0], abajo[1],
+                  abajo[2], abajo[3]);
+        // Detecta el espejo vertical: la máscara solo pinta la mitad inferior.
+        COMPROBAR(arriba[3] == 0, "máscara: la mitad superior no se pinta (%d)", arriba[3]);
         COMPROBAR(der[0] == 0 && der[1] == 0 && der[2] == 0 && der[3] == 0,
                   "máscara: fuera de la máscara queda transparente (%d %d %d %d)",
                   der[0], der[1], der[2], der[3]);

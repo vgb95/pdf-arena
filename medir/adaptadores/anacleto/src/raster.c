@@ -17,10 +17,24 @@
 // fila); los extremos de la arista viven en doble para no arrastrar error al
 // avanzar de fila en fila.
 
+// Con -std=c11 estricto, Linux esconde las declaraciones de pthreads; hilos.c
+// hace lo mismo para poder usar su cerrojo.
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#else
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "raster.h"
 
 #include <float.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -280,6 +294,10 @@ enum {
 #define RUTA_TOPE_PUNTOS (1 << 26)  // 67 M de puntos: tope de seguridad
 #define RUTA_COMPACTA 8192         // a partir de aquí los puntos van en simple
 
+// Caché del aplanado en espacio de dispositivo (se define con el relleno, más
+// abajo): las bandas de una misma operación la comparten.
+typedef struct CacheAristas CacheAristas;
+
 struct Ruta {
     union {
         double *d;
@@ -292,12 +310,20 @@ struct Ruta {
     int rota;
     Punto actual, inicio;
     Rect caja;
+    CacheAristas *cache;      // aplanados compartibles de esta ruta
+    pthread_mutex_t cache_cerrojo;
+    _Atomic int cache_estado;  // 0 sin cerrojo, 1 creándolo, 2 listo, 3 falló
+    unsigned long generacion;  // sube con cada cambio de la ruta
 };
+
+static void cache_ruta_libre(Ruta *r);
 
 Ruta *ruta_nueva(void) {
     Ruta *r = a_calloc(1, sizeof *r);
     if (!r) return NULL;
     r->caja = rect_vacio();
+    r->generacion = 1;
+    atomic_init(&r->cache_estado, 0);
     return r;
 }
 
@@ -306,6 +332,7 @@ void ruta_libre(Ruta *r) {
     if (r->compacta) free(r->pts.f);
     else free(r->pts.d);
     free(r->cmd);
+    cache_ruta_libre(r);
     free(r);
 }
 
@@ -317,6 +344,7 @@ void ruta_reiniciar(Ruta *r) {
     r->actual = (Punto){0, 0};
     r->inicio = (Punto){0, 0};
     r->caja = rect_vacio();
+    r->generacion++;
 }
 
 // Reserva sitio para `puntos` puntos más y `1` comando más.
@@ -326,7 +354,10 @@ static int ruta_reserva(Ruta *r, int puntos) {
         r->rota = 1;
         return 0;
     }
+    // cap vale a la vez para los puntos y para los comandos, y un comando
+    // puede no traer punto (CMD_CERRAR): la reserva tiene que cubrir n + 1.
     int necesarios = r->np + puntos;
+    if (r->n + 1 > necesarios) necesarios = r->n + 1;
     if (necesarios <= r->cap && r->cap > 0) return 1;
     int cap = r->cap ? r->cap : 64;
     while (cap < necesarios) {
@@ -388,6 +419,7 @@ static void ruta_anade(Ruta *r, uint8_t cmd, const Punto *ps, int m) {
     }
     r->cmd[r->n++] = cmd;
     r->np += m;
+    r->generacion++;
 }
 
 static inline Punto ruta_punto(const Ruta *r, int k) {
@@ -955,11 +987,15 @@ static int crece_dif(MemoriaRelleno *m, int necesario, int con_negativo) {
     return 1;
 }
 
-// Añade una arista en espacio de dispositivo. El recorte de y no depende de la
-// banda (las bandas contiguas calculan exactamente lo mismo en cada fila).
-static void arista_anade(Relleno *rz, double x0, double y0, double x1, double y1) {
-    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return;
-    if (y0 == y1) return;  // horizontal: no cambia el devanado
+// Prepara la arista (x0,y0)-(x1,y1) para el relleno: la orienta de arriba
+// abajo, recorta y al rango representable en 16.16 (ajustando x para seguir
+// sobre la misma recta) y deja los campos en *a, salvo fila. *fy0 y *fy1 son
+// los extremos ya recortados en píxeles. Devuelve 0 si no aporta (coordenada no
+// finita, horizontal o de altura nula tras el recorte).
+static int arista_prepara(double x0, double y0, double x1, double y1, Arista *a, double *fy0,
+                          double *fy1) {
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) return 0;
+    if (y0 == y1) return 0;  // horizontal: no cambia el devanado
     int dir = 1;
     if (y0 > y1) {
         double t = x0;
@@ -971,8 +1007,6 @@ static void arista_anade(Relleno *rz, double x0, double y0, double x1, double y1
         dir = -1;
     }
     double pendiente = (x1 - x0) / (y1 - y0);
-    // Se recorta y al rango representable en 16.16 (16384 px), ajustando x para
-    // seguir sobre la misma recta: así el resultado no depende de la banda.
     const double tope = (double)(Y_TOPE / UNO);
     if (y0 < -tope) {
         x0 += (-tope - y0) * pendiente;
@@ -982,22 +1016,309 @@ static void arista_anade(Relleno *rz, double x0, double y0, double x1, double y1
         x1 += (tope - y1) * pendiente;
         y1 = tope;
     }
-    if (y1 <= y0) return;
-    if (y1 <= (double)rz->banda0 || y0 >= (double)rz->banda1) return;
-    if (rz->n_aristas >= ARISTAS_TOPE || !crece_aristas(rz->memoria, rz->n_aristas + 1)) {
-        rz->truncado = 1;
-        return;
-    }
-    Arista *a = &rz->memoria->aristas[rz->n_aristas++];
+    if (y1 <= y0) return 0;
     a->x0 = x0;
     a->dxdy = pendiente;
     a->y0 = (int32_t)llround(y0 * (double)UNO);
     a->y1 = (int32_t)llround(y1 * (double)UNO);
     a->dir = (int8_t)dir;
-    int fila = (int)floor(y0);
+    *fy0 = y0;
+    *fy1 = y1;
+    return 1;
+}
+
+// Añade una arista en espacio de dispositivo. El recorte de y no depende de la
+// banda (las bandas contiguas calculan exactamente lo mismo en cada fila).
+static void arista_anade(Relleno *rz, double x0, double y0, double x1, double y1) {
+    Arista a;
+    double fy0, fy1;
+    if (!arista_prepara(x0, y0, x1, y1, &a, &fy0, &fy1)) return;
+    if (fy1 <= (double)rz->banda0 || fy0 >= (double)rz->banda1) return;
+    if (rz->n_aristas >= ARISTAS_TOPE || !crece_aristas(rz->memoria, rz->n_aristas + 1)) {
+        rz->truncado = 1;
+        return;
+    }
+    int fila = (int)floor(fy0);
     if (fila < rz->banda0) fila = rz->banda0;
     if (fila > rz->banda1 - 1) fila = rz->banda1 - 1;
-    a->fila = fila;
+    a.fila = fila;
+    rz->memoria->aristas[rz->n_aristas++] = a;
+}
+
+// -------------------------------------------------- caché de aplanado
+
+// Una operación de relleno se reparte en bandas (dispositivo.c crea un pintor
+// por banda). Sin caché, cada banda recorre y aplana la ruta entera: en el
+// abismo, un nivel del quadtree es un único camino de millones de segmentos y
+// se aplanaba una vez por banda (hasta 16). Aquí el aplanado se hace una sola
+// vez por ruta, matriz y tolerancia, y se guarda en la propia Ruta; cada banda
+// solo filtra por filas: siembra su lista activa con las aristas que empezaron
+// antes de su primera fila y recorre su tramo del índice.
+//
+// Memoria: el peor caso guarda todas las aristas del camino a la vez, no la
+// fracción de una banda. ARISTAS_COMPARTIDAS_TOPE (8 M de aristas, unos 256 MB
+// más el índice) acota ese gasto; si se alcanza, o si falta memoria, el
+// aplanado compartido se descarta y cada banda aplana su tramo como antes (con
+// el tope ARISTAS_TOPE por banda). Una banda suelta de un camino enorme con
+// recorte estrecho también paga el aplanado entero: el tope acota ese caso y
+// el uso normal es con la forma partida en bandas.
+//
+// Concurrencia: las bandas corren en hilos distintos y comparten la Ruta. El
+// cerrojo se crea perezosamente (la mayoría de las rutas nunca se reparten) y
+// el primer hilo aplana mientras los demás esperan; después todos leen la
+// misma lista, que ya no cambia hasta que ruta_libre la suelte.
+#define ARISTAS_COMPARTIDAS_TOPE (1 << 23)
+
+// Comandos mínimos de una ruta para compartir su aplanado: por debajo, repetir
+// el aplanado es más barato que el cerrojo y el índice.
+#define RUTA_COMPARTIDA_MIN 512
+
+enum {
+    CACHE_LISTO = 0,   // aplanado completo
+    CACHE_CORTADA,     // se agotó el presupuesto de segmentos: no se pinta
+    CACHE_SIN_SITIO,   // tope o falta de memoria: cada banda aplana la suya
+};
+
+struct CacheAristas {
+    Arista *aristas;
+    int n_aristas, cap_aristas;
+    int *cabeza;  // índice por fila: cabeza[fila - fila0]
+    int *siguiente;
+    int fila0, fila1;  // filas que cubre el índice
+    int estado;
+    Matriz m;
+    double tol;
+    unsigned long generacion;
+    int usos;      // bandas leyéndolo ahora
+    int retirado;  // ya no se busca: se libera cuando usos llega a 0
+    CacheAristas *siguiente;
+};
+
+#ifdef ANACLETO_PRUEBAS
+// Aplanados de relleno hechos (compartidos o por banda). Las pruebas
+// comprueban que una operación en bandas aplana una sola vez.
+static _Atomic long pruebas_aplanados;
+long raster_pruebas_aplanados(void) { return atomic_load(&pruebas_aplanados); }
+void raster_pruebas_reiniciar(void) { atomic_store(&pruebas_aplanados, 0); }
+#endif
+
+static void cache_libre(CacheAristas *c) {
+    if (!c) return;
+    free(c->aristas);
+    free(c->cabeza);
+    free(c->siguiente);
+    free(c);
+}
+
+// Suelta los datos de un aplanado que no se va a usar (cortado o sin sitio):
+// la entrada se queda para que las demás bandas vean el mismo estado sin
+// repetir el trabajo, pero sin retener la memoria.
+static void cache_suelta_datos(CacheAristas *c) {
+    free(c->aristas);
+    free(c->cabeza);
+    free(c->siguiente);
+    c->aristas = NULL;
+    c->cabeza = NULL;
+    c->siguiente = NULL;
+    c->n_aristas = 0;
+    c->cap_aristas = 0;
+}
+
+// Desenlaza y libera las entradas retiradas que ya nadie lee.
+static void cache_poda(Ruta *r) {
+    CacheAristas **p = &r->cache;
+    while (*p) {
+        CacheAristas *c = *p;
+        if (c->retirado && c->usos <= 0) {
+            *p = c->siguiente;
+            cache_libre(c);
+        } else {
+            p = &c->siguiente;
+        }
+    }
+}
+
+static int cache_crece(CacheAristas *c, int necesario) {
+    if (c->cap_aristas >= necesario) return 1;
+    int cap = c->cap_aristas ? c->cap_aristas : 64;
+    while (cap < necesario) {
+        if (cap > INT_MAX / 2) {
+            cap = necesario;
+            break;
+        }
+        cap *= 2;
+    }
+    if (cap > ARISTAS_COMPARTIDAS_TOPE) cap = ARISTAS_COMPARTIDAS_TOPE;
+    if (cap < necesario) return 0;
+    Arista *q = a_realloc(c->aristas, (size_t)cap * sizeof *q);
+    if (!q) return 0;
+    c->aristas = q;
+    c->cap_aristas = cap;
+    return 1;
+}
+
+typedef struct {
+    CacheAristas *c;
+    Punto actual, inicio;
+    int hay;
+    int sin_sitio;  // se llegó al tope o falló una reserva
+    int fila_min, fila_max;
+} ReceptorCache;
+
+static void cache_arista(ReceptorCache *x, Punto a, Punto b) {
+    if (x->sin_sitio) return;
+    Arista ar;
+    double fy0, fy1;
+    if (!arista_prepara(a.x, a.y, b.x, b.y, &ar, &fy0, &fy1)) return;
+    (void)fy1;
+    CacheAristas *c = x->c;
+    if (c->n_aristas >= ARISTAS_COMPARTIDAS_TOPE || !cache_crece(c, c->n_aristas + 1)) {
+        x->sin_sitio = 1;
+        return;
+    }
+    ar.fila = (int)floor(fy0);
+    c->aristas[c->n_aristas++] = ar;
+    if (ar.fila < x->fila_min) x->fila_min = ar.fila;
+    if (ar.fila > x->fila_max) x->fila_max = ar.fila;
+}
+
+static void ca_cerrar(void *u);
+
+static void ca_mover(void *u, Punto p) {
+    ReceptorCache *x = u;
+    if (x->hay) ca_cerrar(u);  // el relleno cierra implícitamente el subcamino anterior
+    x->actual = p;
+    x->inicio = p;
+    x->hay = 1;
+}
+
+static void ca_linea(void *u, Punto p) {
+    ReceptorCache *x = u;
+    if (!x->hay) {
+        x->inicio = x->actual;
+        x->hay = 1;
+    }
+    cache_arista(x, x->actual, p);
+    x->actual = p;
+}
+
+static void ca_cerrar(void *u) {
+    ReceptorCache *x = u;
+    if (x->hay) cache_arista(x, x->actual, x->inicio);
+    x->actual = x->inicio;
+}
+
+// Aplana la ruta entera en la entrada (ya enlazada y con el cerrojo tomado) e
+// indexa las aristas por fila.
+static void cache_construye(Ruta *r, CacheAristas *c) {
+    ReceptorCache x;
+    memset(&x, 0, sizeof x);
+    x.c = c;
+    x.fila_min = INT_MAX;
+    x.fila_max = INT_MIN;
+    Presupuesto pr = {APLANAR_SEGMENTOS_TOPE, 0};
+    Receptor rec = {ca_mover, ca_linea, ca_cerrar, &x};
+#ifdef ANACLETO_PRUEBAS
+    atomic_fetch_add(&pruebas_aplanados, 1);
+#endif
+    aplanar_ruta(r, c->m, c->tol, &rec, NULL, &pr);
+    if (x.hay) ca_cerrar(&x);
+    if (pr.rota) {
+        c->estado = CACHE_CORTADA;
+        cache_suelta_datos(c);
+        return;
+    }
+    if (x.sin_sitio) {
+        c->estado = CACHE_SIN_SITIO;
+        cache_suelta_datos(c);
+        return;
+    }
+    if (c->n_aristas == 0) {
+        c->fila0 = c->fila1 = 0;
+        c->estado = CACHE_LISTO;
+        return;
+    }
+    c->fila0 = x.fila_min;
+    c->fila1 = x.fila_max + 1;
+    int filas = c->fila1 - c->fila0;
+    c->cabeza = a_malloc((size_t)filas * sizeof *c->cabeza);
+    c->siguiente = a_malloc((size_t)c->n_aristas * sizeof *c->siguiente);
+    if (!c->cabeza || !c->siguiente) {
+        c->estado = CACHE_SIN_SITIO;
+        cache_suelta_datos(c);
+        return;
+    }
+    for (int i = 0; i < filas; i++) c->cabeza[i] = -1;
+    for (int i = 0; i < c->n_aristas; i++) {
+        int f = c->aristas[i].fila - c->fila0;
+        c->siguiente[i] = c->cabeza[f];
+        c->cabeza[f] = i;
+    }
+    c->estado = CACHE_LISTO;
+}
+
+// Devuelve el aplanado compartido de la ruta para esta matriz y tolerancia,
+// construyéndolo si es el primero: los demás hilos esperan al cerrojo.
+static CacheAristas *cache_toma(Ruta *r, Matriz m, double tol) {
+    int e = atomic_load(&r->cache_estado);
+    if (e == 0) {
+        int esperado = 0;
+        if (atomic_compare_exchange_strong(&r->cache_estado, &esperado, 1)) {
+            e = pthread_mutex_init(&r->cache_cerrojo, NULL) == 0 ? 2 : 3;
+            atomic_store(&r->cache_estado, e);
+        } else {
+            while ((e = atomic_load(&r->cache_estado)) == 1) {
+            }
+        }
+    }
+    if (e != 2) return NULL;
+    pthread_mutex_lock(&r->cache_cerrojo);
+    CacheAristas *c = r->cache;
+    while (c) {
+        if (!c->retirado && c->generacion == r->generacion && c->tol == tol &&
+            memcmp(&c->m, &m, sizeof m) == 0) {
+            c->usos++;
+            pthread_mutex_unlock(&r->cache_cerrojo);
+            return c;
+        }
+        c = c->siguiente;
+    }
+    c = a_calloc(1, sizeof *c);
+    if (!c) {
+        pthread_mutex_unlock(&r->cache_cerrojo);
+        return NULL;
+    }
+    c->m = m;
+    c->tol = tol;
+    c->generacion = r->generacion;
+    c->siguiente = r->cache;
+    r->cache = c;
+    for (CacheAristas *v = c->siguiente; v; v = v->siguiente) v->retirado = 1;
+    cache_construye(r, c);
+    c->usos = 1;
+    cache_poda(r);
+    pthread_mutex_unlock(&r->cache_cerrojo);
+    return c;
+}
+
+static void cache_suelta(Ruta *r, CacheAristas *c) {
+    if (!c) return;
+    pthread_mutex_lock(&r->cache_cerrojo);
+    if (c->usos > 0) c->usos--;
+    if (c->retirado && c->usos == 0) cache_poda(r);
+    pthread_mutex_unlock(&r->cache_cerrojo);
+}
+
+// Suelta todo lo de la ruta al liberarla: no queda ningún dibujo en curso.
+static void cache_ruta_libre(Ruta *r) {
+    if (atomic_load(&r->cache_estado) == 2) pthread_mutex_destroy(&r->cache_cerrojo);
+    CacheAristas *c = r->cache;
+    while (c) {
+        CacheAristas *s = c->siguiente;
+        cache_libre(c);
+        c = s;
+    }
+    r->cache = NULL;
 }
 
 typedef struct {
@@ -1113,9 +1434,10 @@ static void ordena_cruces(Cruce *c, int n) {
 }
 
 // Prepara los cruces de la fila y los ordena por x.
-static void prepara_cruces(Relleno *rz, int n_act, int64_t ytop, int64_t ybot) {
+static void prepara_cruces(Relleno *rz, const Arista *aristas, int n_act, int64_t ytop,
+                          int64_t ybot) {
     for (int i = 0; i < n_act; i++) {
-        const Arista *a = &rz->memoria->aristas[rz->memoria->activos[i]];
+        const Arista *a = &aristas[rz->memoria->activos[i]];
         int64_t ya = a->y0 > ytop ? a->y0 : ytop;
         int64_t yb = a->y1 < ybot ? a->y1 : ybot;
         double xa = a->x0 + a->dxdy * ((double)(ya - a->y0) / (double)UNO);
@@ -1210,6 +1532,50 @@ static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1
     aplicar_fila(rz, regla, fila, c0, c1, &ac);
 }
 
+// Recorre las filas [r0, r1) con la lista de aristas y su índice de filas.
+// `sembrar` arranca la lista activa con las aristas que empezaron antes de r0:
+// así una banda llega a su primera fila en el mismo estado (mismo orden de
+// activos) que el rango completo y el dibujo sale byte a byte igual.
+static void barre_rango(Relleno *rz, ReglaRelleno regla, int r0, int r1, int c0, int c1,
+                        const Arista *aristas, const int *cabeza, const int *siguiente,
+                        int fila0, int filas, int sembrar) {
+    int n_act = 0;
+    if (sembrar) {
+        int tope = r0 < fila0 + filas ? r0 : fila0 + filas;
+        for (int f = fila0; f < tope; f++) {
+            int lleno = 0;
+            for (int i = cabeza[f - fila0]; i >= 0; i = siguiente[i]) {
+                if (aristas[i].y1 <= (int64_t)r0 * UNO) continue;
+                if (!crece_activos(rz->memoria, n_act + 1)) {
+                    lleno = 1;
+                    break;
+                }
+                rz->memoria->activos[n_act++] = i;
+            }
+            if (lleno) break;
+        }
+    }
+    for (int fila = r0; fila < r1; fila++) {
+        int64_t ytop = (int64_t)fila * UNO;
+        int64_t ybot = ytop + UNO;
+        int k = 0;
+        for (int i = 0; i < n_act; i++) {
+            if (aristas[rz->memoria->activos[i]].y1 > ytop)
+                rz->memoria->activos[k++] = rz->memoria->activos[i];
+        }
+        n_act = k;
+        int cab = (fila >= fila0 && fila < fila0 + filas) ? cabeza[fila - fila0] : -1;
+        for (int i = cab; i >= 0; i = siguiente[i]) {
+            if (!crece_activos(rz->memoria, n_act + 1)) break;
+            rz->memoria->activos[n_act++] = i;
+        }
+        if (n_act == 0) continue;
+        if (!crece_activos(rz->memoria, n_act) || !crece_cruces(rz->memoria, n_act)) continue;
+        prepara_cruces(rz, aristas, n_act, ytop, ybot);
+        barre_fila(rz, regla, fila, c0, c1, n_act, ytop);
+    }
+}
+
 // Rellena una caja entera de un color (atajo para rectángulos alineados).
 static void pinta_caja(Relleno *rz, int rx0, int ry0, int rx1, int ry1, int c0, int c1, int r0,
                       int r1) {
@@ -1245,40 +1611,164 @@ static void pinta_caja(Relleno *rz, int rx0, int ry0, int rx1, int ry1, int c0, 
     }
 }
 
-// Si la ruta es un rectángulo alineado con los píxeles, da sus bordes enteros.
-static int rect_alineado(const Ruta *r, Matriz m, int ancho, int alto, int *rx0, int *ry0,
-                        int *rx1, int *ry1) {
-    if (r->n != 5) return 0;
-    if (r->cmd[0] != CMD_MOVER || r->cmd[1] != CMD_LINEA || r->cmd[2] != CMD_LINEA ||
-        r->cmd[3] != CMD_LINEA || r->cmd[4] != CMD_CERRAR)
+// Tope de la tabla de devanados del atajo de rectángulos, en entradas de 4
+// bytes: 8 M son 32 MB por banda. Si una banda no cabe, se usa el camino
+// general, que dibuja exactamente lo mismo.
+#define RECTS_TABLA_TOPE (1 << 23)
+
+// Por debajo de este número de rectángulos el camino general es más barato
+// que recorrer el área con la tabla.
+#define RECTS_MIN 8
+
+// Un subcamino que empieza en el comando i y es un rectángulo alineado con los
+// píxeles, como los que escribe ruta_rect: MOVER, tres LINEA y CERRAR con las
+// cuatro esquinas enteras y distintas. Si lo es, avanza *k a la forma
+// siguiente, deja sus bordes enteros en [*rx0,*rx1)x[*ry0,*ry1) y el devanado
+// de su interior en *dir (+1 o -1), y devuelve los comandos que ocupa; si no,
+// devuelve 0 sin tocar nada.
+static int rect_subcamino(const Ruta *r, int i, int *k, Matriz m, int *rx0, int *ry0,
+                          int *rx1, int *ry1, int *dir) {
+    if (i + 5 > r->n) return 0;
+    if (r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA || r->cmd[i + 2] != CMD_LINEA ||
+        r->cmd[i + 3] != CMD_LINEA || r->cmd[i + 4] != CMD_CERRAR)
         return 0;
     Punto q[4];
-    for (int i = 0; i < 4; i++) q[i] = matriz_aplica(m, ruta_punto(r, i));
+    for (int j = 0; j < 4; j++) q[j] = matriz_aplica(m, ruta_punto(r, *k + j));
     double x0 = q[0].x, y0 = q[0].y, x1 = q[0].x, y1 = q[0].y;
     double area2 = 0;  // suma con signo de x_i*y_{i+1} - y_i*x_{i+1}
-    for (int i = 0; i < 4; i++) {
-        if (q[i].x != floor(q[i].x) || q[i].y != floor(q[i].y)) return 0;
-        Punto s = q[(i + 1) & 3];
-        if (q[i].x != s.x && q[i].y != s.y) return 0;
+    for (int j = 0; j < 4; j++) {
+        if (q[j].x != floor(q[j].x) || q[j].y != floor(q[j].y)) return 0;
+        Punto s = q[(j + 1) & 3];
+        if (q[j].x != s.x && q[j].y != s.y) return 0;
         // Cuatro esquinas distintas: un punto repetido no forma un rectángulo
         // aunque sus lados sigan siendo horizontales y verticales.
-        for (int j = 0; j < i; j++)
-            if (q[i].x == q[j].x && q[i].y == q[j].y) return 0;
-        area2 += q[i].x * s.y - q[i].y * s.x;
-        if (q[i].x < x0) x0 = q[i].x;
-        if (q[i].y < y0) y0 = q[i].y;
-        if (q[i].x > x1) x1 = q[i].x;
-        if (q[i].y > y1) y1 = q[i].y;
+        for (int t = 0; t < j; t++)
+            if (q[j].x == q[t].x && q[j].y == q[t].y) return 0;
+        area2 += q[j].x * s.y - q[j].y * s.x;
+        if (q[j].x < x0) x0 = q[j].x;
+        if (q[j].y < y0) y0 = q[j].y;
+        if (q[j].x > x1) x1 = q[j].x;
+        if (q[j].y > y1) y1 = q[j].y;
     }
     if (x1 <= x0 || y1 <= y0) return 0;
     // El área con signo tiene que ser la del rectángulo (el doble de su área):
     // un camino degenerado puede tener la misma caja y no ser el rectángulo.
     if (fabs(area2) != 2.0 * (x1 - x0) * (y1 - y0)) return 0;
-    if (x0 < -2 || y0 < -2 || x1 > ancho + 2 || y1 > alto + 2) return 0;
     *rx0 = (int)x0;
     *ry0 = (int)y0;
     *rx1 = (int)x1;
     *ry1 = (int)y1;
+    // El devanado del interior es el del borde izquierdo; con el sentido de
+    // ruta_rect (área positiva con la y hacia abajo) baja: -1.
+    if (dir) *dir = area2 > 0 ? -1 : 1;
+    *k += 4;
+    return 5;
+}
+
+// Si la ruta es un rectángulo alineado con los píxeles, da sus bordes enteros.
+static int rect_alineado(const Ruta *r, Matriz m, int ancho, int alto, int *rx0, int *ry0,
+                         int *rx1, int *ry1) {
+    if (r->n != 5) return 0;
+    int k = 0;
+    if (!rect_subcamino(r, 0, &k, m, rx0, ry0, rx1, ry1, NULL)) return 0;
+    if (*rx0 < -2 || *ry0 < -2 || *rx1 > ancho + 2 || *ry1 > alto + 2) return 0;
+    return 1;
+}
+
+// Atajo para un camino hecho solo de rectángulos alineados (el abismo trae
+// millones en un mismo path): en vez de mezclar cada rectángulo por su cuenta,
+// se apunta su devanado en una tabla de diferencias 2D de la banda (+d al
+// entrar por el borde izquierdo y -d al salir por el derecho, al revés al
+// acabar el rectángulo), se suma hacia abajo y hacia la derecha, y se compone
+// una sola vez por fila. La regla se mantiene: no nula pinta si el devanado no
+// es 0 y par-impar si es impar, que es lo que da el camino general al acumular
+// el área de cada tramo (un píxel entero vale UNO2 por vuelta y las coberturas
+// se saturan a un píxel).
+// Devuelve 1 si ha dibujado; 0 si el camino no es todo de rectángulos
+// alineados o si la tabla no cabe (entonces manda el camino general).
+static int rects_alineados_banda(Relleno *rz, ReglaRelleno regla, const Ruta *r, Matriz m,
+                                int r0, int r1, int c0, int c1) {
+    // Primera pasada: ¿todo son rectángulos alineados? Todavía sin reservar.
+    int k = 0, n = 0;
+    for (int i = 0; i < r->n; n++) {
+        int rx0, ry0, rx1, ry1;
+        int pasos = rect_subcamino(r, i, &k, m, &rx0, &ry0, &rx1, &ry1, NULL);
+        if (!pasos) return 0;
+        i += pasos;
+    }
+    if (n < RECTS_MIN) return 0;
+    int filas = r1 - r0;
+    int columnas = c1 - c0 + 2;  // de c0 a c1 y el borde de cierre
+    if (filas <= 0 || columnas <= 0) return 0;
+    if ((int64_t)filas * (int64_t)columnas > RECTS_TABLA_TOPE) return 0;
+    int32_t *tabla = a_calloc((size_t)filas * (size_t)columnas, sizeof *tabla);
+    if (!tabla) return 0;
+
+    // Segunda pasada (ya validada: cada forma ocupa 5 comandos y 4 puntos):
+    // sucesos de cada rectángulo recortado a la banda y a las columnas del
+    // recorte. Recortar por los lados no cambia el devanado dentro de la
+    // ventana: el borde desplazado vale lo mismo.
+    k = 0;
+    const int y_tope = (int)(Y_TOPE / UNO);
+    for (int i = 0; i < r->n; i += 5) {
+        int x0, y0, x1, y1, d;
+        rect_subcamino(r, i, &k, m, &x0, &y0, &x1, &y1, &d);
+        // El camino general acota las aristas a ±y_tope; con un rectángulo
+        // más alto, aquí hay que acotar igual para dibujar lo mismo.
+        if (y0 < -y_tope) y0 = -y_tope;
+        if (y1 > y_tope) y1 = y_tope;
+        if (x0 < c0) x0 = c0;
+        if (x1 > c1 + 1) x1 = c1 + 1;
+        if (y0 < r0) y0 = r0;
+        if (y1 > r1) y1 = r1;
+        if (x0 >= x1 || y0 >= y1) continue;
+        int32_t *alta = tabla + (size_t)(y0 - r0) * (size_t)columnas;
+        alta[x0 - c0] += d;
+        alta[x1 - c0] -= d;
+        if (y1 < r1) {
+            int32_t *baja = tabla + (size_t)(y1 - r0) * (size_t)columnas;
+            baja[x0 - c0] -= d;
+            baja[x1 - c0] += d;
+        }
+    }
+
+    // Prefijo vertical: al sumar cada fila la de arriba queda el devanado
+    // acumulado por columna.
+    for (int y = 1; y < filas; y++) {
+        int32_t *fila = tabla + (size_t)y * (size_t)columnas;
+        const int32_t *ant = fila - columnas;
+        for (int x = 0; x < columnas; x++) fila[x] += ant[x];
+    }
+
+    int cov = (int)(255.0f * rz->opacidad + 0.5f);
+    if (cov > 255) cov = 255;
+    // Prefijo horizontal y composición de cada fila en una pasada, con rachas
+    // como aplicar_fila.
+    uint8_t alfas[256];
+    for (int y = 0; y < filas && cov > 0; y++) {
+        const int32_t *fila = tabla + (size_t)y * (size_t)columnas;
+        int run = 0;
+        int nr = 0, racha0 = 0;
+        for (int x = 0; x < columnas - 1; x++) {
+            run += fila[x];
+            int dentro = regla == REGLA_NO_NULA ? run != 0 : (run & 1) != 0;
+            if (!dentro) {
+                if (nr) {
+                    mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
+                    nr = 0;
+                }
+                continue;
+            }
+            if (nr == 0) racha0 = c0 + x;
+            alfas[nr++] = (uint8_t)cov;
+            if (nr == 256) {
+                mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
+                nr = 0;
+            }
+        }
+        if (nr) mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
+    }
+    free(tabla);
     return 1;
 }
 
@@ -1341,15 +1831,42 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     rz.memoria = &p->memoria;
     if (rz.opacidad <= 0.0f) return;
 
-    int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
-    if (!rz.mascara && rect_alineado(r, m, l->ancho, l->alto, &rx0, &ry0, &rx1, &ry1)) {
-        pinta_caja(&rz, rx0, ry0, rx1, ry1, c0, c1, r0, r1);
-        return;
+    if (!rz.mascara) {
+        int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+        if (rect_alineado(r, m, l->ancho, l->alto, &rx0, &ry0, &rx1, &ry1)) {
+            pinta_caja(&rz, rx0, ry0, rx1, ry1, c0, c1, r0, r1);
+            return;
+        }
+        if (rects_alineados_banda(&rz, regla, r, m, r0, r1, c0, c1)) return;
+    }
+
+    // Con la forma partida en bandas, el aplanado se comparte entre todas: se
+    // hace una vez y cada banda filtra sus filas. Solo se hace con caminos
+    // grandes: en un relleno diminuto (las rosetas del fractal son millones)
+    // el cerrojo y el índice costarían más que repetir el aplanado, y una
+    // banda solo existe para formas que cubren muchas filas. Si no cabe en el
+    // tope o falta memoria, se sigue con el aplanado por banda de siempre.
+    if (r->n >= RUTA_COMPARTIDA_MIN) {
+        // La caché es estado mutable de la ruta aunque dibujar no la cambie.
+        Ruta *rc = (Ruta *)r;
+        CacheAristas *c = cache_toma(rc, m, 0.2);
+        if (c) {
+            int estado = c->estado;
+            if (estado == CACHE_LISTO &&
+                crece_dif(rz.memoria, l->ancho + 1, regla == REGLA_NO_NULA))
+                barre_rango(&rz, regla, r0, r1, c0, c1, c->aristas, c->cabeza, c->siguiente,
+                            c->fila0, c->fila1 - c->fila0, 1);
+            cache_suelta(rc, c);
+            if (estado == CACHE_LISTO || estado == CACHE_CORTADA) return;
+        }
     }
 
     ReceptorRelleno rr = {&rz, {0, 0}, {0, 0}, 0};
     Banda banda = {(double)r0, (double)r1, 0.0};
     aplanar_ruta_relleno(r, m, 0.2, &rr, &banda);
+#ifdef ANACLETO_PRUEBAS
+    atomic_fetch_add(&pruebas_aplanados, 1);
+#endif
     if (rr.hay) rr_cerrar(&rr);
     if (rz.truncado || rz.n_aristas == 0) return;
 
@@ -1363,26 +1880,8 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
         rz.memoria->siguiente[i] = rz.memoria->cabeza[f];
         rz.memoria->cabeza[f] = i;
     }
-
-    int n_act = 0;
-    for (int fila = r0; fila < r1; fila++) {
-        int64_t ytop = (int64_t)fila * UNO;
-        int64_t ybot = ytop + UNO;
-        int k = 0;
-        for (int i = 0; i < n_act; i++) {
-            if (rz.memoria->aristas[rz.memoria->activos[i]].y1 > ytop)
-                rz.memoria->activos[k++] = rz.memoria->activos[i];
-        }
-        n_act = k;
-        for (int i = rz.memoria->cabeza[fila - r0]; i >= 0; i = rz.memoria->siguiente[i]) {
-            if (!crece_activos(rz.memoria, n_act + 1)) break;
-            rz.memoria->activos[n_act++] = i;
-        }
-        if (n_act == 0) continue;
-        if (!crece_activos(rz.memoria, n_act) || !crece_cruces(rz.memoria, n_act)) continue;
-        prepara_cruces(&rz, n_act, ytop, ybot);
-        barre_fila(&rz, regla, fila, c0, c1, n_act, ytop);
-    }
+    barre_rango(&rz, regla, r0, r1, c0, c1, rz.memoria->aristas, rz.memoria->cabeza,
+                rz.memoria->siguiente, r0, filas, 0);
 }
 
 // ------------------------------------------------------------------ trazo

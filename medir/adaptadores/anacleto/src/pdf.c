@@ -48,6 +48,16 @@
 #define PDF_BUSQUEDA_ENDSTREAM ((size_t)64 << 20)
 #define PDF_DECODIFICANDO_MAX 16
 
+// Índice plano del árbol de páginas: se construye cuando localizar una página
+// ya ha decodificado más de PDF_INDICE_UMBRAL object streams. Sus cotas son de
+// 64 bits donde pueden crecer con el documento.
+#define PDF_INDICE_UMBRAL 32
+#define PDF_INDICE_BYTES_MAX ((uint64_t)256 << 20)   // memoria del índice
+#define PDF_INDICE_NODOS_MAX ((uint32_t)8 << 20)     // nodos /Pages indexados
+#define PDF_INDICE_ESTADOS_MAX ((uint32_t)1 << 18)   // estados heredados distintos
+#define PDF_INDICE_DIRECTOS_MAX ((size_t)1 << 20)    // nodos directos visitados
+#define PDF_DESCENSO_ENTRADAS_MAX ((size_t)4 << 20)  // entradas de la caché de descenso
+
 // ------------------------------------------------------------------ arena
 
 // Arena por documento: bloques grandes, sin liberar nada hasta el final. Los
@@ -162,6 +172,24 @@ typedef struct EntradaStm {
     struct EntradaStm *ant, *sig;
 } EntradaStm;
 
+// Conjunto de punteros con sondeo lineal: corta ciclos y subárboles repetidos
+// del árbol de páginas. Vive en el montón y se puede trasladar entre el
+// recorrido y la caché del documento.
+typedef struct {
+    const PdfObj **claves;
+    size_t capacidad;  // potencia de dos, o 0
+    size_t ocupados;
+} Conjunto;
+
+// Atributos heredables ya reunidos al subir por /Parent: un campo a NULL (o su
+// valor por defecto) significa que ningún ancestro lo ha fijado.
+typedef struct {
+    const PdfObj *media, *crop, *recursos;
+    int rotacion, hay_rotacion;
+    double userunit;
+    int hay_userunit;
+} Heredado;
+
 struct PdfDoc {
     int fd;
     const uint8_t *datos;
@@ -193,6 +221,32 @@ struct PdfDoc {
     // objeto del mismo stream, la segunda decodificación se corta.
     uint32_t decodificando[PDF_DECODIFICANDO_MAX];
     int n_decodificando;
+    uint64_t objstm_decodificados;  // object streams decodificados (64 bits)
+
+    // Última página localizada: al pedir páginas crecientes el recorrido
+    // continúa desde aquí en vez de volver a la raíz. `vistos` se conserva
+    // para no contar dos veces un subárbol repetido al reanudar.
+    int descenso_valido;
+    int descenso_pagina;
+    const PdfObj **descenso_pila;
+    size_t descenso_n, descenso_cap;
+    Conjunto descenso_vistos;
+    int paginas_total;  // total de un recorrido completo, -1 si no se sabe
+
+    // Índice plano del árbol de páginas: paginas[i] es el objeto de la página
+    // i+1. Solo se construye si localizar una página decodifica demasiados
+    // object streams (ver indice_construir).
+    int indice_estado;  // 0 sin intentar, 1 construido, 2 descartado
+    uint32_t *indice_paginas;
+    int indice_n;
+    // Herencia ya resuelta por página del índice: estado_pagina[i] indexa en
+    // indice_estados y padre_pagina[i] es el /Parent con el que se calculó (se
+    // valida al abrir la página). Nulos si no hay índice o no cupo.
+    Heredado *indice_estados;
+    uint32_t indice_n_estados;
+    uint32_t *indice_pagina_padre;
+    uint32_t *indice_pagina_estado;
+    uint32_t raiz_num;  // objeto de /Pages en el catálogo (0 si directo)
 };
 
 // ------------------------------------------------------------------ utilidades
@@ -1329,6 +1383,7 @@ static const uint8_t *objstm_datos(PdfDoc *d, uint32_t num, size_t *n, const Pdf
     uint8_t *datos = decodificar_flujo(d, stm, &sn);
     d->n_decodificando--;
     if (!datos) return NULL;
+    d->objstm_decodificados++;
     if (!lru_insertar(d, num, datos, sn)) {
         free(datos);
         return NULL;
@@ -1803,13 +1858,6 @@ static int reparar(PdfDoc *d) {
 
 // ------------------------------------------------------------------ páginas
 
-// Conjunto de punteros con sondeo lineal: corta ciclos del árbol de páginas.
-typedef struct {
-    const PdfObj **claves;
-    size_t capacidad;
-    size_t ocupados;
-} Conjunto;
-
 static size_t mezcla_puntero(const void *p) {
     uint64_t x = (uint64_t)(uintptr_t)p;
     x ^= x >> 33;
@@ -1887,60 +1935,7 @@ static int recorrido_empujar(Recorrido *r, const PdfObj *o) {
     return 1;
 }
 
-// Recorre el árbol en orden de documento con pila propia. Devuelve la página
-// `objetivo` (si es > 0) y deja en `total` las hojas contadas.
-static const PdfObj *recorrer_paginas(PdfDoc *d, int objetivo, int *total) {
-    if (total) *total = 0;
-    if (!d || !d->raiz) return NULL;
-    Recorrido r = {0};
-    const PdfObj *encontrada = NULL;
-    int cuenta = 0;
-    if (!recorrido_empujar(&r, d->raiz)) return NULL;
-    while (r.n > 0) {
-        const PdfObj *nodo = r.pila[--r.n];
-        if (!nodo || pdf_tipo(nodo) != PDF_DIC) continue;  // hueco roto o null
-        int nuevo = conjunto_insertar(&r.vistos, nodo);
-        if (nuevo < 0) break;
-        if (nuevo == 0) continue;  // ciclo o subárbol repetido
-        const PdfObj *kids = pdf_dict_get(nodo, "Kids");
-        if (kids && pdf_tipo(kids) == PDF_ARRAY) {
-            int k = pdf_array_len(kids);
-            int bien = 1;
-            for (int i = k - 1; i >= 0; i--) {
-                if (!recorrido_empujar(&r, pdf_array_get(kids, i))) {
-                    bien = 0;
-                    break;
-                }
-            }
-            if (!bien) break;
-        } else {
-            cuenta++;
-            if (objetivo > 0 && cuenta == objetivo) {
-                encontrada = nodo;
-                break;
-            }
-            if (cuenta == INT_MAX) break;
-        }
-    }
-    if (total) *total = cuenta;
-    recorrido_liberar(&r);
-    return encontrada;
-}
-
-int pdf_paginas(const PdfDoc *d) {
-    int total = 0;
-    recorrer_paginas((PdfDoc *)d, 0, &total);
-    return total;
-}
-
-// ------------------------------------------------------------------ herencia de página
-
-typedef struct {
-    const PdfObj *media, *crop, *recursos;
-    int rotacion, hay_rotacion;
-    double userunit;
-    int hay_userunit;
-} Heredado;
+// ------------------------------------------------------------------ herencia
 
 static int normalizar_rotacion(double r) {
     if (!isfinite(r) || r < -1e9 || r > 1e9) return 0;
@@ -1955,33 +1950,985 @@ static const PdfObj *dict_get_util(const PdfObj *o, const char *clave) {
     return v && pdf_tipo(v) != PDF_NULL ? v : NULL;
 }
 
+// Aplica al estado los atributos heredables que fija un nodo: la primera
+// aparición manda, así que lo ya reunido no se toca.
+static void heredado_aplicar(const PdfObj *nodo, Heredado *h) {
+    if (!h->media) h->media = dict_get_util(nodo, "MediaBox");
+    if (!h->crop) h->crop = dict_get_util(nodo, "CropBox");
+    if (!h->recursos) h->recursos = dict_get_util(nodo, "Resources");
+    if (!h->hay_rotacion) {
+        const PdfObj *o = dict_get_util(nodo, "Rotate");
+        if (o) {
+            h->hay_rotacion = 1;
+            h->rotacion = normalizar_rotacion(pdf_num(o, 0));
+        }
+    }
+    if (!h->hay_userunit) {
+        const PdfObj *o = dict_get_util(nodo, "UserUnit");
+        if (o) {
+            h->hay_userunit = 1;
+            double v = pdf_num(o, 0);
+            h->userunit = (v > 0 && isfinite(v)) ? v : 1;
+        }
+    }
+}
+
+// Fija en el estado los atributos del nodo: al bajar por el árbol, el nodo es
+// más cercano a la página que nada de lo que venga de arriba, así que manda.
+static void heredado_fijar(const PdfObj *nodo, Heredado *h) {
+    const PdfObj *v = dict_get_util(nodo, "MediaBox");
+    if (v) h->media = v;
+    v = dict_get_util(nodo, "CropBox");
+    if (v) h->crop = v;
+    v = dict_get_util(nodo, "Resources");
+    if (v) h->recursos = v;
+    v = dict_get_util(nodo, "Rotate");
+    if (v) {
+        h->hay_rotacion = 1;
+        h->rotacion = normalizar_rotacion(pdf_num(v, 0));
+    }
+    v = dict_get_util(nodo, "UserUnit");
+    if (v) {
+        h->hay_userunit = 1;
+        double u = pdf_num(v, 0);
+        h->userunit = (u > 0 && isfinite(u)) ? u : 1;
+    }
+}
+
+// Completa `h` con lo que falte de `arriba`, que es el estado de un ancestro.
+static void heredado_unir(Heredado *h, const Heredado *arriba) {
+    if (!h->media) h->media = arriba->media;
+    if (!h->crop) h->crop = arriba->crop;
+    if (!h->recursos) h->recursos = arriba->recursos;
+    if (!h->hay_rotacion && arriba->hay_rotacion) {
+        h->hay_rotacion = 1;
+        h->rotacion = arriba->rotacion;
+    }
+    if (!h->hay_userunit && arriba->hay_userunit) {
+        h->hay_userunit = 1;
+        h->userunit = arriba->userunit;
+    }
+}
+
+static int heredado_igual(const Heredado *a, const Heredado *b) {
+    return a->media == b->media && a->crop == b->crop && a->recursos == b->recursos &&
+           a->rotacion == b->rotacion && a->hay_rotacion == b->hay_rotacion &&
+           a->userunit == b->userunit && a->hay_userunit == b->hay_userunit;
+}
+
+// ------------------------------------------------------------------ índice plano
+
+// El árbol de páginas del infinito es una cadena de un millón de nodos /Pages
+// metidos en object streams: localizar una página obliga a resolver la cadena
+// entera, decodificando casi un object stream por nodo.
+//
+// Cuando localizar una página ya ha decodificado más de PDF_INDICE_UMBRAL
+// object streams, se leen todos de una vez y se guarda solo el esqueleto de
+// nodos /Pages: nunca los objetos enteros, que se analizan sin construir
+// PdfObj. Un recorrido en memoria reparte después los números de página y
+// queda una tabla plana, paginas[i] = objeto de la página i+1: pedir una
+// página pasa a ser resolver un objeto.
+//
+// Ese mismo recorrido arrastra la herencia efectiva (/MediaBox, /CropBox,
+// /Rotate, /UserUnit, /Resources) y la guarda por página: abrir una página
+// honda tampoco sube su cadena /Parent.
+//
+// El índice solo se usa si cuadra con la xref activa: cada objeto encontrado
+// dentro de un object stream debe ser el que la xref sitúa ahí, y todo objeto
+// que la xref da por comprimido debe aparecer en su stream. Si algo no cuadra,
+// se descarta y se sigue con el recorrido normal.
+
+typedef struct {
+    uint32_t num;        // número de objeto del nodo /Pages
+    uint32_t hijos;      // índice del primer hijo en `hijos`
+    uint32_t n_hijos;
+    uint32_t referencia;  // si el objeto era una referencia, a qué apunta
+    uint16_t attrs;       // atributos heredables que fija (máscara INDICE_ATTR_*)
+} NodoIndice;
+
+// Atributos heredables que puede fijar un nodo, en la máscara de NodoIndice.
+#define INDICE_ATTR_MEDIA 1u
+#define INDICE_ATTR_CROP 2u
+#define INDICE_ATTR_RECURSOS 4u
+#define INDICE_ATTR_ROTACION 8u
+#define INDICE_ATTR_USERUNIT 16u
+
+// Esqueleto /Pages mientras se construye el índice.
+typedef struct {
+    NodoIndice *nodos;
+    uint32_t n_nodos, cap_nodos;
+    uint32_t *hijos;
+    uint32_t n_hijos, cap_hijos;
+    uint32_t *nodo_de;   // por número de objeto: índice de nodo + 1 (0: no es nodo)
+    uint32_t nodo_de_n;  // tamaño de nodo_de (el de la xref)
+    uint64_t bytes;      // memoria viva del esqueleto (64 bits)
+} Esqueleto;
+
+// Lo que interesa de un objeto leído sin construirlo.
+typedef struct {
+    uint32_t *hijos;
+    uint32_t n_hijos, cap_hijos;
+    uint16_t attrs;  // atributos heredables que fija (INDICE_ATTR_*)
+    int es_dict;
+    int es_ref;
+    uint32_t referencia;
+    int tiene_kids;
+    int raro;  // /Kids no es un array de referencias simples
+} NodoCrudo;
+
+// Entrada de la pila del recorrido del esqueleto: un número de objeto o un
+// objeto directo, con el /Parent que lo empujó y el estado heredado de este.
+typedef struct {
+    uint32_t num;
+    uint32_t padre;
+    uint32_t estado;
+    const PdfObj *obj;
+} EntradaIndice;
+
+// ¿Caben `nuevo` bytes quitando `viejo`? Memoria en 64 bits, sin desbordar.
+static int indice_cabe(uint64_t actuales, uint64_t viejo, uint64_t nuevo) {
+    if (actuales < viejo || nuevo > PDF_INDICE_BYTES_MAX) return 0;
+    return actuales - viejo <= PDF_INDICE_BYTES_MAX - nuevo;
+}
+
+static int esqueleto_reservar_nodos(Esqueleto *e, uint32_t necesita) {
+    if (necesita <= e->cap_nodos) return 1;
+    uint64_t cap = e->cap_nodos ? e->cap_nodos : 1024;
+    while (cap < necesita) {
+        if (cap > (uint64_t)PDF_INDICE_NODOS_MAX / 2) {
+            cap = PDF_INDICE_NODOS_MAX;
+            break;
+        }
+        cap *= 2;
+    }
+    if (cap < necesita) return 0;
+    uint64_t viejo = (uint64_t)e->cap_nodos * sizeof(NodoIndice);
+    uint64_t nuevo = cap * sizeof(NodoIndice);
+    if (!indice_cabe(e->bytes, viejo, nuevo)) return 0;
+    NodoIndice *p = a_realloc(e->nodos, (size_t)nuevo);
+    if (!p) return 0;
+    e->nodos = p;
+    e->cap_nodos = (uint32_t)cap;
+    e->bytes = e->bytes - viejo + nuevo;
+    return 1;
+}
+
+static int esqueleto_reservar_hijos(Esqueleto *e, uint32_t necesita) {
+    if (necesita <= e->cap_hijos) return 1;
+    uint64_t cap = e->cap_hijos ? e->cap_hijos : 1024;
+    while (cap < necesita) {
+        if (cap > (uint64_t)PDF_INDICE_NODOS_MAX / 2) {
+            cap = PDF_INDICE_NODOS_MAX;
+            break;
+        }
+        cap *= 2;
+    }
+    if (cap < necesita) return 0;
+    uint64_t viejo = (uint64_t)e->cap_hijos * sizeof(uint32_t);
+    uint64_t nuevo = cap * sizeof(uint32_t);
+    if (!indice_cabe(e->bytes, viejo, nuevo)) return 0;
+    uint32_t *p = a_realloc(e->hijos, (size_t)nuevo);
+    if (!p) return 0;
+    e->hijos = p;
+    e->cap_hijos = (uint32_t)cap;
+    e->bytes = e->bytes - viejo + nuevo;
+    return 1;
+}
+
+static int esqueleto_agregar(Esqueleto *e, uint32_t num, const NodoCrudo *nc) {
+    if (num >= e->nodo_de_n || e->n_nodos >= PDF_INDICE_NODOS_MAX) return 0;
+    if (!esqueleto_reservar_nodos(e, e->n_nodos + 1)) return 0;
+    if (nc->n_hijos > 0) {
+        if (nc->n_hijos > UINT32_MAX - e->n_hijos) return 0;
+        if (!esqueleto_reservar_hijos(e, e->n_hijos + nc->n_hijos)) return 0;
+        memcpy(e->hijos + e->n_hijos, nc->hijos, nc->n_hijos * sizeof *nc->hijos);
+    }
+    NodoIndice *nd = &e->nodos[e->n_nodos];
+    nd->num = num;
+    nd->hijos = e->n_hijos;
+    nd->n_hijos = nc->n_hijos;
+    nd->referencia = nc->referencia;
+    nd->attrs = nc->attrs;
+    e->n_hijos += nc->n_hijos;
+    e->nodo_de[num] = e->n_nodos + 1;
+    e->n_nodos++;
+    return 1;
+}
+
+static int esqueleto_agregar_ref(Esqueleto *e, uint32_t num, uint32_t referencia) {
+    NodoCrudo nc = {0};
+    nc.referencia = referencia;
+    return esqueleto_agregar(e, num, &nc);
+}
+
+static uint32_t esqueleto_buscar(const Esqueleto *e, uint32_t num) {
+    if (num >= e->nodo_de_n || e->nodo_de[num] == 0) return UINT32_MAX;
+    return e->nodo_de[num] - 1;
+}
+
+static void esqueleto_liberar(Esqueleto *e) {
+    free(e->nodos);
+    free(e->hijos);
+    free(e->nodo_de);
+    memset(e, 0, sizeof *e);
+}
+
+static int crudo_agregar_hijo(NodoCrudo *nc, uint32_t num) {
+    if (nc->n_hijos == nc->cap_hijos) {
+        if (nc->cap_hijos >= ((uint32_t)1 << 20)) return 0;
+        uint32_t cap = nc->cap_hijos ? nc->cap_hijos * 2 : 8;
+        uint32_t *p = a_realloc(nc->hijos, (size_t)cap * sizeof *p);
+        if (!p) return 0;
+        nc->hijos = p;
+        nc->cap_hijos = cap;
+    }
+    nc->hijos[nc->n_hijos++] = num;
+    return 1;
+}
+
+// Consume un valor completo sin construir PdfObj: solo apunta si el objeto es
+// un diccionario con /Kids (nodo /Pages) y cuáles son sus hijos. Así se puede
+// mirar dentro de un object stream sin llenar la arena con todos sus objetos.
+static int analizar_nodo_crudo(Lector *l, NodoCrudo *nc) {
+    memset(nc, 0, sizeof *nc);
+    int prof = 0;
+    int clave = 0;  // 1 mientras el valor en curso es /Kids
+    int prof_kids = 0;
+    for (;;) {
+        Token t;
+        if (leer_token(l, &t) != 1) return 0;
+        switch (t.tipo) {
+            case TK_ARRAY_ABRE:
+            case TK_DICT_ABRE:
+                if (prof == 0) nc->es_dict = t.tipo == TK_DICT_ABRE;
+                prof++;
+                if (prof > PDF_PROFUNDIDAD_MAX) return 0;
+                if (prof == 2 && clave == 1) {
+                    if (t.tipo == TK_ARRAY_ABRE) {
+                        nc->tiene_kids = 1;
+                        nc->n_hijos = 0;  // la última /Kids manda
+                        prof_kids = 2;
+                    } else {
+                        nc->raro = 1;
+                    }
+                } else if (prof_kids == 2 && prof > 2) {
+                    nc->raro = 1;  // contenedor anidado dentro de /Kids
+                }
+                break;
+            case TK_ARRAY_CIERRA:
+            case TK_DICT_CIERRA:
+                if (prof == 0) return 0;
+                prof--;
+                if (prof == 0) return 1;
+                if (prof == 1) {
+                    if (prof_kids == 2) prof_kids = 0;
+                    clave = 0;
+                }
+                break;
+            case TK_NOMBRE:
+                if (prof == 0) return 1;
+                if (prof == 1) {
+                    clave = t.n == 4 && memcmp(t.p, "Kids", 4) == 0 ? 1 : 0;
+                    if (t.n == 8 && memcmp(t.p, "MediaBox", 8) == 0)
+                        nc->attrs |= INDICE_ATTR_MEDIA;
+                    else if (t.n == 7 && memcmp(t.p, "CropBox", 7) == 0)
+                        nc->attrs |= INDICE_ATTR_CROP;
+                    else if (t.n == 9 && memcmp(t.p, "Resources", 9) == 0)
+                        nc->attrs |= INDICE_ATTR_RECURSOS;
+                    else if (t.n == 6 && memcmp(t.p, "Rotate", 6) == 0)
+                        nc->attrs |= INDICE_ATTR_ROTACION;
+                    else if (t.n == 8 && memcmp(t.p, "UserUnit", 8) == 0)
+                        nc->attrs |= INDICE_ATTR_USERUNIT;
+                }
+                break;
+            case TK_NUM:
+                if (prof == 0) {
+                    // Una referencia suelta o un número: el valor acaba aquí.
+                    if (t.entero) {
+                        size_t guardado = l->pos;
+                        Token t2, t3;
+                        if (leer_token(l, &t2) == 1 && t2.tipo == TK_NUM && t2.entero &&
+                            leer_token(l, &t3) == 1 && palabra_es(&t3, "R")) {
+                            nc->es_ref = 1;
+                            nc->referencia =
+                                t.ent > 0 && (uint64_t)t.ent <= UINT32_MAX ? (uint32_t)t.ent : 0;
+                            return 1;
+                        }
+                        l->pos = guardado;
+                    }
+                    return 1;
+                }
+                if (prof == 1) {
+                    if (clave == 1) nc->raro = 1;  // /Kids no es un array
+                    clave = 0;
+                    break;
+                }
+                if (prof_kids == 2 && prof == 2) {
+                    if (t.entero) {
+                        size_t guardado = l->pos;
+                        Token t2, t3;
+                        if (leer_token(l, &t2) == 1 && t2.tipo == TK_NUM && t2.entero &&
+                            leer_token(l, &t3) == 1 && palabra_es(&t3, "R")) {
+                            uint32_t num =
+                                t.ent > 0 && (uint64_t)t.ent <= UINT32_MAX ? (uint32_t)t.ent : 0;
+                            if (!crudo_agregar_hijo(nc, num)) return 0;
+                        } else {
+                            l->pos = guardado;
+                            nc->raro = 1;
+                        }
+                    } else {
+                        nc->raro = 1;
+                    }
+                }
+                break;
+            default:
+                if (prof == 0) return 1;  // valor escalar suelto
+                if (prof == 1) {
+                    if (clave == 1) nc->raro = 1;
+                    clave = 0;
+                } else if (prof_kids == 2 && prof == 2) {
+                    nc->raro = 1;
+                }
+                break;
+        }
+    }
+}
+
+// Clasificación de cada objeto de la xref mientras se leen los object streams,
+// en dos bits por objeto: visto y era diccionario. Así el recorrido del
+// esqueleto sabe qué objetos comprimidos son hojas sin resolverlos.
+static void clase_marcar(uint8_t *clase, size_t num, int es_dict) {
+    uint8_t bit = (uint8_t)(1u << ((num & 3) * 2));
+    clase[num >> 2] |= bit;
+    if (es_dict) clase[num >> 2] |= (uint8_t)(bit << 1);
+}
+
+static int clase_tiene(const uint8_t *clase, size_t num, int dict) {
+    return (clase[num >> 2] >> ((num & 3) * 2 + (dict ? 1 : 0))) & 1;
+}
+
+// Lee un object stream y anota sus nodos /Pages en el esqueleto.
+static int indice_escanear(PdfDoc *d, Esqueleto *e, uint32_t numstm, uint8_t *clase) {
+    const PdfObj *stm = resolver_numero(d, (int)numstm);
+    if (!stm || stm->tipo != PDF_STREAM) return 0;
+    const PdfObj *dic = stm->u.flujo.dic;
+    const PdfObj *tipo = dict_buscar_texto(dic, "Type");
+    if (tipo && (tipo->tipo != PDF_NOMBRE || tipo->u.nombre.n != 6 ||
+                 memcmp(tipo->u.nombre.p, "ObjStm", 6) != 0))
+        return 0;
+    long long n_n = numero_directo(dic, "N");
+    long long first = numero_directo(dic, "First");
+    if (n_n <= 0 || first < 0) return 0;
+    if ((uint64_t)n_n > (uint64_t)PDF_OBJETOS_MAX) return 0;
+    size_t n = 0;
+    const uint8_t *datos = objstm_datos(d, numstm, &n, NULL);
+    if (!datos) return 0;
+    if ((uint64_t)first > (uint64_t)n) return 0;
+    Lector l = {d, datos, n, 0};
+    for (long long i = 0; i < n_n; i++) {
+        Token t1, t2;
+        if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) return 0;
+        if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) return 0;
+        if (t1.ent <= 0 || (uint64_t)t1.ent >= (uint64_t)d->xref_n) return 0;
+        if (t2.ent < 0 || (uint64_t)t2.ent > (uint64_t)n - (uint64_t)first) return 0;
+        uint32_t num = (uint32_t)t1.ent;
+        // Validación contra la xref activa: el objeto debe ser el que la xref
+        // sitúa en este stream.
+        if (d->xref[num].tipo != 2 || d->xref[num].objstm != numstm) return 0;
+        Lector lv = {d, datos, n, (size_t)first + (size_t)t2.ent};
+        NodoCrudo nc = {0};
+        if (!analizar_nodo_crudo(&lv, &nc)) {
+            free(nc.hijos);
+            return 0;
+        }
+        clase_marcar(clase, num, nc.es_dict);
+        int ok = 1;
+        if (nc.es_dict && nc.tiene_kids) {
+            if (nc.raro) ok = 0;
+            else if (!esqueleto_agregar(e, num, &nc)) ok = 0;
+        } else if (nc.es_ref && nc.referencia) {
+            if (!esqueleto_agregar_ref(e, num, nc.referencia)) ok = 0;
+        }
+        free(nc.hijos);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+// Números distintos de object stream según la xref activa, en orden.
+static int indice_object_streams(PdfDoc *d, uint32_t **lista_out, uint32_t *n_out,
+                                 uint64_t *bytes) {
+    *lista_out = NULL;
+    *n_out = 0;
+    size_t bytes_vistos = ((size_t)d->xref_n + 7) / 8;
+    if (bytes_vistos == 0) return 0;
+    if (*bytes + bytes_vistos > PDF_INDICE_BYTES_MAX) return 0;
+    uint8_t *vistos = a_calloc(bytes_vistos, 1);
+    if (!vistos) return 0;
+    uint64_t total = 0;
+    for (size_t i = 1; i < d->xref_n; i++) {
+        if (d->xref[i].tipo != 2) continue;
+        uint32_t s = d->xref[i].objstm;
+        if ((size_t)s >= d->xref_n) {
+            free(vistos);
+            return 0;
+        }
+        if (vistos[s >> 3] & (1u << (s & 7))) continue;
+        vistos[s >> 3] |= (uint8_t)(1u << (s & 7));
+        total++;
+    }
+    if (total == 0 || total > UINT32_MAX) {
+        free(vistos);
+        return 0;
+    }
+    uint64_t bytes_lista = total * sizeof(uint32_t);
+    if (bytes_lista > PDF_INDICE_BYTES_MAX - *bytes - bytes_vistos) {
+        free(vistos);
+        return 0;
+    }
+    uint32_t *lista = a_malloc((size_t)bytes_lista);
+    if (!lista) {
+        free(vistos);
+        return 0;
+    }
+    uint32_t k = 0;
+    for (size_t i = 1; i < d->xref_n; i++) {
+        if (d->xref[i].tipo != 2) continue;
+        uint32_t s = d->xref[i].objstm;
+        if (!(vistos[s >> 3] & (1u << (s & 7)))) continue;
+        vistos[s >> 3] &= (uint8_t)~(1u << (s & 7));
+        lista[k++] = s;
+    }
+    free(vistos);
+    *bytes += bytes_lista;
+    *lista_out = lista;
+    *n_out = (uint32_t)total;
+    return 1;
+}
+
+static int indice_empujar(EntradaIndice **pila, size_t *n, size_t *cap, uint64_t *bytes,
+                          uint32_t num, uint32_t padre, uint32_t estado, const PdfObj *obj) {
+    if (*n == *cap) {
+        if (*cap > (SIZE_MAX - 64) / 3) return 0;
+        size_t nueva = *cap ? *cap + *cap / 2 + 64 : 256;
+        if (nueva > SIZE_MAX / sizeof(EntradaIndice)) return 0;
+        uint64_t viejo = (uint64_t)*cap * sizeof(EntradaIndice);
+        uint64_t nuevo = (uint64_t)nueva * sizeof(EntradaIndice);
+        if (!indice_cabe(*bytes, viejo, nuevo)) return 0;
+        EntradaIndice *p = a_realloc(*pila, (size_t)nuevo);
+        if (!p) return 0;
+        *pila = p;
+        *cap = nueva;
+        *bytes = *bytes - viejo + nuevo;
+    }
+    (*pila)[(*n)++] = (EntradaIndice){num, padre, estado, obj};
+    return 1;
+}
+
+// Lo que produce el recorrido del esqueleto: la tabla plana de páginas y, si
+// cabe, el estado heredado de cada una.
+typedef struct {
+    uint32_t *paginas;  // objeto de la página i+1
+    uint32_t *padres;   // /Parent con el que se calculó
+    uint32_t *estados;  // índice en `tabla`
+    Heredado *tabla;    // estados heredados distintos
+    uint32_t n_tabla;
+    int n_paginas;
+} IndicePlano;
+
+// Guarda un estado heredado y devuelve su índice. Deduplica con el anterior
+// (el recorrido repite mucho) y respeta el tope de memoria.
+static int estado_guardar(Heredado **tabla, uint32_t *n, uint32_t *cap, uint64_t *bytes,
+                          const Heredado *h, uint32_t *id) {
+    if (*n > 0 && heredado_igual(&(*tabla)[*n - 1], h)) {
+        *id = *n - 1;
+        return 1;
+    }
+    if (*n == *cap) {
+        uint64_t nueva = *cap ? (uint64_t)*cap + (uint64_t)*cap / 2 + 16 : 64;
+        if (nueva > PDF_INDICE_ESTADOS_MAX) return 0;
+        uint64_t viejo = (uint64_t)*cap * sizeof(Heredado);
+        uint64_t nuevo = nueva * sizeof(Heredado);
+        if (!indice_cabe(*bytes, viejo, nuevo)) return 0;
+        Heredado *p = a_realloc(*tabla, (size_t)nuevo);
+        if (!p) return 0;
+        *tabla = p;
+        *cap = (uint32_t)nueva;
+        *bytes = *bytes - viejo + nuevo;
+    }
+    (*tabla)[*n] = *h;
+    *id = *n;
+    (*n)++;
+    return 1;
+}
+
+// Apunta la página: su objeto, el /Parent que la contenía y el estado heredado
+// de ese padre.
+static int indice_anotar_pagina(IndicePlano *plano, int *cap, uint64_t *bytes, uint32_t num,
+                               uint32_t padre, uint32_t estado) {
+    if (plano->n_paginas == INT_MAX) return 0;
+    if (plano->n_paginas == *cap) {
+        uint64_t nueva = *cap ? (uint64_t)*cap + (uint64_t)*cap / 2 + 64 : 256;
+        if (nueva > INT_MAX) return 0;
+        uint64_t viejo = (uint64_t)*cap * 3 * sizeof(uint32_t);
+        uint64_t nuevo = nueva * 3 * sizeof(uint32_t);
+        if (!indice_cabe(*bytes, viejo, nuevo)) return 0;
+        uint32_t *p = a_realloc(plano->paginas, (size_t)nueva * sizeof *p);
+        if (!p) return 0;
+        plano->paginas = p;
+        p = a_realloc(plano->padres, (size_t)nueva * sizeof *p);
+        if (!p) return 0;
+        plano->padres = p;
+        p = a_realloc(plano->estados, (size_t)nueva * sizeof *p);
+        if (!p) return 0;
+        plano->estados = p;
+        *cap = (int)nueva;
+        *bytes = *bytes - viejo + nuevo;
+    }
+    plano->paginas[plano->n_paginas] = num;
+    plano->padres[plano->n_paginas] = padre;
+    plano->estados[plano->n_paginas] = estado;
+    plano->n_paginas++;
+    return 1;
+}
+
+// Apila los hijos de un array /Kids tal cual: las referencias como número y lo
+// demás como objeto directo (que el recorrido resolverá o saltará como haría
+// el normal).
+static int indice_apilar_hijos(EntradaIndice **pila, size_t *n, size_t *cap, uint64_t *bytes,
+                               const PdfObj *kids, uint32_t padre, uint32_t estado) {
+    for (int i = pdf_array_len(kids) - 1; i >= 0; i--) {
+        const PdfObj *h = kids->u.array.v[i];
+        uint32_t hn = h && h->tipo == PDF_REF ? (uint32_t)h->u.ref.num : 0;
+        if (!indice_empujar(pila, n, cap, bytes, hn, padre, estado, hn ? NULL : h)) return 0;
+    }
+    return 1;
+}
+
+// Recorre el esqueleto en orden de documento, como recorrer_paginas, apunta el
+// objeto de cada hoja y arrastra por el camino la herencia efectiva: al llegar a
+// una página ya se sabe su /Parent y el estado heredado de ese padre, sin subir
+// la cadena al abrirla.
+static int indice_recorrer(PdfDoc *d, Esqueleto *e, const uint8_t *clase, IndicePlano *plano,
+                           uint64_t *bytes) {
+    EntradaIndice *pila = NULL;
+    size_t n_pila = 0, cap_pila = 0;
+    Conjunto directos = {0};
+    int cap_paginas = 0;
+    uint32_t cap_tabla = 0;
+    int herencia = 1;
+    int ok = 0;
+    memset(plano, 0, sizeof *plano);
+
+    size_t bytes_visitados = ((size_t)d->xref_n + 7) / 8;
+    if (bytes_visitados == 0) bytes_visitados = 1;
+    if (*bytes + bytes_visitados > PDF_INDICE_BYTES_MAX) return 0;
+    uint8_t *visitados = a_calloc(bytes_visitados, 1);
+    if (!visitados) return 0;
+    *bytes += bytes_visitados;
+    if (d->raiz_num > 0 && (size_t)d->raiz_num < d->xref_n)
+        visitados[d->raiz_num >> 3] |= (uint8_t)(1u << (d->raiz_num & 7));
+
+    Heredado vacio;
+    memset(&vacio, 0, sizeof vacio);
+    uint32_t estado_raiz = 0;
+    if (!estado_guardar(&plano->tabla, &plano->n_tabla, &cap_tabla, bytes, &vacio, &estado_raiz))
+        herencia = 0;
+
+    if (!indice_empujar(&pila, &n_pila, &cap_pila, bytes, 0, 0, estado_raiz, d->raiz)) goto fin;
+    while (n_pila > 0) {
+        EntradaIndice ent = pila[--n_pila];
+        if (ent.num == 0) {
+            const PdfObj *o = ent.obj ? pdf_resolver(d, ent.obj) : NULL;
+            if (!o || pdf_tipo(o) != PDF_DIC) continue;
+            int nuevo = conjunto_insertar(&directos, o);
+            if (nuevo < 0 || directos.ocupados > PDF_INDICE_DIRECTOS_MAX) goto fin;
+            if (nuevo == 0) continue;
+            const PdfObj *kids = pdf_dict_get(o, "Kids");
+            if (!kids || pdf_tipo(kids) != PDF_ARRAY) goto fin;  // hoja directa: sin número
+            uint32_t estado = ent.estado;
+            if (herencia) {
+                Heredado h = plano->tabla[ent.estado];
+                heredado_fijar(o, &h);
+                if (!estado_guardar(&plano->tabla, &plano->n_tabla, &cap_tabla, bytes, &h, &estado))
+                    herencia = 0;
+            }
+            uint32_t padre = o == d->raiz ? d->raiz_num : 0;
+            if (!indice_apilar_hijos(&pila, &n_pila, &cap_pila, bytes, kids, padre, estado))
+                goto fin;
+            continue;
+        }
+        if ((size_t)ent.num >= d->xref_n) continue;
+        const XrefEntrada *xe = &d->xref[ent.num];
+        if (xe->tipo != 1 && xe->tipo != 2) continue;
+        if (visitados[ent.num >> 3] & (1u << (ent.num & 7))) continue;
+        visitados[ent.num >> 3] |= (uint8_t)(1u << (ent.num & 7));
+        uint32_t idx = esqueleto_buscar(e, ent.num);
+        if (idx != UINT32_MAX) {
+            const NodoIndice *nd = &e->nodos[idx];
+            uint32_t estado = ent.estado;
+            if (herencia && nd->attrs) {
+                // Solo se resuelven los nodos que fijan algún atributo.
+                const PdfObj *o = pdf_resolver(d, resolver_numero(d, (int)ent.num));
+                if (!o || pdf_tipo(o) != PDF_DIC) goto fin;
+                Heredado h = plano->tabla[ent.estado];
+                heredado_fijar(o, &h);
+                if (!estado_guardar(&plano->tabla, &plano->n_tabla, &cap_tabla, bytes, &h, &estado))
+                    herencia = 0;
+            }
+            if (nd->referencia) {
+                if (!indice_empujar(&pila, &n_pila, &cap_pila, bytes, nd->referencia, ent.num,
+                                    estado, NULL))
+                    goto fin;
+                continue;
+            }
+            for (uint32_t i = nd->n_hijos; i-- > 0;)
+                if (!indice_empujar(&pila, &n_pila, &cap_pila, bytes, e->hijos[nd->hijos + i],
+                                    ent.num, estado, NULL))
+                    goto fin;
+            continue;
+        }
+        if (xe->tipo == 2) {
+            // Hoja comprimida: ya se vio en su stream y no tenía /Kids.
+            if (!clase_tiene(clase, ent.num, 1)) continue;  // no era diccionario
+            if (!indice_anotar_pagina(plano, &cap_paginas, bytes, ent.num, ent.padre, ent.estado))
+                goto fin;
+            continue;
+        }
+        // Objeto directo: hay que resolverlo para saber si es interior.
+        const PdfObj *o = pdf_resolver(d, resolver_numero(d, (int)ent.num));
+        if (!o || pdf_tipo(o) != PDF_DIC) continue;
+        const PdfObj *kids = pdf_dict_get(o, "Kids");
+        uint32_t estado = ent.estado;
+        if (herencia) {
+            Heredado h = plano->tabla[ent.estado];
+            heredado_fijar(o, &h);
+            if (!estado_guardar(&plano->tabla, &plano->n_tabla, &cap_tabla, bytes, &h, &estado))
+                herencia = 0;
+        }
+        if (kids && pdf_tipo(kids) == PDF_ARRAY) {
+            if (!indice_apilar_hijos(&pila, &n_pila, &cap_pila, bytes, kids, ent.num, estado))
+                goto fin;
+        } else if (!indice_anotar_pagina(plano, &cap_paginas, bytes, ent.num, ent.padre,
+                                         ent.estado)) {
+            goto fin;
+        }
+    }
+    ok = 1;
+fin:
+    free(pila);
+    conjunto_liberar(&directos);
+    free(visitados);
+    *bytes -= bytes_visitados;
+    if (!ok) {
+        free(plano->paginas);
+        free(plano->padres);
+        free(plano->estados);
+        free(plano->tabla);
+        memset(plano, 0, sizeof *plano);
+        return 0;
+    }
+    if (!herencia) {
+        // Sin tabla de herencia queda el índice de páginas, que sigue valiendo.
+        free(plano->padres);
+        free(plano->estados);
+        free(plano->tabla);
+        plano->padres = NULL;
+        plano->estados = NULL;
+        plano->tabla = NULL;
+        plano->n_tabla = 0;
+    }
+    return 1;
+}
+
+// Construye el índice plano si aún no se ha intentado. Devuelve 1 si quedó
+// construido. Puede decodificar todos los object streams del documento: solo
+// se llama cuando localizar una página ya decodificó unos cuantos.
+static int indice_construir(PdfDoc *d) {
+    if (!d) return 0;
+    if (d->indice_estado == 1) return 1;
+    if (d->indice_estado != 0) return 0;
+    d->indice_estado = 3;  // construyendo
+    uint64_t bytes = 0;
+    uint32_t *lista = NULL;
+    uint32_t n_lista = 0;
+    Esqueleto e = {0};
+    IndicePlano plano = {0};
+    uint8_t *clase = NULL;
+    int ok = 0;
+
+    size_t bytes_clase = ((size_t)d->xref_n * 2 + 7) / 8;
+    if (bytes_clase == 0) bytes_clase = 1;
+    if (bytes_clase > PDF_INDICE_BYTES_MAX) goto fin;
+    clase = a_calloc(bytes_clase, 1);
+    if (!clase) goto fin;
+    bytes += bytes_clase;
+
+    e.nodo_de_n = (uint32_t)d->xref_n;
+    uint64_t bytes_nodo_de = (uint64_t)d->xref_n * sizeof(uint32_t);
+    if (bytes_nodo_de > PDF_INDICE_BYTES_MAX - bytes) goto fin;
+    e.nodo_de = a_calloc((size_t)d->xref_n, sizeof(uint32_t));
+    if (!e.nodo_de) goto fin;
+    e.bytes = bytes_nodo_de;
+    bytes += bytes_nodo_de;
+
+    if (!indice_object_streams(d, &lista, &n_lista, &bytes)) goto fin;
+    for (uint32_t i = 0; i < n_lista; i++)
+        if (!indice_escanear(d, &e, lista[i], clase)) goto fin;
+    // Todo objeto que la xref da por comprimido debe haber salido en su stream.
+    for (size_t i = 1; i < d->xref_n; i++) {
+        if (d->xref[i].tipo != 2) continue;
+        if (!clase_tiene(clase, i, 0)) goto fin;
+    }
+    if (!indice_recorrer(d, &e, clase, &plano, &bytes)) goto fin;
+    // /Count de la raíz como contraste, no como verdad: si no cuadra, no se usa.
+    {
+        const PdfObj *cuenta = pdf_dict_get(d->raiz, "Count");
+        if (cuenta && pdf_tipo(cuenta) == PDF_NUM) {
+            double v = pdf_num(cuenta, -1);
+            if (!(v >= 0 && v == (double)plano.n_paginas)) goto fin;
+        }
+    }
+    ok = 1;
+fin:
+    free(clase);
+    free(lista);
+    esqueleto_liberar(&e);
+    if (ok) {
+        d->indice_paginas = plano.paginas;
+        d->indice_n = plano.n_paginas;
+        d->indice_pagina_padre = plano.padres;
+        d->indice_pagina_estado = plano.estados;
+        d->indice_estados = plano.tabla;
+        d->indice_n_estados = plano.n_tabla;
+        d->indice_estado = 1;
+    } else {
+        free(plano.paginas);
+        free(plano.padres);
+        free(plano.estados);
+        free(plano.tabla);
+        d->indice_estado = 2;
+    }
+    return ok;
+}
+
+// Suelta el índice plano y la herencia que guardaba.
+static void indice_liberar(PdfDoc *d) {
+    free(d->indice_paginas);
+    d->indice_paginas = NULL;
+    d->indice_n = 0;
+    free(d->indice_pagina_padre);
+    d->indice_pagina_padre = NULL;
+    free(d->indice_pagina_estado);
+    d->indice_pagina_estado = NULL;
+    free(d->indice_estados);
+    d->indice_estados = NULL;
+    d->indice_n_estados = 0;
+}
+
+// Página `n` por el índice plano. Si lo indexado no cuadra al resolverlo, se
+// descarta el índice (estado 2) y devuelve NULL: decide el recorrido normal.
+static const PdfObj *indice_buscar(PdfDoc *d, int n) {
+    if (d->indice_estado != 1 || n < 1 || n > d->indice_n) return NULL;
+    const PdfObj *o = resolver_numero(d, (int)d->indice_paginas[n - 1]);
+    const PdfObj *kids = o && pdf_tipo(o) == PDF_DIC ? pdf_dict_get(o, "Kids") : NULL;
+    if (!o || pdf_tipo(o) != PDF_DIC || (kids && pdf_tipo(kids) == PDF_ARRAY)) {
+        indice_liberar(d);
+        d->indice_estado = 2;
+        return NULL;
+    }
+    return o;
+}
+
+// Tira la caché del último descenso.
+static void descenso_limpiar(PdfDoc *d) {
+    free(d->descenso_pila);
+    d->descenso_pila = NULL;
+    d->descenso_n = d->descenso_cap = 0;
+    conjunto_liberar(&d->descenso_vistos);
+    d->descenso_valido = 0;
+    d->descenso_pagina = 0;
+}
+
+// Recorre el árbol en orden de documento con pila propia. Devuelve la página
+// `objetivo` (si es > 0) y deja en `total` las hojas contadas.
+//
+// Pedir páginas crecientes no vuelve a empezar: al encontrar una página se
+// guardan la pila pendiente, el conjunto de nodos vistos y el número de página,
+// y la petición siguiente continúa desde ahí. Si localizar la página decodifica
+// demasiados object streams, se construye el índice plano y se responde con él.
+static const PdfObj *recorrer_paginas(PdfDoc *d, int objetivo, int *total) {
+    if (total) *total = 0;
+    if (!d || !d->raiz) return NULL;
+
+    // Vía rápida: índice plano ya construido.
+    if (d->indice_estado == 1) {
+        if (objetivo == 0) {
+            if (total) *total = d->indice_n;
+            return NULL;
+        }
+        const PdfObj *p = indice_buscar(d, objetivo);
+        if (p || d->indice_estado == 1) {
+            if (total) *total = d->indice_n;
+            return p;
+        }
+        // El índice se descartó al resolver la página: se sigue recorriendo.
+    }
+    if (objetivo == 0 && d->paginas_total >= 0) {
+        if (total) *total = d->paginas_total;
+        return NULL;
+    }
+    if (objetivo > 0 && d->paginas_total >= 0 && objetivo > d->paginas_total) {
+        if (total) *total = d->paginas_total;
+        return NULL;
+    }
+
+    Recorrido r = {0};
+    const PdfObj *encontrada = NULL;
+    int cuenta = 0;
+    int reanudado = 0;
+    if (d->descenso_valido && (objetivo == 0 || objetivo > d->descenso_pagina)) {
+        r.pila = d->descenso_pila;
+        r.n = d->descenso_n;
+        r.cap = d->descenso_cap;
+        r.vistos = d->descenso_vistos;
+        cuenta = d->descenso_pagina;
+        d->descenso_pila = NULL;
+        d->descenso_n = d->descenso_cap = 0;
+        memset(&d->descenso_vistos, 0, sizeof d->descenso_vistos);
+        d->descenso_valido = 0;
+        d->descenso_pagina = 0;
+        reanudado = 1;
+    }
+    if (!reanudado) {
+        descenso_limpiar(d);
+        if (!recorrido_empujar(&r, d->raiz)) return NULL;
+    }
+    // Solo cuentan los object streams que decodifica esta localización: si el
+    // árbol ya estaba resuelto (por ejemplo, por arbol.h), no se paga el índice.
+    const uint64_t decod_inicio = d->objstm_decodificados;
+
+    int roto = 0;
+    while (r.n > 0) {
+        const PdfObj *nodo = r.pila[--r.n];
+        if (!nodo || pdf_tipo(nodo) != PDF_DIC) continue;  // hueco roto o null
+        int nuevo = conjunto_insertar(&r.vistos, nodo);
+        if (nuevo < 0) {
+            roto = 1;
+            break;
+        }
+        if (nuevo == 0) continue;  // ciclo o subárbol repetido
+        const PdfObj *kids = pdf_dict_get(nodo, "Kids");
+        if (kids && pdf_tipo(kids) == PDF_ARRAY) {
+            int k = pdf_array_len(kids);
+            int bien = 1;
+            for (int i = k - 1; i >= 0; i--) {
+                if (!recorrido_empujar(&r, pdf_array_get(kids, i))) {
+                    bien = 0;
+                    break;
+                }
+            }
+            if (!bien) {
+                roto = 1;
+                break;
+            }
+        } else {
+            cuenta++;
+            if (objetivo > 0 && cuenta == objetivo) {
+                encontrada = nodo;
+                break;
+            }
+            if (cuenta == INT_MAX) {
+                roto = 1;
+                break;
+            }
+        }
+        // Demasiados object streams decodificados: se indexa de una vez.
+        if (d->indice_estado == 0 &&
+            d->objstm_decodificados - decod_inicio > (uint64_t)PDF_INDICE_UMBRAL) {
+            if (indice_construir(d)) {
+                const PdfObj *p = objetivo > 0 ? indice_buscar(d, objetivo) : NULL;
+                if (d->indice_estado == 1) {
+                    recorrido_liberar(&r);
+                    if (total) *total = d->indice_n;
+                    return p;
+                }
+                // El índice se descartó al consultarlo: sigue el recorrido.
+            }
+        }
+    }
+    int completo = !roto && !encontrada && r.n == 0;
+
+    if (encontrada) {
+        if (r.n > 0 && r.n <= PDF_DESCENSO_ENTRADAS_MAX &&
+            r.vistos.capacidad <= PDF_DESCENSO_ENTRADAS_MAX) {
+            d->descenso_pila = r.pila;
+            d->descenso_n = r.n;
+            d->descenso_cap = r.cap;
+            d->descenso_vistos = r.vistos;
+            d->descenso_pagina = cuenta;
+            d->descenso_valido = 1;
+            r.pila = NULL;
+            r.n = r.cap = 0;
+            r.vistos = (Conjunto){0};
+        } else if (r.n == 0) {
+            d->paginas_total = cuenta;
+        }
+        recorrido_liberar(&r);
+    } else {
+        if (completo) d->paginas_total = cuenta;
+        recorrido_liberar(&r);
+    }
+    if (total) *total = cuenta;
+    return encontrada;
+}
+
+int pdf_paginas(const PdfDoc *d) {
+    int total = 0;
+    recorrer_paginas((PdfDoc *)d, 0, &total);
+    return total;
+}
+
+// ------------------------------------------------------------------ herencia de página
+
 // Recorre /Parent hacia arriba y se queda con la primera aparición de cada
 // atributo heredable: la más cercana manda.
 static void heredar(const PdfObj *pagina, Heredado *h) {
     memset(h, 0, sizeof *h);
     const PdfObj *nodo = pagina;
     for (size_t paso = 0; nodo && paso < PDF_ANCESTROS_MAX; paso++) {
-        if (!h->media) h->media = dict_get_util(nodo, "MediaBox");
-        if (!h->crop) h->crop = dict_get_util(nodo, "CropBox");
-        if (!h->recursos) h->recursos = dict_get_util(nodo, "Resources");
-        if (!h->hay_rotacion) {
-            const PdfObj *o = dict_get_util(nodo, "Rotate");
-            if (o) {
-                h->hay_rotacion = 1;
-                h->rotacion = normalizar_rotacion(pdf_num(o, 0));
-            }
-        }
-        if (!h->hay_userunit) {
-            const PdfObj *o = dict_get_util(nodo, "UserUnit");
-            if (o) {
-                h->hay_userunit = 1;
-                double v = pdf_num(o, 0);
-                h->userunit = (v > 0 && isfinite(v)) ? v : 1;
-            }
-        }
+        heredado_aplicar(nodo, h);
         nodo = dict_get_util(nodo, "Parent");
+        // Lo que no ha aparecido hasta aquí no puede aparecer más arriba: la
+        // primera aparición manda.
+        if (h->media && h->crop && h->recursos && h->hay_rotacion && h->hay_userunit) break;
     }
     if (!h->hay_userunit) h->userunit = 1;
+}
+
+// Herencia de la página `n` por el índice plano: si el /Parent real de la
+// página es el que se usó al calcular su estado, se toma el estado guardado en
+// vez de subir la cadena. Devuelve 0 si hay que recorrerla.
+//
+// El estado se calculó bajando por /Kids, así que se comprueba el primer
+// eslabón de /Parent. Un documento mal formado cuya cadena /Parent discrepe
+// más arriba recibiría la herencia del árbol; con el recorrido normal,
+// `heredar`, se sigue la cadena de verdad.
+static int heredar_por_indice(PdfDoc *d, int n, const PdfObj *pagina, Heredado *h) {
+    if (d->indice_estado != 1 || !d->indice_pagina_estado || n < 1 || n > d->indice_n)
+        return 0;
+    uint32_t estado = d->indice_pagina_estado[n - 1];
+    if (estado >= d->indice_n_estados) return 0;
+    uint32_t padre = d->indice_pagina_padre[n - 1];
+    if (padre == 0) return 0;
+    // /Parent crudo (sin resolver): basta comparar el número de objeto.
+    const PdfObj *p = dict_buscar_texto(pagina, "Parent");
+    if (!p || p->tipo != PDF_REF || (uint32_t)p->u.ref.num != padre) return 0;
+    memset(h, 0, sizeof *h);
+    heredado_aplicar(pagina, h);
+    heredado_unir(h, &d->indice_estados[estado]);
+    if (!h->hay_userunit) h->userunit = 1;
+    return 1;
 }
 
 struct PdfPagina {
@@ -2020,7 +2967,7 @@ PdfPagina *pdf_pagina(PdfDoc *d, int n) {
     p->doc = d;
     p->pagina = pagina;
     Heredado h;
-    heredar(pagina, &h);
+    if (!heredar_por_indice(d, n, pagina, &h)) heredar(pagina, &h);
     p->recursos = h.recursos;
     p->caja = rect_de_array(h.media, (Rect){0, 0, 612, 792});
     Rect crop = rect_de_array(h.crop, p->caja);
@@ -2174,6 +3121,8 @@ static void documento_liberar(PdfDoc *d) {
         free(e);
         e = siguiente;
     }
+    descenso_limpiar(d);
+    indice_liberar(d);
     arena_liberar(&d->arena);
     d->datos = NULL;
     d->xref = NULL;
@@ -2200,6 +3149,7 @@ AEstado pdf_abrir(const char *ruta, PdfDoc **doc) {
     if (!ruta || !doc) return A_ERR_FORMATO;
     PdfDoc *d = a_calloc(1, sizeof *d);
     if (!d) return A_ERR_MEMORIA;
+    d->paginas_total = -1;  // aún no se ha contado
     d->fd = open(ruta, O_RDONLY);
     if (d->fd < 0) {
         free(d);
@@ -2234,8 +3184,51 @@ AEstado pdf_abrir(const char *ruta, PdfDoc **doc) {
         return A_ERR_FORMATO;
     }
     d->catalogo = (PdfObj *)catalogo;
+    // No se materializa el árbol: solo el catálogo y su raíz /Pages. Se apunta
+    // el número de la raíz si es indirecta (el índice plano la marca visitada).
+    const PdfObj *pages_ref = dict_buscar_texto(catalogo, "Pages");
+    if (pages_ref && pages_ref->tipo == PDF_REF && pages_ref->u.ref.num > 0)
+        d->raiz_num = (uint32_t)pages_ref->u.ref.num;
     const PdfObj *pages = pdf_dict_get(catalogo, "Pages");
     d->raiz = pages && pdf_tipo(pages) != PDF_NULL ? (PdfObj *)pages : NULL;
     *doc = d;
     return A_OK;
 }
+
+#ifdef ANACLETO_PRUEBAS
+// Introspección para las pruebas de pdf.c. No forma parte de pdf.h: solo
+// existe en las compilaciones de prueba y las pruebas la declaran ellas mismas.
+
+// Objetos materializados (entradas no nulas de la caché de la xref).
+size_t pdf_pruebas_objetos(const PdfDoc *d) {
+    size_t n = 0;
+    if (!d) return 0;
+    for (size_t i = 0; i < d->xref_n; i++)
+        if (d->objetos[i]) n++;
+    return n;
+}
+
+int pdf_pruebas_indice(const PdfDoc *d) {
+    return d && d->indice_estado == 1;
+}
+
+// 1 si el índice guarda además la herencia efectiva por página.
+int pdf_pruebas_herencia(const PdfDoc *d) {
+    return d && d->indice_estados != NULL;
+}
+
+// Página del último descenso guardado, o -1 si no hay.
+int pdf_pruebas_descenso(const PdfDoc *d) {
+    return d && d->descenso_valido ? d->descenso_pagina : -1;
+}
+
+// Apaga el índice y la caché: obliga al recorrido normal desde la raíz.
+void pdf_pruebas_sin_indice(PdfDoc *d) {
+    if (!d) return;
+    indice_liberar(d);
+    d->indice_estado = 2;
+    d->paginas_total = -1;
+    descenso_limpiar(d);
+}
+#endif  // ANACLETO_PRUEBAS
+

@@ -3,13 +3,15 @@
 // Un main sin frameworks: devuelve 0 si todo pasa y 1 si algo falla.
 //
 // Cubre la aritmética y los operadores de pila (dup, exch, pop, copy, index y
-// roll, con j arriba y vueltas negativas), las comparaciones, if/ifelse (también
-// con la caché de registros llena), las funciones matemáticas, el paso de
-// Mandelbrot (un tramo repetido que debe compilarse como bucle) contra una
-// referencia en C con entradas deterministas y aleatorias de semilla fija,
-// programas aleatorios comparando el JIT con el intérprete, funciones inválidas
-// y los errores de pila en ejecución. Si jit_disponible() es 0 se omite todo lo
-// que necesita código nativo y se prueba solo el intérprete.
+// roll, con j arriba, vueltas negativas y la ventana de la sombra recortada),
+// las comparaciones, if/ifelse (también con la caché de registros llena), las
+// funciones matemáticas, el paso de Mandelbrot (un tramo repetido que debe
+// compilarse como bucle) contra una referencia en C con entradas deterministas
+// y aleatorias de semilla fija, el punto fijo de los conocidos en un bucle,
+// programas aleatorios comparando el JIT con el intérprete, funciones inválidas,
+// los errores del PLRM (división por cero, dominio, bitshift) y los de pila en
+// ejecución. Si jit_disponible() es 0 se omite todo lo que necesita código
+// nativo y se prueba solo el intérprete.
 //
 // Se compila junto con src/jit.c y con ANACLETO_PRUEBAS definido (expone el
 // intérprete de respaldo y jit_bucles):
@@ -194,6 +196,31 @@ static void prueba_pila(void) {
     varios("{ 1 2 3 3 5 roll }", 3, (const double[]){2, 3, 1});  // 5 % 3 = 2
 }
 
+// ------------------------------------------------------------------ roll recortado
+
+// La sombra solo sigue las 64 ranuras de arriba: con un roll de más elementos
+// la ventana se recorta y el destino debe calcularse con el desplazamiento
+// real dentro de la ventana. Con 70 1 roll la cima vuelve a ser 69; el dup y el
+// index la usan como operando, así que si el índice de ventana recortada la
+// dejara desconocida no compilaría.
+static void prueba_roll_recortado(void) {
+    char programa[1024];
+    size_t n = 0;
+    anexar(programa, sizeof programa, &n, "{ ");
+    for (int i = 1; i <= 70; i++) {
+        char numero[8];
+        snprintf(numero, sizeof numero, "%d ", i);
+        anexar(programa, sizeof programa, &n, numero);
+    }
+    anexar(programa, sizeof programa, &n, "70 1 roll dup index }");
+    varios(programa, 2, (const double[]){69, 70});
+    if (jit_disponible()) {
+        JitFunc *f = jit_compilar((const uint8_t *)programa, strlen(programa));
+        EXIGIR(f != NULL, "el roll recortado conserva los conocidos de la cima");
+        if (f) jit_libre(f);
+    }
+}
+
 // ------------------------------------------------------------------ if/ifelse
 
 static void prueba_control(void) {
@@ -359,6 +386,50 @@ static void prueba_bloque_repetido(void) {
             jit_libre(f);
         }
     }
+}
+
+// ------------------------------------------------------------------ bucle con mezcla
+//
+// El tramo repetido [a b] → [b a+1] deja la cima igual al principio y al final
+// de UNA iteración (2 → 2), pero no tras cuatro (2 → 4): la sombra no debe
+// darla por conocida y compilar un copy con ese operando.
+
+static void prueba_bucle_mezcla(void) {
+    const char *no_invariante = "{ 1 2 exch 1 add exch 1 add exch 1 add exch 1 add copy }";
+    if (jit_disponible())
+        EXIGIR(jit_compilar((const uint8_t *)no_invariante, strlen(no_invariante)) == NULL,
+               "un valor que no sobrevive al bucle no se da por conocido");
+    // Un invariante de verdad (dup pop no cambia nada) sí sobrevive al bucle.
+    control("{ 7 dup pop dup pop dup pop dup pop 0 index }", 2, (const double[]){7, 7});
+}
+
+// ------------------------------------------------------------------ errores del PLRM
+//
+// div/idiv/mod por cero, el dominio de sqrt/ln/log y bitshift fuera de rango
+// deben dar error, no inf/nan ni un recorte mudo, en los dos caminos.
+
+static void prueba_errores_plrm(void) {
+    const char *malos[] = {"{ 1 0 div }", "{ 1 0 idiv }", "{ 1 0 mod }",
+                           "{ -1 sqrt }", "{ 0 ln }",     "{ -1 log }",
+                           "{ 1 64 bitshift }", "{ 1 -64 bitshift }"};
+    for (size_t i = 0; i < sizeof malos / sizeof *malos; i++) {
+        size_t n = strlen(malos[i]);
+        double s[1] = {0};
+        EXIGIR(jit_interpretar((const uint8_t *)malos[i], n, NULL, 0, s, 1) == -1, malos[i]);
+        if (jit_disponible()) {
+            JitFunc *f = jit_compilar((const uint8_t *)malos[i], n);
+            EXIGIR(f != NULL, malos[i]);
+            if (f) {
+                EXIGIR(jit_eval(f, NULL, 0, s, 1) == -1, malos[i]);
+                jit_libre(f);
+            }
+        }
+    }
+    // Lo válido sigue valiendo.
+    una("{ 1 0.5 div }", 2.0);
+    una("{ 4 sqrt }", 2.0);
+    una("{ 1 62 bitshift }", 4503599627370496.0);  // 2^62
+    una("{ 2 -1 bitshift }", 1.0);
 }
 
 // ------------------------------------------------------------------ programas aleatorios
@@ -580,10 +651,13 @@ int main(void) {
     prueba_aritmetica();
     prueba_comparaciones();
     prueba_pila();
+    prueba_roll_recortado();
     prueba_control();
     prueba_if_cache();
     prueba_mandelbrot();
     prueba_bloque_repetido();
+    prueba_bucle_mezcla();
+    prueba_errores_plrm();
     prueba_invalidas();
     prueba_errores_pila();
     if (jit_disponible()) prueba_aleatorias();

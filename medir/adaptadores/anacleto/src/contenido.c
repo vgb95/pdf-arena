@@ -6,11 +6,12 @@
 // una pila explícita, sin recursión: el fractal llega a doce niveles y abre
 // grupos de transparencia en cada uno.
 //
-// La memoria se reparte en tres arenas de bloques: una persistente (valores,
+// La memoria se reparte en cuatro arenas de bloques: una persistente (valores,
 // nombres, cadenas y la pila de recortes), otra para el camino en curso que se
-// rebobina en cada pintado (un abismo con millones de caminos no crece) y otra
-// de recortes que se rebobina en cada Q. Así un fractal que encadena millones de
-// recortes idénticos no crece: el recorte de un Form se libera al salir de él.
+// rebobina en cada pintado (un abismo con millones de caminos no crece), otra
+// de recortes que se rebobina en cada Q y otra temporal para el contorno de los
+// recortes de texto. Así un fractal que encadena millones de recortes idénticos
+// no crece: el recorte de un Form se libera al salir de él.
 // Los nombres cortos se interman para que repetirlos no gaste memoria, y los
 // flujos de Form ya decodificados se cachean por objeto.
 
@@ -18,6 +19,8 @@
 
 #include <math.h>
 #include <string.h>
+
+#include "fuente.h"
 
 // ------------------------------------------------------------------ arena
 
@@ -650,6 +653,20 @@ static Color color_de(const Espacio *e, const double *comp, int n) {
     return c;
 }
 
+// ------------------------------------------------------------------ fuentes de texto
+//
+// El recorte de texto (Tr 4-7) necesita el contorno de los glifos y, con él,
+// una Fuente cargada. Se guarda por objeto de fuente hasta el final de la
+// ejecución, como en el dispositivo; si el recurso falta, se usa el nombre con
+// las métricas de una fuente estándar 14 (Helvetica si no se reconoce).
+
+typedef struct {
+    const PdfObj *objeto;  // NULL: la clave es `nombre`
+    char nombre[64];
+    Fuente *fuente;
+    uint8_t *datos;  // fuente incrustada: se libera tras su Fuente
+} FuenteTexto;
+
 // ------------------------------------------------------------------ estado
 
 typedef struct {
@@ -663,6 +680,9 @@ typedef struct {
     double opacidad_r, opacidad_t;
     const PdfObj *smask;
     int smask_lum;
+    // /BM vigente (NULL si nunca se fijó). Apunta a los bytes del nombre en el
+    // documento, válidos hasta pdf_cerrar.
+    const char *fusion;
     Matriz tm, tlm;
     double tam_fuente;
     char fuente[64];
@@ -697,6 +717,10 @@ typedef struct {
     Arena arena_clip;
     CacheFlujos cache;
     TablaNombres nombres;
+
+    FuenteTexto *fuentes;
+    int n_fuentes, cap_fuentes;
+    Arena arena_texto;
 
     Estado estado;
     Estado *pila_estado;
@@ -1404,23 +1428,193 @@ static void traslada_texto(Estado *e, double tx, double ty) {
     e->tm = e->tlm;
 }
 
+// ------------------------------------------------------------------ recorte de texto
+//
+// Tr 4-7 recortan con el contorno de los glifos. Se acumula en una ruta en
+// coordenadas de página (con la misma matriz de texto que el dibujo) y se
+// registra en el clip del intérprete, que q/Q guarda y restaura como el de W.
+// En Tr 5 y 7 (trazo) se usa el contorno relleno: Recorte solo lleva una regla
+// de relleno y el trazador del rasterizador no devuelve geometría, así que el
+// contorno trazado no está disponible; la diferencia cabe en medio grosor de
+// línea alrededor del contorno.
+
+static const char *codificacion_de(const PdfObj *fuente_obj) {
+    const PdfObj *enc = fuente_obj ? pdf_dict_get(fuente_obj, "Encoding") : NULL;
+    if (!enc) return NULL;
+    if (pdf_tipo(enc) == PDF_NOMBRE) return pdf_nombre(enc);
+    if (pdf_tipo(enc) == PDF_DIC) {
+        const PdfObj *base = pdf_dict_get(enc, "BaseEncoding");
+        if (base && pdf_tipo(base) == PDF_NOMBRE) return pdf_nombre(base);
+    }
+    return NULL;
+}
+
+static int codigo_unicode(const char *codificacion, int codigo) {
+    if (codificacion) {
+        int u = codificacion_a_unicode(codificacion, codigo);
+        if (u >= 0) return u;
+    }
+    return codigo;  // sin codificación conocida, el código vale como Unicode
+}
+
+// Fuente del estado de texto, cargada una sola vez por objeto (o por nombre si
+// el recurso falta). Devuelve NULL solo si no hay memoria.
+static Fuente *fuente_texto(Interprete *it, const Estado *e) {
+    const PdfObj *objeto = e->fuente_obj;
+    for (int i = 0; i < it->n_fuentes; i++) {
+        FuenteTexto *ft = &it->fuentes[i];
+        if (ft->objeto != objeto) continue;
+        if (!objeto && strcmp(ft->nombre, e->fuente) != 0) continue;
+        return ft->fuente;
+    }
+    Fuente *f = NULL;
+    uint8_t *datos = NULL;
+    if (objeto) {
+        const PdfObj *desc = pdf_dict_get(objeto, "FontDescriptor");
+        const PdfObj *ff = desc ? pdf_dict_get(desc, "FontFile2") : NULL;
+        if (!ff && desc) ff = pdf_dict_get(desc, "FontFile3");
+        if (ff) {
+            size_t n = 0;
+            datos = pdf_stream(ff, &n);
+            if (datos) f = fuente_ttf(datos, n);
+            if (!f && datos) {
+                free(datos);
+                datos = NULL;
+            }
+        }
+        if (!f) {
+            const PdfObj *base = pdf_dict_get(objeto, "BaseFont");
+            const char *nombre = base ? pdf_nombre(base) : NULL;
+            f = fuente_estandar14(nombre ? nombre : "Helvetica");
+        }
+    } else {
+        f = fuente_estandar14(e->fuente[0] ? e->fuente : "Helvetica");
+    }
+    if (!f) return NULL;
+    if (it->n_fuentes == it->cap_fuentes) {
+        int ncap = it->cap_fuentes ? it->cap_fuentes * 2 : 4;
+        FuenteTexto *nf = (FuenteTexto *)a_realloc(it->fuentes, (size_t)ncap * sizeof *nf);
+        if (!nf) {
+            fuente_libre(f);
+            free(datos);
+            return NULL;
+        }
+        it->fuentes = nf;
+        it->cap_fuentes = ncap;
+    }
+    FuenteTexto *ft = &it->fuentes[it->n_fuentes++];
+    memset(ft, 0, sizeof *ft);
+    ft->objeto = objeto;
+    if (!objeto) copia_nombre(ft->nombre, sizeof ft->nombre, e->fuente);
+    ft->fuente = f;
+    ft->datos = datos;
+    return f;
+}
+
+static void suelta_fuentes_texto(Interprete *it) {
+    for (int i = 0; i < it->n_fuentes; i++) {
+        fuente_libre(it->fuentes[i].fuente);
+        free(it->fuentes[i].datos);
+    }
+    free(it->fuentes);
+    it->fuentes = NULL;
+    it->n_fuentes = it->cap_fuentes = 0;
+}
+
+static Segmento *contorno_reserva(Interprete *it, RutaContenido *r) {
+    if (r->n < r->cap) return &r->seg[r->n];
+    size_t ncap = r->cap ? r->cap * 2 : 64;
+    Segmento *nuevo = (Segmento *)arena_toma(&it->arena_texto, ncap * sizeof(Segmento));
+    if (!nuevo) {
+        it->error = A_ERR_MEMORIA;
+        return NULL;
+    }
+    if (r->n) memcpy(nuevo, r->seg, r->n * sizeof(Segmento));
+    r->seg = nuevo;
+    r->cap = ncap;
+    return &r->seg[r->n];
+}
+
+static void contorno_anade(Interprete *it, RutaContenido *r, SegTipo tipo, Punto p0,
+                           Punto p1, Punto p2) {
+    Segmento *s = contorno_reserva(it, r);
+    if (!s) return;
+    s->tipo = tipo;
+    s->p0 = p0;
+    s->p1 = p1;
+    s->p2 = p2;
+    r->n++;
+    r->caja = rect_union(r->caja, (Rect){p0.x, p0.y, p0.x, p0.y});
+    r->caja = rect_union(r->caja, (Rect){p1.x, p1.y, p1.x, p1.y});
+    r->caja = rect_union(r->caja, (Rect){p2.x, p2.y, p2.x, p2.y});
+}
+
+// Acumula en `r` los contornos de los glifos de la cadena, ya en espacio de
+// página: `m` es la matriz de texto (em -> página) y el avance de cada glifo se
+// aplica antes que ella, como al dibujar.
+static void contorno_glifos(Interprete *it, Fuente *f, const uint8_t *s, size_t n,
+                            int compuesta, const char *codificacion, Matriz m,
+                            RutaContenido *r) {
+    double avance = 0;
+    Punto inicio = {0, 0};
+    for (size_t i = 0; i < n && it->error == A_OK;) {
+        int codigo, paso;
+        if (compuesta && i + 1 < n) {
+            codigo = ((int)s[i] << 8) | (int)s[i + 1];
+            paso = 2;
+        } else {
+            codigo = s[i];
+            paso = 1;
+        }
+        int unicode = codigo_unicode(codificacion, codigo);
+        RutaGlifo g;
+        int res = fuente_glifo(f, unicode, &g, NULL);
+        if (res > 0) {
+            Matriz gm = matriz_mul((Matriz){1, 0, 0, 1, avance, 0}, m);
+            for (size_t k = 0; k < g.n; k++) {
+                const GlifoSegmento *gs = &g.segmentos[k];
+                if (gs->tipo == GLIFO_MOVER) {
+                    inicio = matriz_aplica(gm, gs->destino);
+                    contorno_anade(it, r, SEG_MOVER, inicio, inicio, inicio);
+                } else if (gs->tipo == GLIFO_LINEA) {
+                    Punto p = matriz_aplica(gm, gs->destino);
+                    contorno_anade(it, r, SEG_LINEA, p, p, p);
+                } else if (gs->tipo == GLIFO_CURVA) {
+                    Punto c1 = matriz_aplica(gm, gs->c1);
+                    Punto c2 = matriz_aplica(gm, gs->c2);
+                    Punto p = matriz_aplica(gm, gs->destino);
+                    contorno_anade(it, r, SEG_CURVA, c1, c2, p);
+                } else {
+                    contorno_anade(it, r, SEG_CERRAR, inicio, inicio, inicio);
+                }
+                if (it->error != A_OK) break;
+            }
+        } else if (res < 0) {
+            it->error = A_ERR_MEMORIA;
+        }
+        glifo_libre(&g);
+        avance += fuente_avance(f, unicode);
+        i += (size_t)paso;
+    }
+}
+
 static void mostrar(Interprete *it, const unsigned char *s, size_t n) {
-    // Los modos de recorte de texto (Tr 4 a 7) se avisan al dispositivo con el
-    // modo, pero no se acumulan en el clip del intérprete.
     Estado *e = &it->estado;
     if (n == 0) return;
+    Matriz esc = {e->tam_fuente * e->escala_h, 0, 0, e->tam_fuente, 0, e->subida};
+    // Trm = Tfs · Tm · CTM, en ese orden: el escalado de la fuente se aplica
+    // al glifo primero, luego la matriz de texto y por último la CTM.
+    // (matriz_mul compone como el producto de filas: el primer operando se
+    // aplica antes que el segundo.)
+    Matriz matriz = matriz_mul(matriz_mul(esc, e->tm), e->ctm);
+    int compuesta = fuente_type0(e->fuente_obj);
     if (it->disp->texto) {
         Texto t;
         memset(&t, 0, sizeof t);
         t.fuente = e->fuente;
         t.fuente_obj = e->fuente_obj;
         t.tamano = e->tam_fuente;
-        Matriz esc = {e->tam_fuente * e->escala_h, 0, 0, e->tam_fuente, 0, e->subida};
-        // Trm = Tfs · Tm · CTM, en ese orden: el escalado de la fuente se aplica
-        // al glifo primero, luego la matriz de texto y por último la CTM.
-        // (matriz_mul compone como el producto de filas: el primer operando se
-        // aplica antes que el segundo.)
-        t.matriz = matriz_mul(matriz_mul(esc, e->tm), e->ctm);
+        t.matriz = matriz;
         t.cadena = s;
         t.n = n;
         t.color = e->relleno;
@@ -1428,9 +1622,30 @@ static void mostrar(Interprete *it, const unsigned char *s, size_t n) {
         Clip clip = clip_actual(it);
         it->disp->texto(it->ctx, &t, &clip);
     }
+    // Tr 4-7: el texto también recorta. Se registra en el clip del intérprete
+    // (no en el estado del dispositivo) para que q/Q lo restaure como el de W.
+    if (e->modo_render >= 4) {
+        Fuente *f = fuente_texto(it, e);
+        if (!f) {
+            it->error = A_ERR_MEMORIA;
+        } else {
+            MarcaArena marca = arena_marca(&it->arena_texto);
+            RutaContenido ruta;
+            memset(&ruta, 0, sizeof ruta);
+            ruta.caja = rect_vacio();
+            contorno_glifos(it, f, s, n, compuesta, codificacion_de(e->fuente_obj),
+                            matriz, &ruta);
+            if (ruta.n > 0) {
+                clip_apunta(it, &ruta, REGLA_NO_CERO);
+                if (it->disp->recortar)
+                    it->disp->recortar(it->ctx, &ruta, REGLA_NO_CERO);
+            }
+            arena_rebobina(&it->arena_texto, marca);
+        }
+    }
     double em = 0;
     int codigos = 0, espacios = 0;
-    if (fuente_type0(e->fuente_obj)) {
+    if (compuesta) {
         size_t i = 0;
         while (i + 1 < n) {
             unsigned c = ((unsigned)s[i] << 8) | (unsigned)s[i + 1];
@@ -1506,10 +1721,32 @@ static void reconciliar_mascara(Interprete *it) {
         memset(&g, 0, sizeof g);
         g.mascara = deseada;
         g.mascara_luminancia = it->estado.smask_lum;
-        g.fusion = "Normal";
+        g.fusion = it->estado.fusion ? it->estado.fusion : "Normal";
+        // El alfa no estriado (/ca) es el que usan rellenos y sombreados; el
+        // estriado (/CA) sigue viajando en cada operación de trazo.
+        g.alfa = it->estado.opacidad_r;
         g.caja = it->caja_clip;
         it->disp->grupo_inicio(it->ctx, &g);
     }
+}
+
+// Un sombreado suelto no pasa por reconciliar_mascara (no hay /SMask que abra
+// grupo), pero el /BM y el /ca del ExtGState solo llegan al dispositivo por
+// grupo_inicio. Si no hay grupo abierto y el estado pinta distinto de lo
+// normal, se abre uno alrededor del sombreado. Devuelve si lo abrió.
+static int abre_grupo_sombreado(Interprete *it) {
+    if (it->mascara_actual) return 0;
+    if (!it->disp->grupo_inicio || !it->disp->grupo_fin) return 0;
+    const char *fusion = it->estado.fusion;
+    int distinta = fusion && strcmp(fusion, "Normal") != 0;
+    if (!distinta && it->estado.opacidad_r >= 1) return 0;
+    Grupo g;
+    memset(&g, 0, sizeof g);
+    g.fusion = fusion ? fusion : "Normal";
+    g.alfa = it->estado.opacidad_r;
+    g.caja = it->caja_clip;
+    it->disp->grupo_inicio(it->ctx, &g);
+    return 1;
 }
 
 static void aplica_extgstate(Interprete *it, const PdfObj *eg) {
@@ -1543,14 +1780,21 @@ static void aplica_extgstate(Interprete *it, const PdfObj *eg) {
     o = dget(it, eg, "SMask");
     if (o && pdf_tipo(o) == PDF_DICT) {
         // La máscara abre y cierra un grupo propio (ver reconciliar_mascara).
-        // El /BM del ExtGState no viaja en las operaciones sueltas: los modos
-        // de fusión llegan al dispositivo en grupo_inicio.
+        // El /BM y el /ca del ExtGState llegan al dispositivo en grupo_inicio.
         e->smask = o;
         const char *s = nombre_de(dget(it, o, "S"));
         e->smask_lum = !s || strcmp(s, "Alpha") != 0;
     } else if (o && pdf_tipo(o) == PDF_NOMBRE) {
         e->smask = NULL;
         e->smask_lum = 0;
+    }
+    o = dget(it, eg, "BM");
+    if (o) {
+        // /BM puede ser un nombre o un array de nombres: vale el primero (los
+        // demás son alternativas para modos que el lector no soporte).
+        const PdfObj *bm = pdf_tipo(o) == PDF_ARRAY ? pdf_array_get(o, 0) : o;
+        const char *nombre = nombre_de(bm);
+        if (nombre) e->fusion = nombre;
     }
     o = dget(it, eg, "Font");
     if (o && pdf_tipo(o) == PDF_ARRAY && pdf_array_len(o) >= 2) {
@@ -1735,6 +1979,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             memset(&gr, 0, sizeof gr);
             const char *bm = nombre_de(dget(it, g, "BM"));
             gr.fusion = bm ? bm : "Normal";
+            gr.alfa = it->estado.opacidad_r;
             gr.aislado = bool_de(dget(it, g, "I"), 0);
             gr.knockout = bool_de(dget(it, g, "K"), 0);
             gr.mascara = NULL;  // la máscara suave se entrega como grupo propio
@@ -2211,11 +2456,13 @@ static void ejecuta(Interprete *it, const Token *t) {
             if (v && v->tipo == V_NOMBRE && it->disp->sombreado) {
                 const PdfObj *s = recurso(it, "Shading", (const char *)v->u.texto.p);
                 if (s) {
+                    int grupo = abre_grupo_sombreado(it);
                     Sombreado so;
                     so.objeto = s;
                     so.matriz = e->ctm;
                     Clip clip = clip_actual(it);
                     it->disp->sombreado(it->ctx, &so, &clip);
+                    if (grupo) it->disp->grupo_fin(it->ctx);
                 }
             }
             it->n_pila--;
@@ -2357,6 +2604,8 @@ static void termina(Interprete *it) {
     }
     free(it->nombres.tabla);
     it->nombres.tabla = NULL;
+    suelta_fuentes_texto(it);
+    arena_suelta(&it->arena_texto);
     arena_suelta(&it->arena_clip);
     arena_suelta(&it->arena_camino);
     arena_suelta(&it->arena);

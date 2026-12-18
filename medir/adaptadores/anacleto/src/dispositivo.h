@@ -17,6 +17,9 @@
 //   - una reserva de lienzos de grupo reutilizables con la zona sucia de cada
 //     uno: el fractal abre 12 M de grupos y no se puede asignar ni limpiar una
 //     página entera por grupo;
+//   - una caché de texturas de grupos repetidos: si el mismo grupo vuelve a
+//     pedirse con un tamaño igual o menor, se compone la textura guardada en
+//     vez de reinterpretar su contenido (ver la sección de texturas);
 //   - una arena de guiones: al fijar un guion se copia y no se libera hasta
 //     destruir el dispositivo, así q/Q son copias de valores.
 //
@@ -84,5 +87,11 @@ void dispositivo_modo_render(Dispositivo *d, int modo);
 // relleno es un patrón (la vtable solo lleva colores).
 void dispositivo_rellenar_patron(Dispositivo *d, const Ruta *r, int regla,
                                 const Patron *p, Matriz m);
+
+#ifdef ANACLETO_PRUEBAS
+// Veces que un grupo reutilizó una textura cacheada en vez de reinterpretar su
+// contenido. Sirve para comprobar con un Form repetido que la caché funciona.
+unsigned long dispositivo_texturas_reutilizadas(const Dispositivo *d);
+#endif
 
 #endif  // ANACLETO_DISPOSITIVO_H

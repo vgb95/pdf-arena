@@ -1,14 +1,27 @@
-"""Arnés de dibujo de Anacleto: compara sus páginas con las de un lector de referencia.
+"""Arnés de dibujo de Anacleto: compara sus páginas con una referencia.
 
     python3 medir/test_anacleto.py                          # usa las variantes que ya haya en out/
     python3 medir/test_anacleto.py --generar                 # las genera antes con generar.py (en CI)
     python3 medir/test_anacleto.py --pdfs fractal,babel --lado 600
+    python3 medir/test_anacleto.py --referencia calculada   # solo las respuestas de referencia.py
 
-Cada monstruo se genera en pequeño con --sufijo .peq y se dibuja con los dos lectores de
---lectores: el primero es la referencia y el segundo el que se compara. Las páginas se
-comparan con comparar_ppm.py, el mismo comparador de las pruebas de CI (se carga por ruta
-porque no es un paquete): diferencia media por canal, tolerancia propia de cada prueba
-(--tolerancia) y detección de páginas en blanco.
+Cada monstruo se genera en pequeño con --sufijo .peq y Anacleto dibuja sus páginas. Cada
+página se compara con una referencia, elegida con --referencia:
+
+- auto (por defecto): la respuesta calculada por medir/referencia.py
+  (out/medidas/referencia_<monstruo>_p<N>.ppm) si existe y se puede comparar (mismo tamaño
+  que el dibujo), y si no el PPM del lector de referencia (el primero de --lectores).
+- lector: siempre el lector de referencia.
+- calculada: siempre la calculada; las páginas sin ella se saltan.
+
+referencia.py calcula con los parámetros por defecto de los monstruos y a 1000 px, así que
+con las variantes pequeñas del arnés la calculada no suele encajar: auto solo la usa si el
+PPM calculado mide lo mismo que el dibujo (si no, sigue con el lector). Cuando se usa la
+calculada, el lector de referencia no se dibuja.
+
+Las páginas se comparan con comparar_ppm.py, el mismo comparador de las pruebas de CI (se
+carga por ruta porque no es un paquete): diferencia media por canal, tolerancia propia de
+cada prueba (--tolerancia) y detección de páginas en blanco.
 
 Sin --generar no se crea ningún PDF: las variantes que falten se saltan con aviso. Con
 --generar se generan en out/ (en CI se pasa porque out/ no existe). Si faltan binarios,
@@ -31,6 +44,8 @@ import tempfile
 
 RAIZ = Path(__file__).resolve().parent.parent
 OUT = RAIZ / 'out'
+LOGS = OUT / 'logs'
+MEDIDAS = OUT / 'medidas'
 BIN = RAIZ / 'lectores' / 'bin'
 GENERAR = RAIZ / 'generar.py'
 COMPARADOR = RAIZ / 'medir' / 'adaptadores' / 'anacleto' / 'pruebas' / 'comparar_ppm.py'
@@ -91,20 +106,88 @@ def texto_proceso(r):
     return motivo
 
 
-def dibujar(binario, pdf, lado, prefijo, paginas, limite):
+def ruta_log(lector, monstruo, n):
+    """Log de una página: out/logs/<lector>_<monstruo>_p<N>.log."""
+    return LOGS / f'{lector}_{monstruo}_p{n}.log'
+
+
+def texto_ruta(ruta):
+    """Ruta para el resumen: relativa a la raíz del repositorio cuando se puede."""
+    try:
+        return str(ruta.relative_to(RAIZ))
+    except ValueError:
+        return str(ruta)
+
+
+def ruta_calculada(nombre, n):
+    """PPM de la respuesta correcta de medir/referencia.py para esa página, si está."""
+    return MEDIDAS / f'referencia_{nombre}_p{n}.ppm'
+
+
+def tamano_ppm(ruta):
+    """(ancho, alto) de un PPM legible, o None si no se puede leer."""
+    try:
+        ancho, alto, _ = comparar_ppm.leer_ppm(ruta)
+    except comparar_ppm.ErrorPPM:
+        return None
+    return ancho, alto
+
+
+def comparable(ruta_ref, dibujo):
+    """Cierto si la referencia calculada se puede comparar con el dibujo de Anacleto.
+
+    referencia.py calcula con los parámetros por defecto de cada monstruo y a 1000 px;
+    el arnés dibuja variantes pequeñas con --lado. Si los tamaños no coinciden,
+    comparar_ppm los rechaza, así que en auto se prefiere el lector de referencia.
+    Sin dibujo (o ilegible) no hay tamaño que exigir: vale la calculada.
+    """
+    tam_ref = tamano_ppm(ruta_ref)
+    if tam_ref is None:
+        return False
+    tam_mio = tamano_ppm(dibujo)
+    return tam_mio is None or tam_ref == tam_mio
+
+
+def escribir_log(ruta, codigo, stdout, stderr):
+    """Vuelca la salida completa de una invocación; la primera línea es el código de salida."""
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    with open(ruta, 'w', encoding='utf-8', errors='replace') as f:
+        f.write(f'código de salida: {codigo}\n')
+        for titulo, texto in (('stdout', stdout), ('stderr', stderr)):
+            if isinstance(texto, bytes):
+                texto = texto.decode('utf-8', 'replace')
+            texto = texto or ''
+            f.write(f'== {titulo} ==\n')
+            f.write(texto)
+            if texto and not texto.endswith('\n'):
+                f.write('\n')
+
+
+def dibujar(binario, pdf, lado, prefijo, paginas, limite, lector, monstruo):
     """Dibuja `paginas` con un adaptador. Devuelve {número: ruta del PPM o texto del error}.
 
+    La salida completa (stdout y stderr) de la invocación queda en
+    out/logs/<lector>_<monstruo>_p<N>.log, con el código de salida en la primera línea:
+    así no se pierde el informe de ASan/UBSan. Si la invocación dibuja varias páginas,
+    la misma salida queda en el log de cada una.
+
     Un PPM ya escrito se conserva aunque el proceso muera después (por ejemplo, en otra
-    página): esa página llegó a dibujarse y se puede comparar. El motivo de una salida
-    anormal lleva el código y el texto del proceso.
+    página): esa página llegó a dibujarse y se puede comparar.
     """
     for n in paginas:
         Path(f'{prefijo}_p{n}.ppm').unlink(missing_ok=True)
+        ruta_log(lector, monstruo, n).unlink(missing_ok=True)
     orden = [str(binario), str(pdf), str(lado), str(prefijo), *map(str, paginas)]
     try:
         r = subprocess.run(orden, capture_output=True, text=True, timeout=limite)
-    except subprocess.TimeoutExpired:
-        return {n: f'no terminó en {limite:g} s' for n in paginas}
+    except subprocess.TimeoutExpired as e:
+        salida = {}
+        for n in paginas:
+            log = ruta_log(lector, monstruo, n)
+            escribir_log(log, f'desconocido (no terminó en {limite:g} s)',
+                         e.stdout, e.stderr)
+            salida[n] = f'no terminó en {limite:g} s (log: {texto_ruta(log)})'
+        return salida
     eventos = {}
     for linea in r.stdout.splitlines():
         try:
@@ -117,6 +200,8 @@ def dibujar(binario, pdf, lado, prefijo, paginas, limite):
     for n in paginas:
         evento = eventos.get(n, {})
         ruta = Path(f'{prefijo}_p{n}.ppm')
+        log = ruta_log(lector, monstruo, n)
+        escribir_log(log, r.returncode, r.stdout, r.stderr)
         partes = []
         if 'error' in evento:
             partes.append(f"error del adaptador: {evento['error']}")
@@ -124,11 +209,12 @@ def dibujar(binario, pdf, lado, prefijo, paginas, limite):
         if r.returncode != 0 and (partes or not ruta.exists()):
             partes.append(texto_proceso(r))
         if partes:
-            salida[n] = '; '.join(partes)
+            motivo = '; '.join(partes)
+            salida[n] = f'{motivo} (log: {texto_ruta(log)})'
         elif ruta.exists():
             salida[n] = ruta
         else:
-            salida[n] = 'no escribió el PPM'
+            salida[n] = f'no escribió el PPM (log: {texto_ruta(log)})'
     return salida
 
 
@@ -217,6 +303,11 @@ def main(argv=None):
                     help='lectores separados por comas (nombres de lectores/bin): el primero '
                          'es la referencia y el segundo el que se compara '
                          '(por defecto mupdf,anacleto)')
+    ap.add_argument('--referencia', choices=('auto', 'lector', 'calculada'), default='auto',
+                    help='referencia de cada página: auto (por defecto) usa la calculada por '
+                         'medir/referencia.py si existe y se puede comparar, y si no el lector; '
+                         'lector fuerza el lector; calculada fuerza out/medidas/referencia_*.ppm '
+                         '(las páginas sin ella se saltan)')
     ap.add_argument('--lado', type=int, default=300, help='lado mayor en píxeles (por defecto 300)')
     ap.add_argument('--limite', type=float, default=180.0, help='segundos por dibujo (por defecto 180)')
     ap.add_argument('--tolerancia', action='append', default=[], metavar='MONSTRUO=VALOR',
@@ -242,7 +333,9 @@ def main(argv=None):
         except ValueError:
             ap.error(f'tolerancia no numérica: {cambio!r}')
 
-    binarios = {nombre: BIN / nombre for nombre in (nombre_ref, nombre_mia)}
+    # En calculada nunca se dibuja el lector de referencia: solo hace falta Anacleto.
+    necesarios = (nombre_mia,) if args.referencia == 'calculada' else (nombre_ref, nombre_mia)
+    binarios = {nombre: BIN / nombre for nombre in necesarios}
     faltan = [str(ruta) for ruta in binarios.values() if not ruta.exists()]
     if faltan:
         print(f'Anacleto: faltan binarios ({", ".join(faltan)}); no hay nada que comparar.')
@@ -264,15 +357,49 @@ def main(argv=None):
                 continue
         with tempfile.TemporaryDirectory(prefix=f'anacleto_{nombre}_') as tmp:
             tmp = Path(tmp)
-            referencia = dibujar(binarios[nombre_ref], pdf, args.lado,
-                                 tmp / nombre_ref, caso['paginas'], args.limite)
             dibujo = dibujar(binarios[nombre_mia], pdf, args.lado,
-                             tmp / nombre_mia, caso['paginas'], args.limite)
+                             tmp / nombre_mia, caso['paginas'], args.limite,
+                             nombre_mia, nombre)
+            # Referencia de cada página: la calculada si vale, o el lector. Al lector solo
+            # se le piden las páginas que no tienen una calculada utilizable.
+            calculadas = {}
+            pendientes = []
             for n in caso['paginas']:
-                estado, texto = comparar_pagina(referencia[n], dibujo[n],
+                ruta = ruta_calculada(nombre, n)
+                if args.referencia == 'lector':
+                    pendientes.append(n)
+                elif not ruta.exists():
+                    if args.referencia == 'calculada':
+                        calculadas[n] = None
+                    else:
+                        pendientes.append(n)
+                elif args.referencia == 'calculada' or comparable(ruta, dibujo[n]):
+                    calculadas[n] = ruta
+                else:
+                    print(f'{nombre} p{n}: {texto_ruta(ruta)} no se puede comparar con el '
+                          f'dibujo; se usa {nombre_ref}')
+                    pendientes.append(n)
+            referencia = dibujar(binarios[nombre_ref], pdf, args.lado,
+                                 tmp / nombre_ref, pendientes, args.limite,
+                                 nombre_ref, nombre) if pendientes else {}
+            for n in caso['paginas']:
+                if n in calculadas:
+                    if calculadas[n] is None:
+                        print(f'{nombre} p{n}: {SKIP:<5} no existe '
+                              f'{texto_ruta(ruta_calculada(nombre, n))}')
+                        saltadas += 1
+                        continue
+                    ruta_ref = calculadas[n]
+                    etiqueta = 'referencia calculada'
+                    marca = '[referencia calculada] '
+                else:
+                    ruta_ref = referencia[n]
+                    etiqueta = nombre_ref
+                    marca = ''
+                estado, texto = comparar_pagina(ruta_ref, dibujo[n],
                                                 tolerancias[nombre],
-                                                nombre_ref, nombre_mia)
-                print(f'{nombre} p{n}: {estado:<5} {texto}')
+                                                etiqueta, nombre_mia)
+                print(f'{nombre} p{n}: {estado:<5} {marca}{texto}')
                 if estado == OK:
                     comparaciones_ok += 1
                 elif estado == FALLO:

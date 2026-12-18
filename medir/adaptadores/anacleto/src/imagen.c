@@ -1021,6 +1021,18 @@ static int decodifica_identidad(const FuenteImagen *f) {
     return 1;
 }
 
+// ¿La muestra cae en todos los rangos de la clave de color (/Mask array)? Se
+// compara con el valor crudo de cada componente, antes de /Decode.
+static int clave_apaga(const FuenteImagen *f, const unsigned *v, int n) {
+    if (!f->clave_color) return 0;
+    for (int k = 0; k < n; k++) {
+        double lo = f->clave_color[2 * k];
+        double hi = f->clave_color[2 * k + 1];
+        if ((double)v[k] < lo || (double)v[k] > hi) return 0;
+    }
+    return 1;
+}
+
 // Convierte una fila de muestras empaquetadas a RGB y, si hace falta, alfa.
 // paleta_rgb son las entradas de Indexed ya convertidas.
 static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho,
@@ -1028,7 +1040,7 @@ static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho
                        const uint8_t (*paleta_rgb)[3]) {
     // Ruta rápida: muestras RGB de 8 bits que ya son el color final.
     if (rgb && !f->mascara && !f->indexed && f->bpc == 8 && f->componentes == 3 &&
-        f->espacio == IM_ESPACIO_RGB && decodifica_identidad(f)) {
+        f->espacio == IM_ESPACIO_RGB && decodifica_identidad(f) && !f->clave_color) {
         memcpy(rgb, fila, (size_t)ancho * 3);
         if (alfa) memset(alfa, 255, (size_t)ancho);
         return;
@@ -1080,16 +1092,23 @@ static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho
                 rgb[3 * x + 1] = paleta_rgb[idx][1];
                 rgb[3 * x + 2] = paleta_rgb[idx][2];
             }
-            if (alfa) alfa[x] = 255;
+            if (alfa) alfa[x] = clave_apaga(f, &v, 1) ? 0 : 255;
             continue;
         }
         double c[4] = {0.0, 0.0, 0.0, 0.0};
+        unsigned crudo[4] = {0, 0, 0, 0};
         if (con_lut) {
-            for (int k = 0; k < n; k++) c[k] = lut[k][fila[x * n + k]];
+            for (int k = 0; k < n; k++) {
+                crudo[k] = fila[x * n + k];
+                c[k] = lut[k][crudo[k]];
+            }
         } else {
-            for (int k = 0; k < n; k++)
-                c[k] = decodificar(f, k, muestra_bits(fila, x * n + k, f->bpc), f->bpc);
+            for (int k = 0; k < n; k++) {
+                crudo[k] = muestra_bits(fila, x * n + k, f->bpc);
+                c[k] = decodificar(f, k, crudo[k], f->bpc);
+            }
         }
+        int apagado = clave_apaga(f, crudo, n);
         if (como_alfa) {
             uint8_t v = canal(c[0]);
             if (rgb) {
@@ -1097,11 +1116,11 @@ static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho
                 rgb[3 * x + 1] = v;
                 rgb[3 * x + 2] = v;
             }
-            if (alfa) alfa[x] = v;
+            if (alfa) alfa[x] = apagado ? 0 : v;
             continue;
         }
         if (rgb) a_rgb(f->espacio, c, rgb + 3 * x);
-        if (alfa) alfa[x] = 255;
+        if (alfa) alfa[x] = apagado ? 0 : 255;
     }
 }
 
@@ -1130,6 +1149,11 @@ static AEstado fuente_validar(const FuenteImagen *f) {
     if (f->decodifica) {
         int nc = f->indexed || f->mascara ? 1 : (f->componentes > 0 ? f->componentes : 1);
         if (f->n_decodifica != 2 * nc) return A_ERR_FORMATO;
+    }
+    // /Mask de clave de color: dos valores por componente del flujo.
+    if (f->clave_color) {
+        int nc = f->indexed || f->mascara ? 1 : (f->componentes > 0 ? f->componentes : 1);
+        if (f->n_clave_color != 2 * nc) return A_ERR_FORMATO;
     }
     if (f->n_filtros < 0 || f->n_filtros > 4) return A_ERR_FORMATO;
     if (!f->datos && f->n_datos) return A_ERR_FORMATO;
@@ -1333,10 +1357,11 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
 
     AEstado res = A_ERR_MEMORIA;
     int con_alfa = alfa != NULL;
-    // Formato común (RGB de 8 bits, sin máscara, índice ni /Decode efectivo):
-    // las muestras se suman tal cual, sin materializar una fila RGB intermedia.
+    // Formato común (RGB de 8 bits, sin máscara, índice, /Decode efectivo ni
+    // clave de color): las muestras se suman tal cual, sin materializar una
+    // fila RGB intermedia.
     int comun = !f->mascara && !f->indexed && f->bpc == 8 && decodifica_identidad(f) &&
-                f->componentes == 3 && f->espacio == IM_ESPACIO_RGB;
+                f->componentes == 3 && f->espacio == IM_ESPACIO_RGB && !f->clave_color;
     uint8_t *fila_rgb = NULL;
     uint8_t *fila_alfa = NULL;
     if (!comun) {
@@ -1463,6 +1488,11 @@ fin:
     return res;
 }
 
+// alfa *= m / 255, redondeado, para cada píxel.
+static void multiplicar_alfa(uint8_t *alfa, const uint8_t *m, size_t n) {
+    for (size_t i = 0; i < n; i++) alfa[i] = (uint8_t)((alfa[i] * m[i] + 127) / 255);
+}
+
 AEstado imagen_decodificar_con(const FuenteImagen *f, int ancho, int alto,
                                ImagenReducida *salida, CuentaImagen *cuenta) {
     if (!salida) return A_ERR_FORMATO;
@@ -1480,7 +1510,7 @@ AEstado imagen_decodificar_con(const FuenteImagen *f, int ancho, int alto,
     uint8_t *rgb = a_malloc(npix * 3);
     uint8_t *alfa = NULL;
     if (!rgb) return A_ERR_MEMORIA;
-    if (f->smask || f->mascara) {
+    if (f->smask || f->mascara || f->mascara_dura || f->clave_color) {
         alfa = a_malloc(npix);
         if (!alfa) {
             free(rgb);
@@ -1494,21 +1524,36 @@ AEstado imagen_decodificar_con(const FuenteImagen *f, int ancho, int alto,
         e = reducir_fuente(f->smask, ancho, alto, NULL, alfa, 1, NULL);
         if (e != A_OK) goto fin;
     }
-    if (f->mascara) {
+    if (f->mascara || f->clave_color) {
         uint8_t *propia = a_malloc(npix);
         if (!propia) {
             e = A_ERR_MEMORIA;
             goto fin;
         }
         e = reducir_fuente(f, ancho, alto, rgb, propia, 0, &c);
-        if (e == A_OK) {
-            for (size_t i = 0; i < npix; i++)
-                alfa[i] = (uint8_t)((alfa[i] * propia[i] + 127) / 255);
-        }
+        if (e == A_OK) multiplicar_alfa(alfa, propia, npix);
         free(propia);
         if (e != A_OK) goto fin;
     } else {
         e = reducir_fuente(f, ancho, alto, rgb, NULL, 0, &c);
+        if (e != A_OK) goto fin;
+    }
+    if (f->mascara_dura) {
+        uint8_t *propia = a_malloc(npix);
+        if (!propia) {
+            e = A_ERR_MEMORIA;
+            goto fin;
+        }
+        // Si la /Mask declara menos tamaño que la imagen, lo que no cubre se
+        // queda visible (la máscara no apaga nada).
+        memset(propia, 255, npix);
+        // La /Mask se lee como cobertura (su muestra es el alfa, con su
+        // /Decode), no como esténcil de color.
+        FuenteImagen md = *f->mascara_dura;
+        md.mascara = 0;
+        e = reducir_fuente(&md, ancho, alto, NULL, propia, 1, NULL);
+        if (e == A_OK) multiplicar_alfa(alfa, propia, npix);
+        free(propia);
         if (e != A_OK) goto fin;
     }
 
@@ -1544,13 +1589,20 @@ void imagen_reducida_liberar(ImagenReducida *im) {
 // ================================================================
 
 static int matriz_inversa(Matriz m, Matriz *inv) {
-    double det = m.a * m.d - m.b * m.c;
+    // El umbral decide si la matriz es singular, no la escala del dibujo: se
+    // normaliza por el elemento mayor de la parte lineal antes de calcular el
+    // determinante. Así una imagen legítima de 1e-7 pt de lado (determinante
+    // 1e-14) no se descarta, y una de verdad singular (det relativo ~0) sí.
+    double escala = fmax(fmax(fabs(m.a), fabs(m.b)), fmax(fabs(m.c), fabs(m.d)));
+    if (!(escala > 0) || !isfinite(escala)) return 0;
+    double a = m.a / escala, b = m.b / escala, c = m.c / escala, d = m.d / escala;
+    double det = a * d - b * c;
     if (!(fabs(det) > 1e-12)) return 0;
     double id = 1.0 / det;
-    inv->a = m.d * id;
-    inv->b = -m.b * id;
-    inv->c = -m.c * id;
-    inv->d = m.a * id;
+    inv->a = d * id / escala;
+    inv->b = -b * id / escala;
+    inv->c = -c * id / escala;
+    inv->d = a * id / escala;
     inv->e = -(inv->a * m.e + inv->c * m.f);
     inv->f = -(inv->b * m.e + inv->d * m.f);
     return 1;
@@ -1715,13 +1767,17 @@ AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, R
 #define IMAGEN_MAX_REDUCIDA 4096
 
 // El puente no tiene destructor: los búferes que entrega pdf_stream (f->datos y
-// el de cada /SMask) son de quien llama (ver puente_imagen.c). Los /SMask viven
-// en ranuras del hilo que se pisan en la siguiente llamada, así que se liberan
-// aquí mismo, al terminar de dibujar.
+// el de cada /SMask o /Mask de imagen) son de quien llama (ver
+// puente_imagen.c). Las máscaras viven en ranuras del hilo que se pisan en la
+// siguiente llamada, así que se liberan aquí mismo, al terminar de dibujar.
 static void fuente_liberar(FuenteImagen *f) {
     for (const FuenteImagen *s = f; s; s = s->smask) free((void *)s->datos);
+    for (const FuenteImagen *s = f->mascara_dura; s; s = s->smask) free((void *)s->datos);
     f->datos = NULL;
     f->smask = NULL;
+    f->mascara_dura = NULL;
+    f->clave_color = NULL;
+    f->n_clave_color = 0;
 }
 
 AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect clip) {

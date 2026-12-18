@@ -415,6 +415,16 @@ static void vertice4(FlujoBits *f, int flag, int x, int y, int r, int g, int b) 
     flujo_bits(f, (unsigned)b, 8);
 }
 
+// Igual, con coordenadas de 16 bits para poder salir del lienzo.
+static void vertice4_16(FlujoBits *f, unsigned x, unsigned y, int r, int g, int b) {
+    flujo_bits(f, 0, 2);
+    flujo_bits(f, x, 16);
+    flujo_bits(f, y, 16);
+    flujo_bits(f, (unsigned)r, 8);
+    flujo_bits(f, (unsigned)g, 8);
+    flujo_bits(f, (unsigned)b, 8);
+}
+
 static void prueba_tipo4(void) {
     Lienzo *l = lienzo_nuevo(100, 100, 3);
     FlujoBits f;
@@ -638,6 +648,96 @@ static void referencia_triangulo(Lienzo *l, Punto pa, Punto pb, Punto pc,
     }
 }
 
+// Copia exacta del tramo interior de malla_triangulo anterior a la optimización
+// S1: normalización por fila, valor en el borde izquierdo de la fila e
+// incremento por x, con el recorte genérico por píxel. Solo pinta bloques
+// cubiertos enteros: el triángulo de la prueba encierra el lienzo, así que lo
+// son todos y se comparan los 90.000 píxeles.
+static void referencia_interior(Lienzo *l, Punto pa, Punto pb, Punto pc,
+                                const float *ca, const float *cb, const float *cc,
+                                int ncomp) {
+    double ax = pa.x, ay = pa.y;
+    double bx = pb.x, by = pb.y;
+    double cx = pc.x, cy = pc.y;
+    double area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (!(fabs(area) > 1e-12)) return;
+    if (area < 0.0) {
+        double t;
+        t = bx; bx = cx; cx = t;
+        t = by; by = cy; cy = t;
+        const float *tc = cb; cb = cc; cc = tc;
+        area = -area;
+    }
+    double xmin = fmin(ax, fmin(bx, cx)), xmax = fmax(ax, fmax(bx, cx));
+    double ymin = fmin(ay, fmin(by, cy)), ymax = fmax(ay, fmax(by, cy));
+    if (xmin < -1.0) xmin = -1.0;
+    if (xmax > (double)l->ancho + 1.0) xmax = (double)l->ancho + 1.0;
+    if (ymin < -1.0) ymin = -1.0;
+    if (ymax > (double)l->alto + 1.0) ymax = (double)l->alto + 1.0;
+    int ix0 = (int)ceil(xmin) - 1, ix1 = (int)ceil(xmax) - 1;
+    int iy0 = (int)ceil(ymin) - 1, iy1 = (int)ceil(ymax) - 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > l->ancho - 1) ix1 = l->ancho - 1;
+    if (iy1 > l->alto - 1) iy1 = l->alto - 1;
+    if (ix0 > ix1 || iy0 > iy1) return;
+    double d0x = -(cy - by), d0y = cx - bx;
+    double d1x = -(ay - cy), d1y = ax - cx;
+    double d2x = -(by - ay), d2y = bx - ax;
+    double u0 = 0.5 * (fabs(d0x) + fabs(d0y));
+    double u1 = 0.5 * (fabs(d1x) + fabs(d1y));
+    double u2 = 0.5 * (fabs(d2x) + fabs(d2y));
+    double inv_area = 1.0 / area;
+    double px = ix0 + 0.5, py = iy0 + 0.5;
+    double f0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    double f1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+    double f2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    double comp[SOMBRA_MAX_COMP];
+    float rgb[3];
+    for (int y = iy0; y <= iy1; y += 8) {  // BLOQUE = 8 en sombra.c
+        int y1 = y + 7 > iy1 ? iy1 : y + 7;
+        int alto = y1 - y + 1;
+        for (int x = ix0; x <= ix1; x += 8) {
+            int x1 = x + 7 > ix1 ? ix1 : x + 7;
+            int ancho = x1 - x + 1;
+            double ox = (double)(x - ix0), oy = (double)(y - iy0);
+            double r0 = f0 + ox * d0x + oy * d0y;
+            double r1 = f1 + ox * d1x + oy * d1y;
+            double r2 = f2 + ox * d2x + oy * d2y;
+            double ex0 = (ancho - 1) * d0x, ey0 = (alto - 1) * d0y;
+            double ex1 = (ancho - 1) * d1x, ey1 = (alto - 1) * d1y;
+            double ex2 = (ancho - 1) * d2x, ey2 = (alto - 1) * d2y;
+            double min0 = r0 + fmin(0.0, ex0) + fmin(0.0, ey0);
+            double min1 = r1 + fmin(0.0, ex1) + fmin(0.0, ey1);
+            double min2 = r2 + fmin(0.0, ex2) + fmin(0.0, ey2);
+            if (!(min0 >= u0 && min1 >= u1 && min2 >= u2)) continue;  // no interior
+            double rr0 = r0, rr1 = r1, rr2 = r2;
+            for (int j = 0; j < alto; j++) {
+                double l0 = rr0 * inv_area;
+                double l1 = rr1 * inv_area;
+                double l2 = rr2 * inv_area;
+                double suma = l0 + l1 + l2;
+                double isuma = suma > 0.0 ? 1.0 / suma : 1.0;
+                l0 *= isuma; l1 *= isuma; l2 *= isuma;
+                double dc[SOMBRA_MAX_COMP];
+                for (int k = 0; k < ncomp; k++) {
+                    comp[k] = l0 * ca[k] + l1 * cb[k] + l2 * cc[k];
+                    dc[k] = (d0x * ca[k] + d1x * cb[k] + d2x * cc[k]) * inv_area * isuma;
+                }
+                for (int i = 0; i < ancho; i++) {
+                    for (int k = 0; k < 3; k++) {
+                        float v = (float)comp[k];
+                        rgb[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    }
+                    referencia_pixel(l, x + i, y + j, 1.0f, rgb);
+                    for (int k = 0; k < ncomp; k++) comp[k] += dc[k];
+                }
+                rr0 += d0y; rr1 += d1y; rr2 += d2y;
+            }
+        }
+    }
+}
+
 // Dibuja un triángulo Gouraud suelto (tipo 4) con coordenadas y colores de 8 bits.
 static void dibujar_triangulo(Lienzo *l, const double v[3][2], const int c[3][3]) {
     FlujoBits f;
@@ -721,6 +821,103 @@ static void prueba_mascara(void) {
 
     lienzo_libre(nuevo);
     lienzo_libre(viejo);
+}
+
+// El tramo interior (bloques cubiertos enteros) calcula el color por filas:
+// valor en el borde izquierdo e incremento por x. Se compara contra la copia
+// exacta del cálculo anterior sobre los 90.000 píxeles de un lienzo 300x300
+// que un triángulo enorme cubre entero, con tolerancia 1.
+static void prueba_interior(void) {
+    Lienzo *nuevo = lienzo_nuevo(300, 300, 3);
+    Lienzo *viejo = lienzo_nuevo(300, 300, 3);
+    COMPROBAR(nuevo != NULL && viejo != NULL, "sin memoria para los lienzos");
+    if (!nuevo || !viejo) {
+        lienzo_libre(nuevo);
+        lienzo_libre(viejo);
+        return;
+    }
+    FlujoBits f;
+    flujo_init(&f);
+    static const unsigned vertices[3][2] = {{0, 0}, {65535, 0}, {0, 65535}};
+    static const int colores[3][3] = {{255, 0, 0}, {128, 0, 255}, {0, 255, 128}};
+    for (int i = 0; i < 3; i++)
+        vertice4_16(&f, vertices[i][0], vertices[i][1],
+                    colores[i][0], colores[i][1], colores[i][2]);
+    SombraDef def = {0};
+    def.tipo = SOMBRA_MALLA_LIBRE;
+    def.ncomp = 3;
+    def.datos = f.datos;
+    def.datos_len = flujo_bytes(&f);
+    def.bits_coord = 16;
+    def.bits_comp = 8;
+    def.bits_flag = 2;
+    // Coordenadas de -1000 a 4000 (el triángulo encierra el lienzo). El color
+    // va de -1 a 3 en rojo (recorta por arriba) y de -1 a 1 en verde y azul
+    // (recortan por abajo): se prueban los dos extremos del recorte.
+    const double dec[10] = {-1000, 4000, -1000, 4000, -1, 3, -1, 1, -1, 1};
+    memcpy(def.decode, dec, sizeof dec);
+    AEstado est = sombra_dibujar(nuevo, &def, matriz_identidad(), (Rect){0, 0, 300, 300},
+                                NULL, NULL);
+    COMPROBAR(est == A_OK, "triángulo interior: sombra_dibujar devolvió %d", (int)est);
+    // Los vértices tal como los decodifica el lector y cada componente de color
+    // como float, igual que en leer_vertice.
+    Punto p[3] = {{-1000, -1000}, {4000, -1000}, {-1000, 4000}};
+    float c[3][3];
+    for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 3; k++)
+            c[i][k] = (float)(dec[4 + 2 * k] +
+                              (double)colores[i][k] * (dec[5 + 2 * k] - dec[4 + 2 * k]) / 255.0);
+    referencia_interior(viejo, p[0], p[1], p[2], c[0], c[1], c[2], 3);
+    comparar_lienzos(nuevo, viejo, 1, "triángulo interior");
+    lienzo_libre(nuevo);
+    lienzo_libre(viejo);
+}
+
+// Un triángulo de color constante deja bordes de cobertura parcial. El borde
+// debe quedar premultiplicado con el alfa de su cobertura, no opaco, y visto
+// sobre blanco con el color de la mezcla con el fondo, no a oscuras.
+static void prueba_borde_cobertura(void) {
+    Lienzo *transparente = lienzo_nuevo(100, 100, 4);
+    Lienzo *blanco = lienzo_nuevo(100, 100, 4);
+    COMPROBAR(transparente != NULL && blanco != NULL, "sin memoria para los lienzos");
+    if (!transparente || !blanco) {
+        lienzo_libre(transparente);
+        lienzo_libre(blanco);
+        return;
+    }
+    memset(blanco->datos, 255, (size_t)100 * 100 * 4);  // blanco opaco
+    static const double vertices[3][2] = {{10, 10}, {90, 10}, {10, 90}};
+    static const int rojo[3][3] = {{255, 0, 0}, {255, 0, 0}, {255, 0, 0}};
+    dibujar_triangulo(transparente, vertices, rojo);
+    dibujar_triangulo(blanco, vertices, rojo);
+
+    int parciales = 0;
+    for (int y = 0; y < 100; y++) {
+        for (int x = 0; x < 100; x++) {
+            const unsigned char *pt = transparente->datos + ((size_t)y * 100 + x) * 4;
+            const unsigned char *pb = blanco->datos + ((size_t)y * 100 + x) * 4;
+            if (pt[3] == 0) {
+                COMPROBAR(pt[0] == 0 && pt[1] == 0 && pt[2] == 0,
+                          "(%d,%d): píxel sin cobertura tocado", x, y);
+                continue;
+            }
+            // Premultiplicado: con rojo, el canal rojo es el alfa y los demás
+            // cero. Con el alfa forzado a 255 el borde saldría a oscuras.
+            COMPROBAR(pt[0] == pt[3] && pt[1] == 0 && pt[2] == 0,
+                      "(%d,%d): borde no premultiplicado (%d,%d,%d), alfa %d",
+                      x, y, pt[0], pt[1], pt[2], pt[3]);
+            // Sobre blanco: la mezcla con el fondo, no el rojo a oscuras.
+            int mezcla = 255 - pt[3];
+            COMPROBAR(abs(pb[0] - 255) <= 1 && abs(pb[1] - mezcla) <= 1 &&
+                          abs(pb[2] - mezcla) <= 1,
+                      "(%d,%d): sobre blanco (%d,%d,%d), se esperaba (%d,%d,%d)",
+                      x, y, pb[0], pb[1], pb[2], 255, mezcla, mezcla);
+            if (pt[3] < 255) parciales++;
+        }
+    }
+    COMPROBAR(parciales > 0, "el triángulo no dejó borde con cobertura parcial");
+    lienzo_libre(transparente);
+    lienzo_libre(blanco);
 }
 
 // ---------------------------------------------------------------- tipos 6 y 7
@@ -934,6 +1131,8 @@ int main(void) {
     prueba_tipo4_abanico();
     prueba_pliegue();
     prueba_mascara();
+    prueba_interior();
+    prueba_borde_cobertura();
     prueba_tipo6();
     prueba_tipo7();
     prueba_color();

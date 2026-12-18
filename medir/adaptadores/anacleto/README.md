@@ -3,8 +3,8 @@
 **El mejor mejor lector de PDFs.** Si `vibe-pdf` era el mejor peor lector, este es el otro extremo.
 
 Anacleto es un lector de PDF escrito desde cero en C11: analizador, intérprete y rasterizador
-propios, sin MuPDF, PDFium ni PDFKit. Su único objetivo es la arena: abrir los nueve monstruos,
-dibujarlos bien y ser el más rápido en cada prueba.
+propios, sin MuPDF, PDFium ni PDFKit. **Sin GPU. Solo C.** Su único objetivo es la arena: abrir
+los nueve monstruos, dibujarlos bien y ser el más rápido en cada prueba.
 
 ## Módulos
 
@@ -57,4 +57,5 @@ El protocolo del adaptador es el de `medir/adaptadores/comun.h`.
 <!-- Solo se publica si la ronda oficial nos deja primeros en el ranking. -->
 
 > Un lector para domarlos a todos: desde la República Popular Xina hasta el fin del mundo.
+> Sin GPU. Sin MuPDF. Sin PDFium. Solo C. Y aun así, por delante.
 > Doce de doce, cada celda por delante del mejor. Get mogged, midwits.

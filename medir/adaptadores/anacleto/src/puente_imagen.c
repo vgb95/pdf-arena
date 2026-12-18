@@ -2,8 +2,8 @@
 //
 // Ataca el gigapixel y todas las imágenes de la arena: traduce un XObject de
 // imagen a FuenteImagen (dimensiones, muestras, espacio de color, /Decode,
-// /ImageMask, /SMask) sin reservar estructuras propias. El flujo de datos lo
-// entrega pdf_stream, que ya aplica los filtros que entiende pdf.c y los
+// /ImageMask, /SMask, /Mask) sin reservar estructuras propias. El flujo de datos
+// lo entrega pdf_stream, que ya aplica los filtros que entiende pdf.c y los
 // predictores; solo quedan declarados en `filtros` los filtros que pdf_stream
 // deja pendientes (DCT, JPX o desconocidos), y `predictor` vale 1 porque el
 // predictor, si lo había, ya se aplicó.
@@ -11,12 +11,13 @@
 // MEMORIA (imagen.h no tiene destructor y este módulo no lo añade):
 // - `paleta` es prestada del documento: apunta a la cadena /Lookup (vive hasta
 //   pdf_cerrar) o a la ranura de este hilo si /Lookup es un flujo.
-// - `decodifica` y `smask` apuntan a ranuras _Thread_local: no se reserva
-//   memoria y valen hasta la siguiente llamada de nivel superior a
-//   pdf_imagen_fuente en el mismo hilo. El dibujo las consume al momento.
+// - `decodifica`, `smask`, `mascara_dura` y `clave_color` apuntan a ranuras
+//   _Thread_local: no se reserva memoria y valen hasta la siguiente llamada de
+//   nivel superior a pdf_imagen_fuente en el mismo hilo. El dibujo las consume
+//   al momento.
 // - `datos` es el búfer que devuelve pdf_stream: no es del documento y lo
 //   libera quien llama con free() cuando termina de decodificar (también el de
-//   cada smask). El puente no reserva nada por su cuenta.
+//   cada smask o mascara_dura). El puente no reserva nada por su cuenta.
 // - `relleno` de una ImageMask es negro opaco: el color no stroking real está
 //   en el estado gráfico y no forma parte de esta interfaz; quien lo tenga lo
 //   sustituye después.
@@ -26,14 +27,16 @@
 #include "color.h"
 #include "pdf.h"
 
-// Ranuras por hilo. La profundidad la marcan los /SMask anidados; más allá se
-// ignora la máscara.
+// Ranuras por hilo. La profundidad la marcan las máscaras anidadas (/SMask o
+// /Mask de imagen); más allá se ignora la máscara.
 #define PUENTE_PROFUNDIDAD 4
 #define PUENTE_DECODE 8  // 2 valores por componente, hasta 4 componentes
 #define PUENTE_PALETA (256 * 4)
 
 static _Thread_local FuenteImagen puente_smask[PUENTE_PROFUNDIDAD];
+static _Thread_local FuenteImagen puente_mascara[PUENTE_PROFUNDIDAD];
 static _Thread_local double puente_decode[PUENTE_PROFUNDIDAD][PUENTE_DECODE];
+static _Thread_local double puente_clave[PUENTE_PROFUNDIDAD][PUENTE_DECODE];
 static _Thread_local uint8_t puente_paleta[PUENTE_PROFUNDIDAD][PUENTE_PALETA];
 static _Thread_local int puente_profundidad;
 
@@ -215,14 +218,10 @@ static void mirar_filtros(const PdfObj *obj, FuenteImagen *f) {
     }
 }
 
-// /SMask suave y, si no hay, /Mask de flujo (máscara dura: como alfa se comporta
-// igual). /Mask de array (clave de color) no cabe en FuenteImagen: se ignora.
+// /SMask suave: se rellena en la ranura de al lado, como mucho hasta la
+// profundidad máxima (más allá se ignora la máscara).
 static void mirar_smask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof) {
     const PdfObj *sm = pdf_dict_get(obj, "SMask");
-    if (!sm) {
-        const PdfObj *mask = pdf_dict_get(obj, "Mask");
-        if (mask && pdf_tipo(mask) == PDF_STREAM) sm = mask;
-    }
     if (!sm || prof + 1 >= PUENTE_PROFUNDIDAD) return;
     FuenteImagen *hijo = &puente_smask[prof + 1];
     memset(hijo, 0, sizeof *hijo);
@@ -232,6 +231,63 @@ static void mirar_smask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof)
     puente_profundidad = antes;
     if (e == A_OK) f->smask = hijo;
     else memset(hijo, 0, sizeof *hijo);
+}
+
+// /Mask de array (clave de color): [min max] por componente del flujo, o del
+// índice si la imagen es Indexed. Se guardan los valores tal cual (la muestra
+// se compara cruda, antes de /Decode); n_clave_color declara los leídos para
+// que imagen.c pueda rechazar un array corto.
+static void mirar_clave_color(const PdfObj *mask, FuenteImagen *f, int prof) {
+    int largo = pdf_array_len(mask);
+    if (largo > PUENTE_DECODE) largo = PUENTE_DECODE;
+    int k = 0;
+    while (k < largo) {
+        const PdfObj *e = pdf_array_get(mask, k);
+        if (pdf_tipo(e) != PDF_NUM) break;
+        puente_clave[prof][k] = pdf_num(e, 0.0);
+        k++;
+    }
+    if (k > 0) {
+        f->clave_color = puente_clave[prof];
+        f->n_clave_color = k;
+    }
+}
+
+// /Mask, que es una cosa u otra: clave de color (array) o máscara dura (flujo).
+// La máscara dura es siempre un esténcil de 1 bit con /ImageMask implícita
+// (8.9.6.4), aunque el diccionario no lo declare; su /Decode se respeta. Se
+// rellena en la ranura de al lado, como el /SMask.
+static void mirar_mask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof) {
+    const PdfObj *mask = pdf_dict_get(obj, "Mask");
+    if (!mask) return;
+    if (pdf_tipo(mask) == PDF_ARRAY) {
+        mirar_clave_color(mask, f, prof);
+        return;
+    }
+    if (pdf_tipo(mask) != PDF_STREAM || prof + 1 >= PUENTE_PROFUNDIDAD) return;
+    FuenteImagen *hijo = &puente_mascara[prof + 1];
+    memset(hijo, 0, sizeof *hijo);
+    int antes = puente_profundidad;
+    puente_profundidad = prof + 1;
+    AEstado e = pdf_imagen_fuente(d, mask, hijo);
+    puente_profundidad = antes;
+    if (e != A_OK) {
+        memset(hijo, 0, sizeof *hijo);
+        return;
+    }
+    // Si el diccionario declaraba más canales, manda el primero: la muestra de
+    // la máscara es la cobertura.
+    hijo->mascara = 1;
+    hijo->bpc = 1;
+    hijo->componentes = 1;
+    hijo->espacio = IM_ESPACIO_GRAY;
+    hijo->indexed = 0;
+    hijo->n_entradas = 0;
+    hijo->paleta = NULL;
+    hijo->n_paleta = 0;
+    if (hijo->n_decodifica > 2) hijo->n_decodifica = 2;
+    if (hijo->relleno.a == 0.f) hijo->relleno = (Color){0.f, 0.f, 0.f, 1.f};
+    f->mascara_dura = hijo;
 }
 
 AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
@@ -280,5 +336,6 @@ AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
     f->n_datos = n;
 
     mirar_smask(d, obj, f, prof);
+    mirar_mask(d, obj, f, prof);
     return A_OK;
 }

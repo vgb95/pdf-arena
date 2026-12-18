@@ -9,6 +9,8 @@
 //   - el estado vive en una pila que crece una vez y se reutiliza;
 //   - los lienzos de grupo se reciclan con su pintor y solo se limpia la zona
 //     que se ensució;
+//   - las texturas de los grupos repetidos se guardan y se recomponen en vez
+//     de reinterpretar su contenido;
 //   - los guiones se copian a una arena, así q/Q son copias de valores;
 //   - el rasterizado se reparte en bandas solo si la forma cubre muchas filas.
 //
@@ -70,6 +72,15 @@
 #define PATRON_PROFUNDIDAD 64
 #define MASCARA_PROFUNDIDAD 8  // /SMask anidadas como mucho
 
+// Caché de texturas de grupos repetidos (ver la sección de texturas).
+// Una sola entrada ya sirve; unas pocas más cubren varios niveles anidados.
+#define TEXTURAS_MAX 4
+#define TEXTURA_BYTES_MAX (64u * 1024 * 1024)  // presupuesto total
+#define TEXTURA_USOS_MIN 8   // se guarda tras dibujarse tantas veces
+#define TEXTURA_LADO_MIN 32  // por debajo no compensa
+#define TEXTURA_CLASE 64     // el tamaño pedido se cuantiza a múltiplos de 64
+#define TEXTURA_PENDIENTES 16  // contadores de usos por clave (correspondencia directa)
+
 // ------------------------------------------------------------------ tipos internos
 
 // Un estado de la pila de gráficos: lo que q guarda y Q restaura.
@@ -89,6 +100,28 @@ typedef struct {
     int modo_render;
 } Estado;
 
+// Una textura de grupo guardada: lo que el grupo pintó en su lienzo aislado,
+// para volver a componerlo sin reinterpretar su contenido. La clave es
+// (objeto, firma, tamaño): la posición no entra, porque una textura mayor sirve
+// para un uso menor reescalada.
+typedef struct {
+    const PdfObj *objeto;  // identidad del grupo si se conoce (/SMask), o NULL
+    uint64_t firma;        // resto de la clave: modo, alfa, forma, recorte y estado
+    int profundidad;       // anidamiento al dibujarla: separa niveles del mismo Form
+    int ancho, alto;       // píxeles guardados
+    uint8_t *datos;        // RGBA premultiplicado, ancho*4 por fila
+    size_t bytes;
+    uint64_t orden;        // para el desalojo FIFO
+} Textura;
+
+// Un contador de usos por clave: cuántas veces se ha pedido ya un grupo con esa
+// firma. Tabla pequeña y de correspondencia directa (la firma módulo el tamaño):
+// una colisión solo pierde una cuenta, nunca dibuja mal.
+typedef struct {
+    uint64_t firma;
+    unsigned usos;
+} Pendiente;
+
 // Un grupo de transparencia abierto.
 typedef struct {
     Lienzo *lienzo;   // lienzo aislado del grupo, o NULL si no se aisló
@@ -104,7 +137,16 @@ typedef struct {
     Rect area;                   // zona del lienzo de grupo en espacio de dispositivo
     Rect sucio;                  // zona pintada del lienzo de grupo, para limpiar solo eso
     Rect sucio_anterior;         // zona pintada del destino anterior
+    float alfa;                  // opacidad de relleno (/ca) vigente al abrir
     size_t estado_n;             // altura de la pila de estado antes de abrir
+    // Caché de texturas: clave del grupo y, si su contenido se omitió, la
+    // textura que se compone al cerrar.
+    int cacheable;               // el grupo se puede guardar como textura
+    uint64_t firma;              // clave sin el tamaño
+    int profundidad;             // anidamiento al abrir
+    unsigned usos;               // veces que se había pedido esa clave al abrir
+    Textura *textura;            // textura reutilizada (el contenido no se pinta)
+    int saltado;                 // el contenido del grupo se omite
 } GrupoTrans;
 
 // Un lienzo de grupo aparcado para reutilizar, con su pintor.
@@ -152,6 +194,8 @@ struct FuncionPdf {
     double codifica_hijos[2 * FUNCION_MAX_DIM];
     // Tipo 4 (calculadora PostScript).
     JitFunc *jit;
+    const uint8_t *codigo;  // flujo de la función, para el intérprete de respaldo
+    size_t n_codigo;
     FuncionPdf *siguiente;  // cadena para liberarlas todas
 };
 
@@ -218,6 +262,22 @@ struct DispositivoAnacleto {
     PintorPatron *pintor_patron;
     CtxCelda celda;
     int profundidad_mascara;  // /SMask que se están pintando ahora mismo
+    // Caché de texturas de grupos repetidos.
+    Textura *texturas;
+    int n_texturas, cap_texturas;
+    size_t textura_bytes;    // suma de textura[i].bytes
+    uint64_t textura_orden;   // contador para el FIFO
+    Pendiente pendientes[TEXTURA_PENDIENTES];  // usos por clave
+    int saltar;               // profundidad de grupos cuyo contenido se omite
+    // Forma normalizada del último recorte visto: el /BBox de un Form llega
+    // justo antes de abrir su grupo y distingue rotaciones y volteos.
+    double recorte_forma[4];
+    Rect recorte_caja;
+    int hay_recorte_forma;
+#ifdef ANACLETO_PRUEBAS
+    unsigned long texturas_reutilizadas;  // para comprobar que la caché se usa
+#endif
+    AEstado ultimo_error;    // primer fallo de dibujo no fatal (la vtable no devuelve estado)
 };
 
 // Tarea de una banda de filas: cada banda usa su propio pintor porque el
@@ -477,6 +537,267 @@ static void marcar_sucio(DispositivoAnacleto *d, Rect area) {
     d->sucio = rect_union(d->sucio, rect_trasladar(r, -d->origen.x, -d->origen.y));
 }
 
+// ------------------------------------------------------------------ texturas
+
+// Mezcla un valor en la clave con el finalizador de splitmix64: barato y con
+// buena dispersión, que es lo que necesita una caché.
+static uint64_t clave_mezcla(uint64_t h, uint64_t v) {
+    h += v + UINT64_C(0x9e3779b97f4a7c15);
+    h = (h ^ (h >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    h = (h ^ (h >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return h ^ (h >> 31);
+}
+
+// Bits de un double: compara números sin pérdida ni tolerancia.
+static uint64_t bits_double(double v) {
+    uint64_t u;
+    memcpy(&u, &v, sizeof u);
+    return u;
+}
+
+// Número para la clave, escalado y acotado: ni NaN ni un desbordamiento de la
+// conversión a entero (que sería indefinida).
+static uint64_t clave_escala(double v, double escala) {
+    if (!isfinite(v)) return bits_double(v);
+    double x = v * escala;
+    if (x > 1e18) x = 1e18;
+    else if (x < -1e18) x = -1e18;
+    return (uint64_t)(int64_t)x;
+}
+
+// Lado cuantizado hacia arriba a múltiplos de 64: dos tamaños de la misma clase
+// se consideran el mismo a efectos de reutilizar una textura.
+static int lado_clase(double v) {
+    if (!(v > 0)) return 0;
+    if (v >= LADO_MAX) return LADO_MAX;
+    return (int)(((uint64_t)ceil(v) + TEXTURA_CLASE - 1) / TEXTURA_CLASE * TEXTURA_CLASE);
+}
+
+// ¿Una textura de lado `guardado` cubre un uso de lado `pedido`? Siempre que no
+// haya que estirarla; se tolera una diferencia de redondeo dentro de la misma
+// clase de 64 px, como mucho un 12,5 % de estirado.
+static int textura_cubre(int guardado, int pedido) {
+    if (guardado >= pedido) return 1;
+    return lado_clase(guardado) == lado_clase(pedido) && guardado * 8 >= pedido * 7;
+}
+
+// Clave de textura sin el tamaño: todo lo que cambia el dibujo del grupo salvo
+// su escala. Grupo no lleva el PdfObj del Form, así que la identidad se
+// aproxima con lo que sí llega: el objeto de la máscara (si lo hay), los
+// atributos del grupo, la forma del /BBox proyectado, el recorte relativo y el
+// estado gráfico heredado.
+static uint64_t firma_textura(const DispositivoAnacleto *d, const Estado *e,
+                              const Grupo *grupo, Rect zona, Rect area) {
+    uint64_t h = UINT64_C(1469598103934665603);
+    h = clave_mezcla(h, (uint64_t)d->profundidad_mascara);
+    h = clave_mezcla(h, (uint64_t)(uintptr_t)grupo->mascara);
+    h = clave_mezcla(h, (uint64_t)trans_modo_por_nombre(grupo->fusion));
+    h = clave_mezcla(h, (uint64_t)(grupo->mascara != NULL));
+    h = clave_mezcla(h, (uint64_t)(grupo->mascara_luminancia != 0));
+    h = clave_mezcla(h, (uint64_t)(grupo->aislado != 0));
+    h = clave_mezcla(h, (uint64_t)(grupo->knockout != 0));
+    h = clave_mezcla(h, clave_escala(grupo->alfa, 255.0));
+    double ancho = zona.x1 - zona.x0, alto = zona.y1 - zona.y0;
+    if (ancho > 0 && alto > 0 && rect_finito(zona)) {
+        // Forma del BBox y recorte relativo: invariantes de escala y posición.
+        h = clave_mezcla(h, clave_escala(ancho / alto, 1024.0));
+        h = clave_mezcla(h, clave_escala((area.x0 - zona.x0) / ancho, 1024.0));
+        h = clave_mezcla(h, clave_escala((area.y0 - zona.y0) / alto, 1024.0));
+        h = clave_mezcla(h, clave_escala((area.x1 - zona.x0) / ancho, 1024.0));
+        h = clave_mezcla(h, clave_escala((area.y1 - zona.y0) / alto, 1024.0));
+        // La forma del último recorte solo cuenta si es la caja del grupo (el
+        // /BBox de un Form): así un giro o un volteo no reutilizan una textura
+        // alineada. Con cajas simétricas el resto de la clave no los distingue.
+        if (d->hay_recorte_forma) {
+            // El recorte llega en espacio de página y la zona ya está en píxeles.
+            Rect c = caja_transformada(d->recorte_caja, e->ctm);
+            double tol = 0.5 + 1e-4 * (ancho + alto);
+            if (fabs(c.x0 - zona.x0) <= tol && fabs(c.y0 - zona.y0) <= tol &&
+                fabs(c.x1 - zona.x1) <= tol && fabs(c.y1 - zona.y1) <= tol) {
+                for (int i = 0; i < 4; i++)
+                    h = clave_mezcla(h, clave_escala(d->recorte_forma[i], 1e6));
+            }
+        }
+    }
+    // Estado heredado que el contenido del grupo puede leer.
+    h = clave_mezcla(h, bits_double(e->relleno.r));
+    h = clave_mezcla(h, bits_double(e->relleno.g));
+    h = clave_mezcla(h, bits_double(e->relleno.b));
+    h = clave_mezcla(h, bits_double(e->relleno.a));
+    h = clave_mezcla(h, bits_double(e->trazo.r));
+    h = clave_mezcla(h, bits_double(e->trazo.g));
+    h = clave_mezcla(h, bits_double(e->trazo.b));
+    h = clave_mezcla(h, bits_double(e->trazo.a));
+    h = clave_mezcla(h, bits_double(e->grosor));
+    h = clave_mezcla(h, (uint64_t)e->nguion);
+    for (int i = 0; i < e->nguion; i++) h = clave_mezcla(h, bits_double(e->guion[i]));
+    h = clave_mezcla(h, bits_double(e->fase));
+    h = clave_mezcla(h, bits_double(e->opacidad_relleno));
+    h = clave_mezcla(h, bits_double(e->opacidad_trazo));
+    h = clave_mezcla(h, (uint64_t)(uintptr_t)e->fuente);
+    h = clave_mezcla(h, bits_double(e->tamano));
+    h = clave_mezcla(h, (uint64_t)e->modo_render);
+    return h;
+}
+
+// Índice de la textura más vieja (la primera que se guardó).
+static int textura_mas_vieja(const DispositivoAnacleto *d) {
+    int vieja = 0;
+    for (int i = 1; i < d->n_texturas; i++)
+        if (d->texturas[i].orden < d->texturas[vieja].orden) vieja = i;
+    return vieja;
+}
+
+// Suelta la textura i. El hueco lo llena la última: el orden FIFO lo lleva
+// `orden`, no la posición en la lista.
+static void textura_soltar(DispositivoAnacleto *d, int i) {
+    Textura *t = &d->texturas[i];
+    free(t->datos);
+    d->textura_bytes -= t->bytes;
+    d->texturas[i] = d->texturas[--d->n_texturas];
+}
+
+// La textura guardada más pequeña que cubra (ancho, alto) para esa clave. NULL
+// si no hay ninguna. La profundidad separa niveles distintos del mismo Form:
+// una textura de un ancestro nunca sustituye a un descendiente.
+static Textura *textura_buscar(DispositivoAnacleto *d, const PdfObj *objeto,
+                               uint64_t firma, int profundidad, int ancho, int alto) {
+    if (ancho < TEXTURA_LADO_MIN || alto < TEXTURA_LADO_MIN) return NULL;
+    Textura *mejor = NULL;
+    for (int i = 0; i < d->n_texturas; i++) {
+        Textura *t = &d->texturas[i];
+        if (t->objeto != objeto || t->firma != firma || t->profundidad != profundidad)
+            continue;
+        if (!textura_cubre(t->ancho, ancho) || !textura_cubre(t->alto, alto)) continue;
+        if (!mejor || (int64_t)t->ancho * t->alto < (int64_t)mejor->ancho * mejor->alto)
+            mejor = t;
+    }
+    return mejor;
+}
+
+// Apunta un uso de la clave y devuelve cuántos lleva: a partir de
+// TEXTURA_USOS_MIN merece la pena guardar la textura al cerrar.
+static unsigned textura_anotar_uso(DispositivoAnacleto *d, uint64_t firma) {
+    Pendiente *p = &d->pendientes[firma % TEXTURA_PENDIENTES];
+    if (p->firma == firma) {
+        p->usos++;
+    } else {
+        p->firma = firma;
+        p->usos = 1;
+    }
+    return p->usos;
+}
+
+// Guarda como textura lo que quedó pintado en el lienzo del grupo, si cabe en
+// el presupuesto. Desaloja en FIFO lo más viejo hasta que quepa.
+static void textura_guardar(DispositivoAnacleto *d, const GrupoTrans *g) {
+    if (!g->lienzo || !g->cacheable) return;
+    int w = pixeles_de(g->area.x1 - g->area.x0);
+    int h = pixeles_de(g->area.y1 - g->area.y0);
+    if (w < TEXTURA_LADO_MIN || h < TEXTURA_LADO_MIN) return;
+    if (lienzo_formato(g->lienzo) != LIENZO_U8) return;
+    int paso = lienzo_paso(g->lienzo);
+    const uint8_t *src = lienzo_datos_const(g->lienzo);
+    if (!src || paso < w * 4) return;
+    size_t bytes = (size_t)w * (size_t)h * 4;
+    if (bytes > TEXTURA_BYTES_MAX) return;
+    uint8_t *datos = a_malloc(bytes);
+    if (!datos) return;
+    for (int y = 0; y < h; y++)
+        memcpy(datos + (size_t)y * (size_t)w * 4, src + (size_t)y * (size_t)paso,
+               (size_t)w * 4);
+    while (d->n_texturas > 0 && d->textura_bytes + bytes > TEXTURA_BYTES_MAX)
+        textura_soltar(d, textura_mas_vieja(d));
+    if (d->n_texturas == d->cap_texturas) {
+        if (d->cap_texturas >= TEXTURAS_MAX) {
+            textura_soltar(d, textura_mas_vieja(d));
+        } else {
+            int nc = d->cap_texturas ? d->cap_texturas * 2 : 1;
+            if (nc > TEXTURAS_MAX) nc = TEXTURAS_MAX;
+            Textura *p = a_realloc(d->texturas, (size_t)nc * sizeof *p);
+            if (!p) {
+                free(datos);
+                return;
+            }
+            d->texturas = p;
+            d->cap_texturas = nc;
+        }
+    }
+    Textura *t = &d->texturas[d->n_texturas++];
+    memset(t, 0, sizeof *t);
+    t->objeto = NULL;  // Grupo no lleva el objeto del Form; la firma lo aproxima
+    t->firma = g->firma;
+    t->profundidad = g->profundidad;
+    t->ancho = w;
+    t->alto = h;
+    t->datos = datos;
+    t->bytes = bytes;
+    t->orden = ++d->textura_orden;
+    d->textura_bytes += bytes;
+}
+
+// Compone la textura sobre el destino actual, reescalada al área pedida, con
+// el modo y el alfa del grupo. Se hace al cerrar el grupo, así que respeta el
+// orden del flujo.
+static void textura_componer(DispositivoAnacleto *d, const Textura *t, Rect area,
+                             ModoFusion modo, float alfa) {
+    if (!d->destino || !t || rect_vacio_p(area)) return;
+    LienzoTrans destino;
+    if (!lienzo_trans_de(d->destino, &destino)) return;
+    int w = pixeles_de(area.x1 - area.x0);
+    int h = pixeles_de(area.y1 - area.y0);
+    if (w <= 0 || h <= 0) return;
+    int x = (int)floor(area.x0 - d->origen.x);
+    int y = (int)floor(area.y0 - d->origen.y);
+    if (w == t->ancho && h == t->alto) {
+        LienzoTrans fuente = {t->ancho, t->alto, (ptrdiff_t)t->ancho * 4, t->datos};
+        trans_mezcla(&destino, &fuente, x, y, modo, alfa, NULL);
+        return;
+    }
+    // Reescalado bilineal sobre el color premultiplicado: el alfa también se
+    // interpola y el color sigue siendo como mucho el alfa.
+    uint8_t *tmp = a_malloc((size_t)w * (size_t)h * 4);
+    if (!tmp) return;
+    for (int fy = 0; fy < h; fy++) {
+        double sy = ((double)fy + 0.5) * t->alto / h - 0.5;
+        int y0 = (int)floor(sy);
+        double fyf = sy - y0;
+        int y1 = y0 + 1;
+        if (y0 < 0) {
+            y0 = 0;
+            fyf = 0;
+        }
+        if (y0 >= t->alto) y0 = t->alto - 1;
+        if (y1 >= t->alto) y1 = t->alto - 1;
+        for (int fx = 0; fx < w; fx++) {
+            double sx = ((double)fx + 0.5) * t->ancho / w - 0.5;
+            int x0 = (int)floor(sx);
+            double fxf = sx - x0;
+            int x1 = x0 + 1;
+            if (x0 < 0) {
+                x0 = 0;
+                fxf = 0;
+            }
+            if (x0 >= t->ancho) x0 = t->ancho - 1;
+            if (x1 >= t->ancho) x1 = t->ancho - 1;
+            const uint8_t *p00 = t->datos + ((size_t)y0 * t->ancho + x0) * 4;
+            const uint8_t *p10 = t->datos + ((size_t)y0 * t->ancho + x1) * 4;
+            const uint8_t *p01 = t->datos + ((size_t)y1 * t->ancho + x0) * 4;
+            const uint8_t *p11 = t->datos + ((size_t)y1 * t->ancho + x1) * 4;
+            uint8_t *out = tmp + ((size_t)fy * w + fx) * 4;
+            for (int c = 0; c < 4; c++) {
+                double arriba = p00[c] + (p10[c] - p00[c]) * fxf;
+                double abajo = p01[c] + (p11[c] - p01[c]) * fxf;
+                double v = arriba + (abajo - arriba) * fyf;
+                out[c] = (uint8_t)(v + 0.5);
+            }
+        }
+    }
+    LienzoTrans fuente = {w, h, (ptrdiff_t)w * 4, tmp};
+    trans_mezcla(&destino, &fuente, x, y, modo, alfa, NULL);
+    free(tmp);
+}
+
 // ------------------------------------------------------------------ pila de grupos
 
 static int grupo_empujar(DispositivoAnacleto *d, const GrupoTrans *g) {
@@ -499,9 +820,11 @@ static Rect rect_destino(const DispositivoAnacleto *d) {
     return rect_trasladar(rect_lienzo(d->destino), d->origen.x, d->origen.y);
 }
 
-// Matriz que lleva del espacio de usuario al del lienzo de destino.
+// Matriz que lleva del espacio de usuario al del lienzo de destino: primero la
+// CTM del dispositivo (usuario a píxeles de la página) y después la traslación
+// del origen del destino (píxeles de la página a píxeles del lienzo).
 static Matriz matriz_lienzo(const DispositivoAnacleto *d, const Estado *e) {
-    return matriz_mul(traslacion(-d->origen.x, -d->origen.y), e->ctm);
+    return matriz_mul(e->ctm, traslacion(-d->origen.x, -d->origen.y));
 }
 
 // Recorte de una operación, en espacio de dispositivo de página: el del
@@ -620,6 +943,7 @@ static Pintor *pincel_preparar(DispositivoAnacleto *d, Matriz m, Color color, do
 static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                      double opacidad, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !r) return;
     Rect area = rect_interseca(caja_transformada(r->caja, e->ctm),
@@ -658,6 +982,7 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
                    double grosor, int extremo, int union_, double inglete,
                    const double *guion, int n_guion, double fase, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !r) return;
     double margen = grosor * matriz_escala(e->ctm) * 0.5 + 1;
@@ -701,13 +1026,31 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
     ruta_libre(ruta);
 }
 
-// El intérprete ya pasa el Clip acumulado con cada operación, y el dispositivo
-// no ve los q/Q (la vtable no los lleva), así que aquí no se guarda nada:
-// llevarlo en la pila del estado lo dejaría pegado después de un Q.
+// El intérprete avisa de cada recorte nuevo. El del /BBox de un Form llega
+// justo antes de abrir su grupo: se guarda su forma normalizada (invariante de
+// escala y traslación) para distinguir en la caché de texturas usos girados,
+// torcidos o volteados, que una textura alineada no puede sustituir.
 static void recortar(void *base, const RutaContenido *r, int regla) {
-    (void)base;
-    (void)r;
     (void)regla;
+    DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (!d || d->saltar) return;
+    d->hay_recorte_forma = 0;
+    if (!r || r->n < 4) return;
+    Punto p0 = r->seg[0].p0, p1 = r->seg[1].p0, p3 = r->seg[3].p0;
+    double ux = p1.x - p0.x, uy = p1.y - p0.y;
+    double vx = p3.x - p0.x, vy = p3.y - p0.y;
+    double lu = hypot(ux, uy);
+    if (!(lu > 0)) return;
+    d->recorte_forma[0] = ux / lu;
+    d->recorte_forma[1] = uy / lu;
+    d->recorte_forma[2] = vx / lu;
+    d->recorte_forma[3] = vy / lu;
+    d->recorte_caja = rect_union(rect_union((Rect){p0.x, p0.y, p0.x, p0.y},
+                                           (Rect){p1.x, p1.y, p1.x, p1.y}),
+                                rect_union((Rect){p3.x, p3.y, p3.x, p3.y},
+                                           (Rect){p0.x + ux + vx, p0.y + uy + vy,
+                                                  p0.x + ux + vx, p0.y + uy + vy}));
+    d->hay_recorte_forma = 1;
 }
 
 // ------------------------------------------------------------------ fuentes
@@ -823,7 +1166,7 @@ static void glifo_pintar(DispositivoAnacleto *d, const RutaGlifo *g, Matriz gm,
     Pintor *p = pincel_de(d);
     if (!p) return;
     // gm llega en píxeles de la página; el pintor trabaja en el lienzo destino.
-    Matriz local = matriz_mul(traslacion(-d->origen.x, -d->origen.y), gm);
+    Matriz local = matriz_mul(gm, traslacion(-d->origen.x, -d->origen.y));
     Ruta *r = ruta_de_glifo(g, local);
     if (!r) return;
     pintor_matriz(p, matriz_identidad());
@@ -880,6 +1223,7 @@ static void glifo_tinta(DispositivoAnacleto *d, Fuente *f, int unicode, Rect caj
 
 static void texto(void *base, const Texto *t, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !t || !t->cadena || t->n == 0) return;
     int rellena = (t->modo_render & 1) != 0;
@@ -896,14 +1240,14 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     const char *nombre_sub = subtipo ? pdf_nombre(subtipo) : NULL;
     int compuesta = nombre_sub && strcmp(nombre_sub, "Type0") == 0;
 
-    // t->matriz va del espacio de texto al de usuario de la página; la CTM del
-    // dispositivo lo lleva al de píxeles.
-    Matriz base_texto = matriz_mul(e->ctm, t->matriz);
+    // t->matriz ya va del espacio de texto al de usuario de la página (incluye
+    // la matriz de texto y la CTM del intérprete); la CTM del dispositivo lo
+    // lleva al de píxeles.
+    Matriz base_texto = matriz_mul(t->matriz, e->ctm);
     Rect recorte_op = recorte_operacion(d, e, clip);
     if (rect_vacio_p(recorte_op)) return;
     Color c_relleno = color_con_alfa(t->color, e->opacidad_relleno);
     Color c_trazo = color_con_alfa(t->color, e->opacidad_trazo);
-    Rect clip_texto = rect_vacio();
 
     double avance = 0;
     for (size_t i = 0; i < t->n;) {
@@ -921,7 +1265,9 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
         int res = fuente_glifo(f, unicode, &g, &caja);
         double av = fuente_avance(f, unicode);
         if (res > 0) {
-            Matriz gm = matriz_mul(base_texto, traslacion(avance, 0));
+            // El avance es una traslación en espacio de texto: se aplica al
+            // glifo antes que la matriz de texto.
+            Matriz gm = matriz_mul(traslacion(avance, 0), base_texto);
             Rect dev = caja_transformada(caja, gm);
             if (!rect_vacio_p(dev)) {
                 Rect recorte = rect_interseca(dev, recorte_op);
@@ -933,7 +1279,6 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                         else
                             glifo_pintar(d, &g, gm, recorte, c_relleno, c_trazo, rellena, traza, e);
                     }
-                    if (recorta) clip_texto = rect_union(clip_texto, recorte);
                 }
             }
         }
@@ -941,10 +1286,8 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
         avance += av;
         i += (size_t)paso;
     }
-    // El recorte de texto no llega en el Clip del intérprete (lo dice contenido.h),
-    // así que se guarda en el estado. Límite: el dispositivo no ve los q/Q y no
-    // puede deshacerlo; se prefiere a perder el recorte entero.
-    if (recorta && !rect_vacio_p(clip_texto)) e->clip = rect_interseca(e->clip, clip_texto);
+    // El recorte de texto (Tr 4-7) lo registra el intérprete en su pila de
+    // recortes y q/Q lo restaura; el dispositivo no acumula nada.
 }
 
 // ------------------------------------------------------------------ sombreados
@@ -1043,9 +1386,18 @@ static void funcion_eval(const FuncionPdf *f, const double *in, double *out) {
             funcion_eval(f->hijos[k], entrada, out);
             break;
         }
-        case 4:
-            if (f->jit) jit_eval(f->jit, x, f->n_entrada, out, f->n_salida);
+        case 4: {
+            // Sin JIT (otra arquitectura, presupuesto agotado o código que no
+            // encaja en el análisis de pila) se usa el intérprete de respaldo
+            // sobre el flujo guardado; si los dos fallan, la salida se queda a
+            // cero, como antes.
+            int hecho = 0;
+            if (f->jit)
+                hecho = jit_eval(f->jit, x, f->n_entrada, out, f->n_salida) == 0;
+            if (!hecho && f->codigo)
+                jit_interpretar(f->codigo, f->n_codigo, x, f->n_entrada, out, f->n_salida);
             break;
+        }
     }
 }
 
@@ -1163,7 +1515,11 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
         case 4: {
             size_t n = 0;
             uint8_t *codigo = flujo_guardar(sp, o, &n);
-            if (codigo) f->jit = jit_compilar(codigo, n);
+            if (codigo) {
+                f->codigo = codigo;
+                f->n_codigo = n;
+                f->jit = jit_compilar(codigo, n);
+            }
             f->n_salida = pdf_array_len(pdf_dict_get(o, "Range")) / 2;
             if (f->n_salida < 1) f->n_salida = 1;
             if (f->n_salida > FUNCION_MAX_DIM) f->n_salida = FUNCION_MAX_DIM;
@@ -1323,6 +1679,7 @@ static SombraGuardada *sombra_de_objeto(DispositivoAnacleto *d, const PdfObj *ob
 
 static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !d->doc || !s || !s->objeto) return;
     // LienzoSombra no lleva paso de fila: solo vale un lienzo compacto RGBA8.
@@ -1333,9 +1690,11 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
     if (rect_vacio_p(area)) return;
     SombraGuardada *g = sombra_de_objeto(d, s->objeto);
     if (!g) return;
-    // s->matriz es del espacio de usuario de la página a píxeles; la CTM del
-    // dispositivo y el origen del destino rematan el paso al lienzo.
-    Matriz m = matriz_mul(matriz_lienzo(d, e), matriz_mul(s->matriz, g->matriz));
+    // El punto de sombreado pasa, en este orden, por el /Matrix del sombreado
+    // (g), la CTM del intérprete (s->matriz, espacio de usuario de la página),
+    // la CTM del dispositivo (píxeles) y la traslación del origen del destino
+    // (lienzo), que ya lleva matriz_lienzo.
+    Matriz m = matriz_mul(g->matriz, matriz_mul(s->matriz, matriz_lienzo(d, e)));
     LienzoSombra ls = {lienzo_ancho(d->destino), lienzo_alto(d->destino), 4,
                        lienzo_datos(d->destino)};
     EvalSombra ev = {g->funcion, g->ncomp};
@@ -1345,6 +1704,15 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
 }
 
 // ------------------------------------------------------------------ imágenes
+
+// Anota un fallo de dibujo no fatal. La vtable no puede devolver estado, así
+// que el primer error se guarda en el dispositivo y se avisa por stderr: un
+// fallo de imagen no debe quedarse como una página en blanco silenciosa.
+static void anotar_error(DispositivoAnacleto *d, AEstado estado, const char *que) {
+    if (estado == A_OK || d->ultimo_error != A_OK) return;
+    d->ultimo_error = estado;
+    fprintf(stderr, "anacleto: %s: error %d\n", que, (int)estado);
+}
 
 // Nombre de filtro de una imagen inline al enum del módulo.
 static ImFiltro filtro_inline(const char *f) {
@@ -1364,7 +1732,7 @@ static ImFiltro filtro_inline(const char *f) {
 static void imagen_inline(DispositivoAnacleto *d, Estado *e, const ImagenPintada *im,
                           const Clip *clip) {
     Rect unidad = {0, 0, 1, 1};
-    Matriz m_dev = matriz_mul(e->ctm, im->matriz);
+    Matriz m_dev = matriz_mul(im->matriz, e->ctm);
     Rect area = rect_interseca(caja_transformada(unidad, m_dev),
                                recorte_operacion(d, e, clip));
     if (rect_vacio_p(area)) return;
@@ -1393,30 +1761,37 @@ static void imagen_inline(DispositivoAnacleto *d, Estado *e, const ImagenPintada
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     ImagenReducida red;
-    if (imagen_decodificar(&fi, w, h, &red) != A_OK) return;
+    AEstado estado = imagen_decodificar(&fi, w, h, &red);
+    if (estado != A_OK) {
+        anotar_error(d, estado, "imagen inline");
+        return;
+    }
     marcar_sucio(d, area);
-    imagen_dibujar_reducida(&red, d->destino,
-                            matriz_mul(traslacion(-d->origen.x, -d->origen.y), m_dev),
-                            rect_trasladar(area, -d->origen.x, -d->origen.y));
+    estado = imagen_dibujar_reducida(&red, d->destino,
+                                     matriz_mul(m_dev, traslacion(-d->origen.x, -d->origen.y)),
+                                     rect_trasladar(area, -d->origen.x, -d->origen.y));
+    anotar_error(d, estado, "imagen inline");
     imagen_reducida_liberar(&red);
 }
 
 static void imagen(void *base, const ImagenPintada *im, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !im) return;
     if (im->objeto) {
         if (!d->doc) return;
         Rect unidad = {0, 0, 1, 1};
         // im->matriz es el cuadrado unidad al espacio de usuario de la página.
-        Matriz m_dev = matriz_mul(e->ctm, im->matriz);
+        Matriz m_dev = matriz_mul(im->matriz, e->ctm);
         Rect area = rect_interseca(caja_transformada(unidad, m_dev),
                                    recorte_operacion(d, e, clip));
         if (rect_vacio_p(area)) return;
         marcar_sucio(d, area);
-        imagen_dibujar(d->doc, im->objeto, d->destino,
-                       matriz_mul(traslacion(-d->origen.x, -d->origen.y), m_dev),
-                       rect_trasladar(area, -d->origen.x, -d->origen.y));
+        AEstado estado = imagen_dibujar(d->doc, im->objeto, d->destino,
+                                        matriz_mul(m_dev, traslacion(-d->origen.x, -d->origen.y)),
+                                        rect_trasladar(area, -d->origen.x, -d->origen.y));
+        anotar_error(d, estado, "imagen");
     } else {
         imagen_inline(d, e, im, clip);
     }
@@ -1438,8 +1813,10 @@ static void celda_pintar(void *ctx, const Patron *hijo, Matriz m, Rect region) {
     dispositivo_guardar(&d->base);
     if (d->n_estado <= base_n) return;
     Estado *e = estado_actual(d);
-    // El contenido de la celda se interpreta como si su matriz fuese la CTM.
-    e->ctm = matriz_mul(traslacion(d->origen.x, d->origen.y), m);
+    // El contenido de la celda se interpreta como si su matriz fuese la CTM:
+    // m va del espacio del patrón al del lienzo y se deshace la traslación del
+    // origen para volver al espacio de dispositivo.
+    e->ctm = matriz_mul(m, traslacion(d->origen.x, d->origen.y));
     e->clip = rect_interseca(e->clip, rect_trasladar(region, d->origen.x, d->origen.y));
     c->profundidad++;
     contenido_ejecutar_bytes(d->doc, datos, n, (PdfObj *)recursos, &d->base, d, NULL);
@@ -1471,6 +1848,7 @@ void dispositivo_rellenar_patron(Dispositivo *base, const RutaContenido *r, int 
                                 const Patron *p, Matriz m) {
     (void)regla;  // el recorte exacto del camino no lo da el rasterizador
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !r || !p) return;
     Rect area = rect_interseca(caja_transformada(r->caja, e->ctm),
@@ -1484,7 +1862,7 @@ void dispositivo_rellenar_patron(Dispositivo *base, const RutaContenido *r, int 
         pintor_patron_color(d->pintor_patron, celda_color, &d->celda);
     }
     marcar_sucio(d, area);
-    patron_pintar(d->pintor_patron, p, matriz_mul(matriz_lienzo(d, e), m),
+    patron_pintar(d->pintor_patron, p, matriz_mul(m, matriz_lienzo(d, e)),
                   rect_trasladar(area, -d->origen.x, -d->origen.y), celda_pintar, &d->celda);
 }
 
@@ -1502,13 +1880,15 @@ static void grupo_fin(void *base);
 // /BBox: escala y traslación, sin rotación. Ese ajuste se pone como CTM del
 // dispositivo y el intérprete interno arranca en identidad, así que sus
 // coordenadas (las del formulario) salen ya en píxeles del lienzo de la máscara.
-// Es lo que se puede hacer con lo que llega: Grupo trae la caja pero no la CTM
-// con que se aplicó la máscara, así que con un grupo girado o torcido el ajuste
-// es aproximado (la caja envolvente de una CTM girada es mayor que la CTM). El
-// /Matrix del formulario no se aplica aparte: el ajuste ya supone que su /BBox
-// cae en la caja del grupo.
+// `ctm` es la CTM del dispositivo al abrir el grupo: su signo en y decide si el
+// ajuste debe voltear, porque el BBox del formulario tiene la y hacia arriba y
+// los píxeles hacia abajo. Es lo que se puede hacer con lo que llega: Grupo trae
+// la caja pero no la CTM con que se aplicó la máscara, así que con un grupo
+// girado o torcido el ajuste es aproximado (la caja envolvente de una CTM girada
+// es mayor que la CTM). El /Matrix del formulario no se aplica aparte: el ajuste
+// ya supone que su /BBox cae en la caja del grupo.
 static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona,
-                          Rect area, Lienzo *lienzo, Pintor **pincel) {
+                          Rect area, Matriz ctm, Lienzo *lienzo, Pintor **pincel) {
     if (!d->doc || !smask || !lienzo || !pincel) return 0;
     if (d->profundidad_mascara >= MASCARA_PROFUNDIDAD) return 0;
     const PdfObj *form = pdf_dict_get(smask, "G");
@@ -1529,7 +1909,16 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona
         return 0;
     double sx = ancho_zona / ancho_caja, sy = alto_zona / alto_caja;
     if (!isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) return 0;
-    Matriz ajuste = {sx, 0, 0, sy, zona.x0 - caja.x0 * sx, zona.y0 - caja.y0 * sy};
+    // La y del BBox del formulario crece hacia arriba y la de los píxeles hacia
+    // abajo. Con la página normal la CTM del dispositivo tiene d < 0 (volteo),
+    // así que el borde inferior del formulario es el de arriba de la zona: se
+    // conserva ese signo para no pintar la máscara espejada en vertical.
+    double ty = zona.y0 - caja.y0 * sy;
+    if (ctm.d < 0) {
+        sy = -sy;
+        ty = zona.y1 - caja.y0 * sy;
+    }
+    Matriz ajuste = {sx, 0, 0, sy, zona.x0 - caja.x0 * sx, ty};
 
     size_t n = 0;
     uint8_t *datos = pdf_stream(form, &n);
@@ -1579,13 +1968,14 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona
 
 // Prepara la máscara de un grupo: toma un lienzo de la reserva, pinta el /G y
 // lo convierte en un canal gris. La vista queda en `g`. Si no se puede pintar,
-// el grupo se compondrá sin máscara.
+// el grupo se compondrá sin máscara. `ctm` es la CTM del dispositivo al abrir el
+// grupo (ver mascara_pintar).
 static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect zona,
-                             Rect area, int ancho, int alto, GrupoTrans *g) {
+                             Rect area, Matriz ctm, int ancho, int alto, GrupoTrans *g) {
     Pintor *pincel = NULL;
     Lienzo *l = lienzo_tomar(d, ancho, alto, &pincel);
     if (!l) return;
-    if (!mascara_pintar(d, grupo->mascara, zona, area, l, &pincel)) {
+    if (!mascara_pintar(d, grupo->mascara, zona, area, ctm, l, &pincel)) {
         lienzo_devolver(d, l, (Rect){0, 0, ancho, alto}, pincel);
         return;
     }
@@ -1610,6 +2000,23 @@ static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect zo
 static void grupo_inicio(void *base, const Grupo *grupo) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!grupo) return;
+
+    // Dentro de una textura reutilizada no se dibuja nada: solo se guarda el
+    // estado (para que lo que el contenido cambie no salga del grupo) y se
+    // lleva la cuenta de los grupos anidados que hay que cerrar.
+    if (d->saltar > 0) {
+        size_t estado_n = d->n_estado;
+        dispositivo_guardar(&d->base);
+        if (d->n_estado <= estado_n) return;
+        GrupoTrans g;
+        memset(&g, 0, sizeof g);
+        g.estado_n = estado_n;
+        g.saltado = 1;
+        if (grupo_empujar(d, &g)) d->saltar++;
+        else dispositivo_restaurar(&d->base);
+        return;
+    }
+
     size_t estado_n = d->n_estado;
     dispositivo_guardar(&d->base);
     if (d->n_estado <= estado_n) return;  // sin memoria para guardar el estado
@@ -1620,26 +2027,80 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
         e->clip = rect_interseca(e->clip, zona);
     }
 
+    ModoFusion modo = trans_modo_por_nombre(grupo->fusion);
+    // Sin modo de fusión ni máscara el grupo no aísla: se pinta sobre el
+    // destino y sus pintadas ya ensucian la zona del padre.
+    int aislar = grupo->aislado || grupo->knockout || modo != TRANS_NORMAL ||
+                 grupo->mascara != NULL;
+    Rect area = rect_vacio();
+    if (aislar && d->destino && !rect_vacio_p(e->clip))
+        area = rect_pixeles(rect_interseca(e->clip, rect_destino(d)));
+
+    // ¿Se puede reutilizar una textura ya dibujada? La clave no lleva la
+    // posición: una textura mayor sirve para un uso menor, reescalada. Solo se
+    // cachean grupos realmente aislados (/I), que son los de un Form XObject
+    // con /Group de transparencia: los grupos implícitos (sombreado con /BM,
+    // máscaras) no tienen identidad estable con la que distinguirse.
+    uint64_t firma = 0;
+    unsigned usos = 0;
+    Textura *textura = NULL;
+    int cacheable = grupo->aislado && !grupo->mascara && !rect_vacio_p(zona) &&
+                    rect_finito(zona) && !rect_vacio_p(area) &&
+                    (area.x1 - area.x0) > 0 && (area.y1 - area.y0) > 0;
+    if (cacheable) {
+        firma = firma_textura(d, e, grupo, zona, area);
+        usos = textura_anotar_uso(d, firma);
+        // Solo se reutiliza una clave que ya se ha visto repetirse: una
+        // colisión entre dos objetos distintos es mucho menos probable así.
+        if (usos >= TEXTURA_USOS_MIN)
+            textura = textura_buscar(d, grupo->mascara, firma, (int)d->n_grupos,
+                                     pixeles_de(area.x1 - area.x0),
+                                     pixeles_de(area.y1 - area.y0));
+    }
+    d->hay_recorte_forma = 0;  // la forma del recorte vale para un solo grupo
+
     GrupoTrans g;
     memset(&g, 0, sizeof g);
     g.anterior = d->destino;
     g.origen_anterior = d->origen;
     g.pincel_anterior = d->pincel;
     g.pincel_lienzo_anterior = d->pincel_lienzo;
-    g.modo = trans_modo_por_nombre(grupo->fusion);
+    g.modo = modo;
     g.sucio = rect_vacio();
     g.sucio_anterior = d->sucio;
+    // El /ca del grupo llega en Grupo.alfa y se aplica al componer el grupo
+    // como un todo (11.6.4.4). El relleno y el trazo ya llevan su opacidad en
+    // cada operación, así que con /ca < 1 un relleno dentro del grupo se
+    // multiplica dos veces; el sombreado, en cambio, no la recibe en ningún
+    // otro sitio. Se prefiere eso a perder /ca en los sombreados.
+    g.alfa = (float)grupo->alfa;
     g.estado_n = estado_n;
+    g.cacheable = cacheable;
+    g.firma = firma;
+    g.profundidad = (int)d->n_grupos;
+    g.usos = usos;
 
-    // Sin modo de fusión ni máscara el grupo no aísla: se pinta sobre el
-    // destino y sus pintadas ya ensucian la zona del padre.
-    int aislar = grupo->aislado || grupo->knockout || g.modo != TRANS_NORMAL ||
-                 grupo->mascara != NULL;
-    if (aislar && d->destino && !rect_vacio_p(e->clip)) {
-        Rect area = rect_pixeles(rect_interseca(e->clip, rect_destino(d)));
+    if (textura) {
+        // Se omite el contenido y se compone la textura al cerrar, en el mismo
+        // punto del flujo en que se habría pintado el grupo.
+        g.textura = textura;
+        g.area = area;
+        g.saltado = 1;
+        if (grupo_empujar(d, &g)) {
+            d->saltar = 1;
+#ifdef ANACLETO_PRUEBAS
+            d->texturas_reutilizadas++;
+#endif
+        } else {
+            dispositivo_restaurar(&d->base);
+        }
+        return;
+    }
+
+    if (!rect_vacio_p(area)) {
         int ancho = pixeles_de(area.x1 - area.x0);
         int alto = pixeles_de(area.y1 - area.y0);
-        if (!rect_vacio_p(area) && ancho > 0 && alto > 0) {
+        if (ancho > 0 && alto > 0) {
             Pintor *aparcado = NULL;
             Lienzo *l = lienzo_tomar(d, ancho, alto, &aparcado);
             if (l) {
@@ -1652,7 +2113,8 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
                 d->pincel_lienzo = aparcado ? l : NULL;
                 // La máscara suave va en su propio lienzo, del mismo tamaño y
                 // origen que el del grupo.
-                if (grupo->mascara) mascara_preparar(d, grupo, zona, area, ancho, alto, &g);
+                if (grupo->mascara)
+                    mascara_preparar(d, grupo, zona, area, e->ctm, ancho, alto, &g);
             }
         }
     }
@@ -1679,6 +2141,24 @@ static void grupo_fin(void *base) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->n_grupos == 0) return;
     GrupoTrans g = d->grupos[--d->n_grupos];
+    if (g.saltado) {
+        if (g.textura) {
+            d->destino = g.anterior;
+            d->origen = g.origen_anterior;
+            d->pincel = g.pincel_anterior;
+            d->pincel_lienzo = g.pincel_lienzo_anterior;
+            textura_componer(d, g.textura, g.area, g.modo, g.alfa);
+            Rect en_padre = rect_vacio();
+            if (d->destino)
+                en_padre = rect_interseca(
+                    rect_trasladar(g.area, -g.origen_anterior.x, -g.origen_anterior.y),
+                    rect_lienzo(d->destino));
+            d->sucio = rect_union(g.sucio_anterior, en_padre);
+        }
+        while (d->n_estado > g.estado_n) dispositivo_restaurar(&d->base);
+        if (d->saltar > 0) d->saltar--;
+        return;
+    }
     if (g.lienzo) {
         Rect sucio_grupo = d->sucio;
         d->destino = g.anterior;
@@ -1698,7 +2178,7 @@ static void grupo_fin(void *base) {
                 memset(&paso, 0, sizeof paso);
                 paso.lienzo = fuente;
                 paso.modo = g.modo;
-                paso.alfa = 1.0f;
+                paso.alfa = g.alfa;
                 paso.mascara = g.tiene_mascara ? &g.mascara : NULL;
                 paso.aislado = 1;
                 trans_componer(&destino, &paso,
@@ -1708,6 +2188,10 @@ static void grupo_fin(void *base) {
         }
         // La zona compuesta también ensucia el lienzo del padre.
         d->sucio = rect_union(g.sucio_anterior, en_padre);
+        // Lo que se repite mucho se guarda como textura antes de reciclar el
+        // lienzo: la próxima vez se compone en vez de reinterpretarse.
+        if (g.cacheable && g.usos >= TEXTURA_USOS_MIN && !rect_vacio_p(sucio_grupo))
+            textura_guardar(d, &g);
         lienzo_devolver(d, g.lienzo, sucio_grupo, pincel_grupo);
     }
     if (g.lienzo_mascara)
@@ -1769,10 +2253,19 @@ void dispositivo_libre(Dispositivo *base) {
         sombra_pdf_libre(&d->sombras[i].datos);
     }
     free(d->sombras);
+    for (int i = 0; i < d->n_texturas; i++) free(d->texturas[i].datos);
+    free(d->texturas);
     if (d->pintor_patron) pintor_patron_libre(d->pintor_patron);
     if (d->pincel) pintor_libre(d->pincel);
     free(d);
 }
+
+#ifdef ANACLETO_PRUEBAS
+unsigned long dispositivo_texturas_reutilizadas(const Dispositivo *base) {
+    const DispositivoAnacleto *d = (const DispositivoAnacleto *)base;
+    return d ? d->texturas_reutilizadas : 0;
+}
+#endif
 
 // ------------------------------------------------------------------ estado
 
@@ -1785,7 +2278,9 @@ void dispositivo_matriz(Dispositivo *base, Matriz m) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!d) return;
     Estado *e = estado_actual(d);
-    e->ctm = matriz_mul(e->ctm, m);
+    // Como cm: la nueva matriz se aplica a la coordenada de usuario antes que
+    // la CTM ya vigente.
+    e->ctm = matriz_mul(m, e->ctm);
 }
 
 void dispositivo_color_relleno(Dispositivo *base, Color c) {
@@ -1805,7 +2300,7 @@ void dispositivo_grosor(Dispositivo *base, double grosor) {
 
 void dispositivo_guion(Dispositivo *base, const double *guion, int n, double fase) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
-    if (!d) return;
+    if (!d || d->saltar) return;  // su arena no crece por contenido ya dibujado
     Estado *e = estado_actual(d);
     e->guion = guion_guardar(d, guion, n);
     e->nguion = e->guion ? n : 0;

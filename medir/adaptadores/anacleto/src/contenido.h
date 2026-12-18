@@ -61,6 +61,11 @@ typedef struct {
     Rect caja;  // intersección de las cajas; rect_vacio_p si no queda nada
 } Clip;
 
+// El recorte de texto (Tr 4-7) se acumula aquí como uno más: se registra al
+// mostrar la cadena y q/Q lo restaura. En los modos de trazo (5 y 7) se usa el
+// contorno relleno del glifo: Recorte solo lleva una regla de relleno y el
+// trazador no devuelve geometría.
+
 // ------------------------------------------------------------------ operaciones
 
 typedef struct {
@@ -95,6 +100,7 @@ typedef struct {
     const PdfObj *mascara;    // /SMask del ExtGState, ya resuelto, o NULL
     int mascara_luminancia;
     const char *fusion;       // /BM del grupo, terminado en cero ("Normal"...)
+    double alfa;              // /ca vigente al abrir el grupo (alfa no estriado)
     int aislado;              // /I
     int knockout;             // /K
     Rect caja;                // /BBox del grupo, en espacio de página

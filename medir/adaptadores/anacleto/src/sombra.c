@@ -145,12 +145,19 @@ void sombra_color_estandar(void *ctx, const double *comp, float rgb[3]) {
     }
 }
 
+// Recorta un componente a [0, 1]. Un NaN pasa tal cual, como antes: no es
+// menor que 0 ni mayor que 1, y a_byte lo convierte en 0.
+static inline float recortar01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
 static inline void aplicar_color(const SombraDef *def, const double *comp, float rgb[3]) {
     if (!def->a_rgb && def->ncomp == 3) {
-        for (int i = 0; i < 3; i++) {
-            float v = (float)comp[i];
-            rgb[i] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
-        }
+        // Caso corriente de la malla: tres componentes y sin máscara propia.
+        // Recorte directo de cada componente, sin bucle ni llamada.
+        rgb[0] = recortar01((float)comp[0]);
+        rgb[1] = recortar01((float)comp[1]);
+        rgb[2] = recortar01((float)comp[2]);
         return;
     }
     if (def->a_rgb) def->a_rgb(def->ctx_color, comp, rgb);
@@ -272,14 +279,23 @@ static void malla_terminar(Malla *m) {
             float *p = m->acum + 4 * ((size_t)y * (size_t)m->ancho + (size_t)x);
             if (!(p[3] > 0.0f)) continue;
             float w = p[3] > 1.0f ? 1.0f : p[3];
+            int px = m->x0 + x, py = m->y0 + y;
             float fondo[3];
-            lienzo_leer(m->l, m->x0 + x, m->y0 + y, fondo);
+            lienzo_leer(m->l, px, py, fondo);
             float rgb[3] = {
                 p[0] + (1.0f - w) * fondo[0],
                 p[1] + (1.0f - w) * fondo[1],
                 p[2] + (1.0f - w) * fondo[2],
             };
-            lienzo_poner(m->l, m->x0 + x, m->y0 + y, rgb);
+            // El búfer ya trae el color premultiplicado (w·C) y el peso w: la
+            // cobertura se guarda como alfa en vez de forzar el píxel a opaco.
+            // Sobre fondo transparente queda (w·C, w) en 8 bits, y la
+            // composición final sobre blanco da w·C + (1-w)·blanco: el borde no
+            // sale a oscuras ni pierde tono en una SMask.
+            unsigned char *q = lienzo_pixel(m->l, px, py);
+            float alfa = m->l->canales == 4 ? w + (1.0f - w) * (q[3] / 255.0f) : 1.0f;
+            lienzo_poner(m->l, px, py, rgb);
+            if (m->l->canales == 4) q[3] = a_byte(alfa);
         }
     }
     free(m->acum);
@@ -452,6 +468,10 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
         return;
     }
 
+    // Con tres componentes y sin máscara de color, el recorte del interior es
+    // directo: se decide una vez por triángulo.
+    const int color_directo = !def->a_rgb && ncomp == 3;
+
     for (int y = iy0; y <= iy1; y += BLOQUE) {
         int y1 = y + BLOQUE - 1;
         if (y1 > iy1) y1 = iy1;
@@ -477,7 +497,15 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
             double max2 = r2 + fmax(0.0, ex2) + fmax(0.0, ey2);
             if (max0 < -g.u0 || max1 < -g.u1 || max2 < -g.u2) continue;  // no lo toca
             if (min0 >= g.u0 && min1 >= g.u1 && min2 >= g.u2) {
-                // Bloque cubierto entero: cobertura 1 y color por incrementos.
+                // Bloque cubierto entero: cobertura 1. Las componentes son
+                // afines en x, así que el valor del borde izquierdo de cada fila
+                // y su incremento por x se calculan una vez por fila.
+                //
+                // La normalización se mantiene: rr0, rr1 y rr2 se acumulan con
+                // sumas en coma flotante (derivan del área) e inv_area es un
+                // recíproco redondeado, así que l0+l1+l2 no es exactamente 1
+                // (cada producto redondea y la suma también) y dividir por la
+                // suma sigue cambiando el color. No se puede quitar.
                 double rr0 = r0, rr1 = r1, rr2 = r2;
                 for (int j = 0; j < alto; j++) {
                     double l0 = rr0 * g.inv_area;
@@ -492,10 +520,24 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
                         dc[k] = (g.d0x * ca[k] + g.d1x * cb[k] + g.d2x * cc[k]) *
                                 g.inv_area * isuma;
                     }
-                    for (int i = 0; i < ancho; i++) {
-                        aplicar_color(def, comp, rgb);
-                        malla_frag(m, x + i, y + j, 1.0f, rgb);
-                        for (int k = 0; k < ncomp; k++) comp[k] += dc[k];
+                    if (color_directo) {
+                        // Tres componentes y sin máscara: recorte en línea, sin
+                        // volver a mirar la definición en cada píxel.
+                        for (int i = 0; i < ancho; i++) {
+                            rgb[0] = recortar01((float)comp[0]);
+                            rgb[1] = recortar01((float)comp[1]);
+                            rgb[2] = recortar01((float)comp[2]);
+                            malla_frag(m, x + i, y + j, 1.0f, rgb);
+                            comp[0] += dc[0];
+                            comp[1] += dc[1];
+                            comp[2] += dc[2];
+                        }
+                    } else {
+                        for (int i = 0; i < ancho; i++) {
+                            aplicar_color(def, comp, rgb);
+                            malla_frag(m, x + i, y + j, 1.0f, rgb);
+                            for (int k = 0; k < ncomp; k++) comp[k] += dc[k];
+                        }
                     }
                     rr0 += g.d0y; rr1 += g.d1y; rr2 += g.d2y;
                 }

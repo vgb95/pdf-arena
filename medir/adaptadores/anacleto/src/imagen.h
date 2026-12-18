@@ -5,9 +5,10 @@
 // descomprime por filas y se reduce por media de cajas mientras se lee: nunca
 // se guarda la imagen entera. Los tamaños y los contadores son de 64 bits.
 // Cubre además los espacios de color (DeviceGray/RGB/CMYK, Indexed y ICCBased a
-// través de su /Alternate), /Decode, /ImageMask, /SMask, los predictores
-// PNG/TIFF y los filtros ASCIIHex, ASCII85, RunLength y LZW (DCT/JPX se
-// rechazan de momento), y el dibujo bilineal en el lienzo.
+// través de su /Alternate), /Decode, /ImageMask, /SMask, /Mask (imagen o clave
+// de color), los predictores PNG/TIFF y los filtros ASCIIHex, ASCII85,
+// RunLength y LZW (DCT/JPX se rechazan de momento), y el dibujo bilineal en el
+// lienzo.
 #ifndef ANACLETO_IMAGEN_H
 #define ANACLETO_IMAGEN_H
 
@@ -43,13 +44,14 @@ typedef enum {
 // Imagen PDF ya desreferenciada del diccionario; la rellena el puente con el
 // analizador (pdf_imagen_fuente). Todo lo que puede ser enorme es de 64 bits.
 //
-// Propiedad de la memoria: datos, paleta, decodifica y smask apuntan a lo que
-// reserva el puente. El módulo no las libera ni las copia mientras decodifica,
-// y deben seguir vivas durante toda la decodificación. Los búferes de datos
-// (datos y el de cada /SMask) los libera quien llama a pdf_imagen_fuente;
-// imagen_dibujar, como consumidor final, ya lo hace al terminar.
-// n_paleta y n_decodifica declaran cuántos bytes/valores válidos hay en cada
-// una para poder validarlas.
+// Propiedad de la memoria: datos, paleta, decodifica, smask, mascara_dura y
+// clave_color apuntan a lo que reserva el puente. El módulo no las libera ni
+// las copia mientras decodifica, y deben seguir vivas durante toda la
+// decodificación. Los búferes de datos (datos y el de cada /SMask o /Mask de
+// imagen) los libera quien llama a pdf_imagen_fuente; imagen_dibujar, como
+// consumidor final, ya lo hace al terminar.
+// n_paleta, n_decodifica y n_clave_color declaran cuántos bytes/valores
+// válidos hay en cada una para poder validarlas.
 typedef struct FuenteImagen {
     int64_t ancho, alto;       // píxeles; se admite hasta 2^31-1 por lado
     int bpc;                   // bits por componente: 1, 2, 4 u 8
@@ -73,6 +75,16 @@ typedef struct FuenteImagen {
     int bpc_predictor;         // /BitsPerComponent del predictor (0 = bpc)
     int lzw_sin_temprano;       // /EarlyChange 0
     const struct FuenteImagen *smask;  // /SMask suave, o NULL
+    // /Mask dura, que se aplica al alfa como el /SMask. El puente la rellena
+    // con una de las dos formas (el /Mask es una cosa u otra):
+    // - mascara_dura: imagen del flujo /Mask, de 1 bit y con /ImageMask
+    //   implícita (bpc 1, componentes 1); su /Decode se respeta.
+    // - clave_color: los 2*n valores [min max] por componente del array
+    //   /Mask, con n_clave_color su longitud. Se compara con la muestra tal
+    //   como llega del flujo, antes de /Decode; en Indexed, con el índice.
+    const struct FuenteImagen *mascara_dura;  // /Mask de imagen, o NULL
+    const double *clave_color;               // /Mask de clave de color, o NULL
+    int n_clave_color;                       // valores válidos de clave_color
 } FuenteImagen;
 
 // Imagen ya reducida: es lo único que se materializa.
@@ -113,7 +125,7 @@ AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, R
 AEstado imagen_dibujar(PdfDoc *d, const PdfObj *obj, Lienzo *l, Matriz m, Rect clip);
 
 // Puente con el analizador: rellena f con el diccionario y el flujo de obj
-// (resolviendo referencias, /SMask, ICCBased -> /Alternate, etc.). Lo
+// (resolviendo referencias, /SMask, /Mask, ICCBased -> /Alternate, etc.). Lo
 // implementa el módulo del analizador o el adaptador de la arena.
 AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f);
 

@@ -1,12 +1,18 @@
 // test_contenido.c: pruebas del intérprete de contenido con un dispositivo
 // grabador que apunta lo que dibuja el intérprete.
 //
-// No abre ningún PDF: todo el contenido se pasa como bytes sueltos, así que
-// solo hacen falta las cabeceras. Devuelve 0 si todo pasa.
+// Casi todo el contenido se pasa como bytes sueltos, así que solo hacen falta
+// las cabeceras; la prueba del ExtGState necesita recursos de verdad y abre un
+// PDF mínimo desde un temporal. Devuelve 0 si todo pasa.
+
+#define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "contenido.h"
 
@@ -15,6 +21,11 @@ typedef struct {
 
     int n_rellenar, n_trazar, n_recortar, n_texto, n_imagen, n_sombreado;
     int grupos_abiertos, grupos_max;
+
+    // Grupos recibidos, en orden: fusión y alfa.
+    int n_grupos;
+    char fusiones[8][32];
+    double alfas[8];
 
     int ultima_regla;
     Color ultimo_color;
@@ -40,6 +51,11 @@ typedef struct {
 
     size_t ultimo_clip_n;
     Rect ultimo_clip_caja;
+
+    // Clip de cada relleno, en orden: para ver lo que un Q restaura.
+    size_t clips[16];
+    Rect cajas_clip[16];
+    int n_clips;
 } Grabador;
 
 static void copia_ruta(Grabador *g, const RutaContenido *r) {
@@ -59,6 +75,11 @@ static void cb_rellenar(void *ctx, const RutaContenido *ruta, int regla, Color c
     copia_ruta(g, ruta);
     g->ultimo_clip_n = clip ? clip->n : 0;
     g->ultimo_clip_caja = clip ? clip->caja : rect_vacio();
+    if (g->n_clips < 16) {
+        g->clips[g->n_clips] = clip ? clip->n : 0;
+        g->cajas_clip[g->n_clips] = clip ? clip->caja : rect_vacio();
+        g->n_clips++;
+    }
 }
 
 static void cb_trazar(void *ctx, const RutaContenido *ruta, Color color, double opacidad,
@@ -121,7 +142,12 @@ static void cb_sombreado(void *ctx, const Sombreado *sombreado, const Clip *clip
 
 static void cb_grupo_inicio(void *ctx, const Grupo *grupo) {
     Grabador *g = (Grabador *)ctx;
-    (void)grupo;
+    if (grupo && g->n_grupos < 8) {
+        snprintf(g->fusiones[g->n_grupos], sizeof g->fusiones[0], "%s",
+                 grupo->fusion ? grupo->fusion : "");
+        g->alfas[g->n_grupos] = grupo->alfa;
+        g->n_grupos++;
+    }
     g->grupos_abiertos++;
     if (g->grupos_abiertos > g->grupos_max) g->grupos_max = g->grupos_abiertos;
 }
@@ -320,6 +346,36 @@ static void prueba_recorte_anidado(void) {
               "recorte: caja externa intacta tras el Q interno");
 }
 
+static void prueba_texto_recorte(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // Texto grande en modo 4: solo recorta. Dentro de la q el relleno lleva el
+    // recorte del glifo; el Q lo descarta.
+    int r = ejecuta(&g,
+                    "q BT /F1 100 Tf 10 10 Td 4 Tr (W) Tj ET 0 0 200 200 re f Q "
+                    "0 0 200 200 re f",
+                    NULL);
+    comprueba(&g, r == A_OK, "texto recorte: estado");
+    comprueba(&g, g.n_rellenar == 2, "texto recorte: dos rellenos");
+    comprueba(&g, g.n_clips == 2, "texto recorte: dos clips anotados");
+    if (g.n_clips == 2) {
+        Rect c = g.cajas_clip[0];
+        comprueba(&g, g.clips[0] == 1, "texto recorte: el modo 4 recorta");
+        comprueba(&g, !rect_vacio_p(c) && isfinite(c.x0) && isfinite(c.y0) &&
+                          c.x0 >= 0 && c.x1 <= 200 && c.y0 >= -100 && c.y1 <= 200,
+                  "texto recorte: caja del glifo en la zona del texto");
+        comprueba(&g, g.clips[1] == 0, "texto recorte: Q descarta el recorte");
+        comprueba(&g, g.cajas_clip[1].x0 == -INFINITY && g.cajas_clip[1].x1 == INFINITY,
+                  "texto recorte: Q restaura la caja");
+    }
+
+    // Modo 0: el texto no recorta.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "BT /F1 100 Tf 10 10 Td (W) Tj ET 0 0 200 200 re f", NULL);
+    comprueba(&g, g.n_clips == 1 && g.clips[0] == 0,
+              "texto recorte: el modo 0 no recorta");
+}
+
 static void prueba_indexado(void) {
     Grabador g;
     memset(&g, 0, sizeof g);
@@ -451,6 +507,143 @@ static void prueba_vacia(void) {
               "vacía: sin operaciones");
 }
 
+// ------------------------------------------------------------------ ExtGState
+
+// El /BM y el /ca del ExtGState solo pueden llegar al dispositivo por
+// grupo_inicio, y para probarlo hacen falta recursos con PdfObj de verdad: se
+// arma un PDF mínimo en un temporal y se abre con pdf_abrir, como en
+// test_dispositivo.
+
+typedef struct {
+    char datos[16384];
+    size_t n;
+} Salida;
+
+static void salida_texto(Salida *s, const char *formato, ...) {
+    va_list ap;
+    va_start(ap, formato);
+    int r = vsnprintf(s->datos + s->n, sizeof s->datos - s->n, formato, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= sizeof s->datos - s->n) {
+        s->n = sizeof s->datos;  // marca de desbordamiento
+        return;
+    }
+    s->n += (size_t)r;
+}
+
+// Objetos: 1 catálogo, 2 árbol de páginas, 3 página, 4 contenido, 5 recursos,
+// 6 ExtGState con /BM /Hue, /ca 0.8 y /SMask, 7 ExtGState con /BM en array,
+// /ca 0.5 y /SMask /None, 8 ExtGState neutro, 9 sombreado y 10 formulario /G.
+static void escribe_pdf_extgstate(Salida *s, size_t *off) {
+    salida_texto(s, "%%PDF-1.7\n");
+    off[1] = s->n;
+    salida_texto(s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = s->n;
+    salida_texto(s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s->n;
+    salida_texto(s, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                    "/Resources 5 0 R /Contents 4 0 R >>\nendobj\n");
+    static const char contenido[] = "/GB gs /Sh1 sh /GS2 gs /Sh1 sh /GS3 gs /Sh1 sh";
+    off[4] = s->n;
+    salida_texto(s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof contenido - 1, contenido);
+    off[5] = s->n;
+    salida_texto(s, "5 0 obj\n<< /ExtGState << /GB 6 0 R /GS2 7 0 R /GS3 8 0 R >> "
+                    "/Shading << /Sh1 9 0 R >> >>\nendobj\n");
+    off[6] = s->n;
+    salida_texto(s, "6 0 obj\n<< /Type /ExtGState /BM /Hue /ca 0.8 "
+                    "/SMask << /S /Luminosity /G 10 0 R >> >>\nendobj\n");
+    off[7] = s->n;
+    salida_texto(s, "7 0 obj\n<< /Type /ExtGState /BM [/Hue] /ca 0.5 "
+                    "/SMask /None >>\nendobj\n");
+    off[8] = s->n;
+    salida_texto(s, "8 0 obj\n<< /Type /ExtGState /BM /Normal /ca 1 >>\nendobj\n");
+    off[9] = s->n;
+    salida_texto(s, "9 0 obj\n<< /ShadingType 2 /ColorSpace /DeviceRGB "
+                    "/Coords [0 0 100 0] /Extend [true true] >>\nendobj\n");
+    static const char mascara[] = "0.5 g 0 0 100 100 re f";
+    off[10] = s->n;
+    salida_texto(s, "10 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+                    "/Group << /S /Transparency /CS /DeviceGray >> /Resources << >> "
+                    "/Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof mascara - 1, mascara);
+    size_t inicio = s->n;
+    salida_texto(s, "xref\n0 11\n0000000000 65535 f \n");
+    for (int i = 1; i <= 10; i++) salida_texto(s, "%010zu 00000 n \n", off[i]);
+    salida_texto(s, "trailer\n<< /Size 11 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                 inicio);
+}
+
+// Escribe la salida en un temporal y devuelve su ruta (0 si falla).
+static int salida_temporal(const Salida *s, char *ruta, size_t cap) {
+    if (s->n >= sizeof s->datos) return 0;
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = ".";
+    int escrito = snprintf(ruta, cap, "%s/anacleto_contenido_XXXXXX", dir);
+    if (escrito < 0 || (size_t)escrito >= cap) return 0;
+    int fd = mkstemp(ruta);
+    if (fd < 0) return 0;
+    size_t puesto = 0;
+    while (puesto < s->n) {
+        ssize_t r = write(fd, s->datos + puesto, s->n - puesto);
+        if (r <= 0) {
+            close(fd);
+            unlink(ruta);
+            return 0;
+        }
+        puesto += (size_t)r;
+    }
+    if (close(fd) != 0) {
+        unlink(ruta);
+        return 0;
+    }
+    return 1;
+}
+
+static void prueba_extgstate_grupo(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[11] = {0};
+    escribe_pdf_extgstate(&s, off);
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "extgstate: no se pudo escribir el PDF temporal");
+    if (!listo) return;
+
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);  // el mmap sigue vivo
+    comprueba(&g, e == A_OK && doc != NULL, "extgstate: abre el PDF mínimo");
+    if (!doc) return;
+    PdfPagina *pagina = pdf_pagina(doc, 1);
+    comprueba(&g, pagina != NULL, "extgstate: página 1");
+    if (pagina) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pagina, &d, &g);
+        comprueba(&g, e == A_OK, "extgstate: ejecuta el contenido");
+        comprueba(&g, g.n_sombreado == 3, "extgstate: tres sombreados");
+        comprueba(&g, g.n_grupos == 2, "extgstate: dos grupos (máscara y sombreado)");
+        comprueba(&g, g.grupos_max == 1, "extgstate: los grupos no se solapan");
+        comprueba(&g, g.grupos_abiertos == 0, "extgstate: no queda ningún grupo abierto");
+        if (g.n_grupos >= 1) {
+            comprueba(&g, strcmp(g.fusiones[0], "Hue") == 0,
+                      "extgstate: el /BM de la máscara llega al grupo");
+            comprueba(&g, cerca(g.alfas[0], 0.8),
+                      "extgstate: el /ca de la máscara llega al grupo");
+        }
+        if (g.n_grupos >= 2) {
+            comprueba(&g, strcmp(g.fusiones[1], "Hue") == 0,
+                      "extgstate: el /BM en array llega al grupo del sombreado");
+            comprueba(&g, cerca(g.alfas[1], 0.5),
+                      "extgstate: el /ca llega al grupo del sombreado");
+        }
+        pdf_pagina_libre(pagina);
+    }
+    pdf_cerrar(doc);
+}
+
 int main(void) {
     prueba_camino();
     prueba_ctm();
@@ -462,6 +655,7 @@ int main(void) {
     prueba_recorte();
     prueba_recorte_q();
     prueba_recorte_anidado();
+    prueba_texto_recorte();
     prueba_indexado();
     prueba_indexado_hival_alto();
     prueba_camino_reutiliza();
@@ -474,6 +668,7 @@ int main(void) {
     prueba_comentarios();
     prueba_limite();
     prueba_vacia();
+    prueba_extgstate_grupo();
     printf("pruebas de contenido: %d fallos\n", fallos_totales);
     return fallos_totales ? 1 : 0;
 }

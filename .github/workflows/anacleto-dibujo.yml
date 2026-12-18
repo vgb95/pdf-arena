@@ -1,10 +1,14 @@
 # Dibujo de Anacleto contra MuPDF en variantes pequeñas de los monstruos.
 #
-# Compila MuPDF 1.28.7 y los adaptadores, genera cada monstruo en pequeño con
-# generar.py (semilla nueva al azar en cada corrida, nunca fijada) y compara
-# los PPM de Anacleto con los de MuPDF (medir/test_anacleto.py --generar).
-# Se mide en macOS y en Linux x86_64, siempre en runners de GitHub Actions,
-# nunca en la máquina del usuario.
+# Compila MuPDF 1.28.7 y los adaptadores, calcula las respuestas de referencia
+# con medir/referencia.py (numpy, sin ningún lector), genera cada monstruo en
+# pequeño con generar.py (semilla nueva al azar en cada corrida, nunca fijada)
+# y compara los PPM de Anacleto con los de MuPDF o con los calculados
+# (medir/test_anacleto.py --generar). El arnés solo usa una calculada si mide
+# lo mismo que el dibujo; si no, sigue con MuPDF.
+# El dibujo se mide en macOS y en Linux x86_64; la referencia completa a 1000 px,
+# solo en Linux (es una comprobación de corrección, no de plataforma). Siempre en
+# runners de GitHub Actions, nunca en la máquina del usuario.
 name: Anacleto · dibujo
 
 on:
@@ -12,6 +16,7 @@ on:
   push:
     paths:
       - 'generar.py'
+      - 'medir/referencia.py'
       - 'medir/test_anacleto.py'
       - 'medir/adaptadores/comun.h'
       - 'medir/adaptadores/mupdf.c'
@@ -20,6 +25,7 @@ on:
   pull_request:
     paths:
       - 'generar.py'
+      - 'medir/referencia.py'
       - 'medir/test_anacleto.py'
       - 'medir/adaptadores/comun.h'
       - 'medir/adaptadores/mupdf.c'
@@ -72,6 +78,19 @@ jobs:
         continue-on-error: true
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh anacleto
 
+      # Referencias correctas de babel (p1 y p2), oraculo, guiones y ovillo, sin
+      # ningún lector: out/medidas/referencia_<monstruo>_p<N>.ppm. referencia.py
+      # calcula a 1000 px con los parámetros por defecto, así que el arnés
+      # (variantes pequeñas a 300 px) solo las usa si el tamaño coincide; si no,
+      # sigue con MuPDF. Cada monstruo se escribe en cuanto termina: un corte
+      # conserva los anteriores. Los más caros son oraculo (10 000 iteraciones
+      # por píxel) y ovillo (2500 muestras de 333 334 agujas); el paso se corta
+      # a los 30 min y el arnés corre igual con lo que haya.
+      - name: Calcular las referencias (medir/referencia.py)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: $PYTHON medir/referencia.py
+
       # La semilla de cada variante se ve en el resumen del job.
       - name: Comparar el dibujo de Anacleto con el de MuPDF
         continue-on-error: true
@@ -79,12 +98,94 @@ jobs:
 
       # always(): los pasos con continue-on-error no marcan el job como
       # fallido, así que failure() no se dispararía; interesan las variantes,
-      # el resumen y los PPM se haya fallado algo o no.
-      - name: Subir out/ (variantes, resumen y PPM)
+      # el resumen, los PPM y las referencias calculadas (out/medidas/) se
+      # haya fallado algo o no.
+      - name: Subir out/ (variantes, resumen, PPM y referencias)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: anacleto-dibujo-${{ matrix.os }}
           path: out/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # La referencia a tamaño real: monstruos completos (parámetros por defecto de
+  # generar.py) dibujados a 1000 px, que es el lado con el que calcula
+  # medir/referencia.py. En el job de dibujo las variantes son pequeñas (300 px)
+  # y la referencia calculada casi nunca encaja; aquí sí.
+  #
+  # Coste: generar los cuatro monstruos baratos son segundos (babel, oraculo y
+  # guiones pesan KB y ovillo unos 8 MB). Lo caro es referencia.py (oraculo,
+  # 10 000 iteraciones por píxel; ovillo, 2500 muestras de 333 334 agujas) y el
+  # dibujo de Anacleto de 5 páginas completas con --limite 300 cada una. Por eso
+  # el job tiene 90 minutos y los pasos caros, los suyos.
+  #
+  # Gigapixel (~2,5 GB) e infinito (~266 MB) no entran: referencia.py no calcula
+  # su respuesta, así que no habría con qué compararlos, y además son los que
+  # más tardan y ocupan.
+  #
+  # GitHub Actions no tiene continue-on-error a nivel de job: va en cada paso
+  # para que este job informe (y suba lo que haya) sin bloquear el workflow.
+  referencia:
+    name: Referencia completa a 1000 px (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar numpy (lo necesitan generar.py y referencia.py)
+        run: python -m pip install --upgrade numpy
+
+      # Con --referencia calculada el arnés no dibuja el lector de referencia:
+      # solo hace falta Anacleto, no MuPDF. Sin ASan: los monstruos completos a
+      # 1000 px ya son caros y este job mide corrección, no memoria.
+      - name: Compilar lectores/bin/anacleto
+        continue-on-error: true
+        env:
+          CC: gcc
+        run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh anacleto
+
+      # Monstruos completos, semilla nueva al azar en cada corrida (la imprime
+      # generar.py). --sufijo .peq porque medir/test_anacleto.py solo mira
+      # out/singularidad_<monstruo>.peq.pdf: el sufijo es la convención del
+      # arnés, no un parámetro del monstruo.
+      - name: Generar babel, oraculo, guiones y ovillo completos
+        continue-on-error: true
+        run: |
+          python generar.py babel --sufijo .peq
+          python generar.py oraculo --sufijo .peq
+          python generar.py guiones --sufijo .peq
+          python generar.py ovillo --sufijo .peq
+
+      # Respuestas correctas a 1000 px con los parámetros por defecto:
+      # out/medidas/referencia_<monstruo>_p<N>.ppm.
+      - name: Calcular las referencias (medir/referencia.py)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: python medir/referencia.py
+
+      # Anacleto dibuja a 1000 px y se compara solo con la calculada: las
+      # páginas sin referencia salen como SKIP, no como fallo.
+      - name: Comparar Anacleto a 1000 px con la referencia calculada
+        continue-on-error: true
+        timeout-minutes: 30
+        run: python medir/test_anacleto.py --referencia calculada --lado 1000 --pdfs babel,oraculo,guiones,ovillo --limite 300
+
+      # always(): los pasos con continue-on-error no marcan el job como
+      # fallido; interesan las referencias y los logs se haya fallado algo o no.
+      - name: Subir out/medidas y out/logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anacleto-referencia
+          path: |
+            out/medidas/
+            out/logs/
           if-no-files-found: ignore
           retention-days: 14

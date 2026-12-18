@@ -3,9 +3,9 @@
 // PDFs minúsculos escritos a mano en memoria y abiertos desde un fichero
 // temporal, como en test_pdf: una imagen RGB con /Decode, una Indexed con
 // paleta (y otra con paleta más larga que las entradas), una ImageMask, una con
-// /SMask y otra con /Mask de flujo, filtros ya decodificados (Flate) y
-// pendientes (DCT), longitudes reales de /Decode y de la paleta, y rechazos.
-// Devuelve 0 si todo pasa.
+// /SMask, otra con /Mask de flujo y otra con /Mask de array (clave de color),
+// filtros ya decodificados (Flate) y pendientes (DCT), longitudes reales de
+// /Decode y de la paleta, y rechazos. Devuelve 0 si todo pasa.
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -262,8 +262,10 @@ static void zlib_almacenado(Buf *b, const uint8_t *p, size_t n) {
 static void liberar_fuente(FuenteImagen *f) {
     free((void *)f->datos);
     if (f->smask) free((void *)f->smask->datos);
+    if (f->mascara_dura) free((void *)f->mascara_dura->datos);
     f->datos = NULL;
     f->smask = NULL;
+    f->mascara_dura = NULL;
 }
 
 // ------------------------------------------------------------------ pruebas
@@ -415,7 +417,9 @@ static void prueba_smask(void) {
     pdf_cerrar(d);
 }
 
-// Sin /SMask, un /Mask de flujo hace de alfa.
+// /Mask de flujo: máscara dura de 1 bit que multiplica el alfa. Aunque el
+// diccionario no declare /ImageMask, el puente la interpreta como esténcil y
+// respeta su /Decode.
 static void prueba_mask_flujo(void) {
     static const uint8_t rgb[3] = {0, 255, 0};
     static const uint8_t opaco[1] = {0x80};
@@ -424,8 +428,10 @@ static void prueba_mask_flujo(void) {
                   "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
                   "/Mask 5 0 R",
                   rgb, sizeof rgb);
-    objeto_imagen(&c[1], "/Width 1 /Height 1 /ImageMask true /Decode [1 0]", opaco,
-                  sizeof opaco);
+    objeto_imagen(&c[1],
+                  "/Width 1 /Height 1 /BitsPerComponent 1 /ColorSpace /DeviceGray "
+                  "/Decode [1 0]",
+                  opaco, sizeof opaco);
     PdfDoc *d = abrir_pdf(c, 2);
     b_liberar(&c[0]);
     b_liberar(&c[1]);
@@ -434,8 +440,54 @@ static void prueba_mask_flujo(void) {
 
     FuenteImagen f;
     COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
-    COMPROBAR(f.smask != NULL);
-    if (f.smask) COMPROBAR(f.smask->mascara == 1);
+    COMPROBAR(f.smask == NULL);
+    COMPROBAR(f.mascara_dura != NULL);
+    if (f.mascara_dura) {
+        COMPROBAR(f.mascara_dura->mascara == 1);
+        COMPROBAR_IGUAL(f.mascara_dura->bpc, 1);
+        COMPROBAR_IGUAL(f.mascara_dura->componentes, 1);
+        COMPROBAR_IGUAL(f.mascara_dura->ancho, 1);
+        COMPROBAR_IGUAL(f.mascara_dura->alto, 1);
+        COMPROBAR(f.mascara_dura->datos != NULL);
+        COMPROBAR_IGUAL(f.mascara_dura->n_datos, 1);
+        if (f.mascara_dura->datos) COMPROBAR(f.mascara_dura->datos[0] == 0x80);
+        COMPROBAR(f.mascara_dura->decodifica != NULL);
+        if (f.mascara_dura->decodifica) {
+            COMPROBAR(f.mascara_dura->decodifica[0] == 1.0);
+            COMPROBAR(f.mascara_dura->decodifica[1] == 0.0);
+        }
+    }
+    liberar_fuente(&f);
+    pdf_cerrar(d);
+}
+
+// /Mask de array: clave de color [min max] por componente. Va en su ranura sin
+// pisar el /Decode de la imagen.
+static void prueba_mask_clave(void) {
+    static const uint8_t rgb[6] = {255, 0, 0, 0, 255, 0};
+    Buf c[1] = {{0}};
+    objeto_imagen(&c[0],
+                  "/Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB "
+                  "/Decode [1 0 0 1 1 0] /Mask [255 255 0 0 0 0]",
+                  rgb, sizeof rgb);
+    PdfDoc *d = abrir_pdf(c, 1);
+    b_liberar(&c[0]);
+    COMPROBAR(d != NULL);
+    if (!d) return;
+
+    FuenteImagen f;
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.mascara_dura == NULL);
+    COMPROBAR(f.clave_color != NULL);
+    COMPROBAR_IGUAL(f.n_clave_color, 6);
+    if (f.clave_color) {
+        COMPROBAR(f.clave_color[0] == 255.0 && f.clave_color[1] == 255.0);
+        COMPROBAR(f.clave_color[2] == 0.0 && f.clave_color[3] == 0.0);
+        COMPROBAR(f.clave_color[4] == 0.0 && f.clave_color[5] == 0.0);
+    }
+    COMPROBAR(f.decodifica != NULL);
+    COMPROBAR_IGUAL(f.n_decodifica, 6);
+    if (f.decodifica) COMPROBAR(f.decodifica[0] == 1.0 && f.decodifica[1] == 0.0);
     liberar_fuente(&f);
     pdf_cerrar(d);
 }
@@ -558,6 +610,7 @@ int main(void) {
     prueba_mascara();
     prueba_smask();
     prueba_mask_flujo();
+    prueba_mask_clave();
     prueba_filtros();
     prueba_longitudes();
     prueba_rechazos();

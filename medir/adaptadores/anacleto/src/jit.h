@@ -2,8 +2,8 @@
 //
 // La interfaz es mínima: compilar un flujo de bytes, evaluarlo con unas entradas y
 // liberarlo. En las arquitecturas sin compilador nativo (todo menos ARM64 y x86-64)
-// jit_disponible() devuelve 0 y jit_compilar() devuelve NULL: el llamador usa su
-// propio intérprete.
+// jit_disponible() devuelve 0 y jit_compilar() devuelve NULL: el llamador usa
+// jit_interpretar(), el intérprete de respaldo, que existe en todas.
 #ifndef ANACLETO_JIT_H
 #define ANACLETO_JIT_H
 
@@ -27,12 +27,13 @@ void jit_libre(JitFunc *f);
 // 1 si esta arquitectura tiene compilador nativo, 0 si solo hay intérprete.
 int jit_disponible(void);
 
-#ifdef ANACLETO_PRUEBAS
-// Solo para las pruebas: evalúa el flujo con el intérprete de respaldo, con la
-// misma convención de resultado que jit_eval.
+// Evalúa el flujo con el intérprete de respaldo, con la misma convención de
+// resultado que jit_eval. Existe en todas las compilaciones: el dispositivo la
+// usa cuando jit_compilar() no da código.
 int jit_interpretar(const uint8_t *codigo, size_t n, const double *entrada, int nin,
                     double *salida, int nout);
 
+#ifdef ANACLETO_PRUEBAS
 // Solo para las pruebas: número de tramos repetidos que se compilaron como bucle.
 int jit_bucles(const JitFunc *f);
 #endif

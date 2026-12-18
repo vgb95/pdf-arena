@@ -46,9 +46,16 @@
 #define JIT_NATIVO 1
 #endif
 
-// El intérprete hace falta con backend (para verificar) o para las pruebas.
-#if defined(JIT_NATIVO) || defined(ANACLETO_PRUEBAS)
+// El intérprete de respaldo va siempre: el dispositivo lo usa cuando el JIT no
+// puede compilar (presupuesto agotado, código que no encaja en el análisis de
+// pila) y es el único camino en arquitecturas sin backend nativo.
 #define JIT_INTERPRETE 1
+
+// La comprobación de pila por empuje del código nativo es opt-in
+// (-DJIT_COMPROBAR_PILA): cuesta una comparación por empuje y solo hace falta
+// para depurar el generador. En las pruebas se activa sola.
+#if defined(ANACLETO_PRUEBAS) && !defined(JIT_COMPROBAR_PILA)
+#define JIT_COMPROBAR_PILA 1
 #endif
 
 // ------------------------------------------------------------------ límites
@@ -766,10 +773,15 @@ static void sombra_roll(Sombra *s, int64_t n, int64_t j) {
         vv[i] = 0;
         kk[i] = sombra_leer(s, desde + i, &vv[i]);
     }
+    int64_t base = (int64_t)s->d - n;  // primera ranura de la ventana que gira
     for (int r = desde; r < s->d; r++) sombra_poner(s, r, 0, 0);
     for (int i = 0; i < cuantos; i++) {
-        int64_t destino = (int64_t)s->d - n + (int64_t)(((i + j) % n + n) % n);
-        if (destino >= desde) sombra_poner(s, (int)destino, kk[i], vv[i]);
+        // i cuenta desde `desde`, que con n > JIT_SOMBRA_MAX no es el principio
+        // de la ventana: hay que volver al desplazamiento real dentro de ella
+        // antes de girar.
+        int64_t o = (int64_t)(desde + i) - base;
+        int64_t destino = base + ((o + j) % n + n) % n;
+        if (destino >= desde && destino < s->d) sombra_poner(s, (int)destino, kk[i], vv[i]);
     }
 }
 
@@ -876,10 +888,30 @@ static int sombra_bloque(const Bloque *b, Sombra *s) {
             Sombra antes = *s;
             if (!sombra_bloque(it->a, s)) return 0;
             if (s->d == antes.d) {
+                // Punto fijo de los conocidos: con k repeticiones no basta con
+                // que un valor coincida al principio y al final de UNA
+                // iteración. Se itera hasta que el conjunto no cambie (solo
+                // puede encoger, así que termina).
                 int maximo = s->maximo, minimo = s->minimo;
-                Sombra fin = *s;
-                *s = antes;
-                if (!sombra_mezclar(s, &fin)) return 0;
+                Sombra x = antes;
+                for (;;) {
+                    Sombra t = x;
+                    if (!sombra_bloque(it->a, &t)) return 0;
+                    Sombra siguiente = x;
+                    if (!sombra_mezclar(&siguiente, &t)) return 0;
+                    int cambio = 0;
+                    int desde = x.d - JIT_SOMBRA_MAX;
+                    if (desde < 0) desde = 0;
+                    for (int r = desde; r < x.d && !cambio; r++) {
+                        double a = 0, b = 0;
+                        int ka = sombra_leer(&x, r, &a);
+                        int kb = sombra_leer(&siguiente, r, &b);
+                        if (ka != kb || (ka && memcmp(&a, &b, sizeof a) != 0)) cambio = 1;
+                    }
+                    x = siguiente;
+                    if (!cambio) break;
+                }
+                *s = x;
                 s->maximo = maximo;
                 s->minimo = minimo;
             } else {
@@ -908,6 +940,9 @@ static int sombra_bloque(const Bloque *b, Sombra *s) {
 // ------------------------------------------------------------------ ayudantes
 //
 // Los usan el intérprete y el código generado, así los dos caminos coinciden.
+// Los que el PLRM puede rechazar (división por cero, dominio, desplazamiento
+// fuera de rango) señalan el error devolviendo NaN: los dos caminos lo
+// comprueban y fallan igual.
 
 #ifdef JIT_INTERPRETE
 
@@ -920,25 +955,34 @@ static int valor_entero(double v, int64_t *r) {
     return 1;
 }
 
+// div: undefinedresult si el divisor es cero.
+static double ay_div(double a, double b) { return b == 0.0 ? NAN : a / b; }
+
+// sqrt: rangecheck si el operando es negativo.
+static double ay_sqrt(double a) { return a < 0.0 ? NAN : sqrt(a); }
+
+// idiv y mod: undefinedresult si el divisor es cero.
 static double ay_idiv(double a, double b) {
     int64_t x, y;
-    if (!valor_entero(a, &x) || !valor_entero(b, &y) || y == 0) return 0.0;
+    if (!valor_entero(a, &x) || !valor_entero(b, &y)) return 0.0;
+    if (y == 0) return NAN;
     if (x == INT64_MIN && y == -1) return (double)x;
     return (double)(x / y);
 }
 
 static double ay_mod(double a, double b) {
     int64_t x, y;
-    if (!valor_entero(a, &x) || !valor_entero(b, &y) || y == 0) return 0.0;
+    if (!valor_entero(a, &x) || !valor_entero(b, &y)) return 0.0;
+    if (y == 0) return NAN;
     if (x == INT64_MIN && y == -1) return 0.0;
     return (double)(x % y);
 }
 
+// bitshift: rangecheck si el desplazamiento no cabe en un entero de 64 bits.
 static double ay_bitshift(double a, double b) {
     int64_t x, s;
     if (!valor_entero(a, &x) || !valor_entero(b, &s)) return 0.0;
-    if (s > 63) s = 63;
-    if (s < -63) s = -63;
+    if (s > 63 || s < -63) return NAN;
     if (s >= 0) return (double)(int64_t)((uint64_t)x << s);
     return (double)(x >> -s);
 }
@@ -973,8 +1017,9 @@ static double ay_seno(double a) { return sin(a * (JIT_PI / 180.0)); }
 static double ay_coseno(double a) { return cos(a * (JIT_PI / 180.0)); }
 static double ay_atan(double a, double b) { return atan2(a, b) * (180.0 / JIT_PI); }
 static double ay_exp(double a, double b) { return pow(a, b); }
-static double ay_ln(double a) { return log(a); }
-static double ay_log(double a) { return log10(a); }
+// ln y log: rangecheck si el operando no es positivo.
+static double ay_ln(double a) { return a > 0.0 ? log(a) : NAN; }
+static double ay_log(double a) { return a > 0.0 ? log10(a) : NAN; }
 static double ay_techo(double a) { return ceil(a); }
 static double ay_suelo(double a) { return floor(a); }
 static double ay_redondeo(double a) { return round(a); }
@@ -1030,26 +1075,48 @@ static int verdadero(double v) { return v != 0.0 && v == v; }
 
 static int ejecutar_bloque(const Bloque *b, double *pila, int *prof);
 
+// Operaciones que el PLRM puede rechazar (división por cero, dominio de
+// sqrt/ln/log, desplazamiento fuera de rango): el ayudante señala el error con
+// NaN y aquí se convierte en -1.
+static int ejecutar_estricta(uint8_t op, double *pila, int *prof) {
+    int p = *prof;
+    double r = 0;
+    switch (op) {
+    case OP_DIV: if (p < 2) return -1; r = ay_div(pila[p - 2], pila[p - 1]); p--; break;
+    case OP_IDIV: if (p < 2) return -1; r = ay_idiv(pila[p - 2], pila[p - 1]); p--; break;
+    case OP_MOD: if (p < 2) return -1; r = ay_mod(pila[p - 2], pila[p - 1]); p--; break;
+    case OP_BITSHIFT: if (p < 2) return -1; r = ay_bitshift(pila[p - 2], pila[p - 1]); p--; break;
+    case OP_SQRT: if (p < 1) return -1; r = ay_sqrt(pila[p - 1]); break;
+    case OP_LN: if (p < 1) return -1; r = ay_ln(pila[p - 1]); break;
+    case OP_LOG: if (p < 1) return -1; r = ay_log(pila[p - 1]); break;
+    default: return -1;
+    }
+    if (isnan(r)) return -1;
+    pila[p - 1] = r;
+    *prof = p;
+    return 0;
+}
+
 static int ejecutar_op(uint8_t op, double *pila, int *prof) {
     int p = *prof;
     switch (op) {
     case OP_ADD: if (p < 2) return -1; pila[p - 2] = pila[p - 2] + pila[p - 1]; p--; break;
     case OP_SUB: if (p < 2) return -1; pila[p - 2] = pila[p - 2] - pila[p - 1]; p--; break;
     case OP_MUL: if (p < 2) return -1; pila[p - 2] = pila[p - 2] * pila[p - 1]; p--; break;
-    case OP_DIV: if (p < 2) return -1; pila[p - 2] = pila[p - 2] / pila[p - 1]; p--; break;
-    case OP_IDIV: if (p < 2) return -1; pila[p - 2] = ay_idiv(pila[p - 2], pila[p - 1]); p--; break;
-    case OP_MOD: if (p < 2) return -1; pila[p - 2] = ay_mod(pila[p - 2], pila[p - 1]); p--; break;
+    case OP_DIV: if (ejecutar_estricta(op, pila, &p)) return -1; break;
+    case OP_IDIV: if (ejecutar_estricta(op, pila, &p)) return -1; break;
+    case OP_MOD: if (ejecutar_estricta(op, pila, &p)) return -1; break;
     case OP_NEG: if (p < 1) return -1; pila[p - 1] = -pila[p - 1]; break;
     case OP_ABS: if (p < 1) return -1; pila[p - 1] = fabs(pila[p - 1]); break;
-    case OP_SQRT: if (p < 1) return -1; pila[p - 1] = sqrt(pila[p - 1]); break;
+    case OP_SQRT: if (ejecutar_estricta(op, pila, &p)) return -1; break;
     case OP_CEILING: if (p < 1) return -1; pila[p - 1] = ay_techo(pila[p - 1]); break;
     case OP_FLOOR: if (p < 1) return -1; pila[p - 1] = ay_suelo(pila[p - 1]); break;
     case OP_ROUND: if (p < 1) return -1; pila[p - 1] = ay_redondeo(pila[p - 1]); break;
     case OP_TRUNCATE: if (p < 1) return -1; pila[p - 1] = ay_truncar(pila[p - 1]); break;
     case OP_SIN: if (p < 1) return -1; pila[p - 1] = ay_seno(pila[p - 1]); break;
     case OP_COS: if (p < 1) return -1; pila[p - 1] = ay_coseno(pila[p - 1]); break;
-    case OP_LN: if (p < 1) return -1; pila[p - 1] = ay_ln(pila[p - 1]); break;
-    case OP_LOG: if (p < 1) return -1; pila[p - 1] = ay_log(pila[p - 1]); break;
+    case OP_LN: if (ejecutar_estricta(op, pila, &p)) return -1; break;
+    case OP_LOG: if (ejecutar_estricta(op, pila, &p)) return -1; break;
     case OP_CVI: if (p < 1) return -1; pila[p - 1] = ay_truncar(pila[p - 1]); break;
     case OP_CVR: if (p < 1) return -1; break;  // todo es doble: no hay nada que hacer
     case OP_ATAN: if (p < 2) return -1; pila[p - 2] = ay_atan(pila[p - 2], pila[p - 1]); p--; break;
@@ -1057,7 +1124,7 @@ static int ejecutar_op(uint8_t op, double *pila, int *prof) {
     case OP_AND: if (p < 2) return -1; pila[p - 2] = ay_and(pila[p - 2], pila[p - 1]); p--; break;
     case OP_OR: if (p < 2) return -1; pila[p - 2] = ay_or(pila[p - 2], pila[p - 1]); p--; break;
     case OP_XOR: if (p < 2) return -1; pila[p - 2] = ay_xor(pila[p - 2], pila[p - 1]); p--; break;
-    case OP_BITSHIFT: if (p < 2) return -1; pila[p - 2] = ay_bitshift(pila[p - 2], pila[p - 1]); p--; break;
+    case OP_BITSHIFT: if (ejecutar_estricta(op, pila, &p)) return -1; break;
     case OP_NOT: if (p < 1) return -1; pila[p - 1] = ay_not(pila[p - 1]); break;
     case OP_EQ: if (p < 2) return -1; pila[p - 2] = pila[p - 2] == pila[p - 1] ? 1.0 : 0.0; p--; break;
     case OP_NE: if (p < 2) return -1; pila[p - 2] = pila[p - 2] != pila[p - 1] ? 1.0 : 0.0; p--; break;
@@ -1118,27 +1185,28 @@ static int ejecutar_bloque(const Bloque *b, double *pila, int *prof) {
     return 0;
 }
 
-static int ejecutar_arbol(const Bloque *raiz, const double *entrada, int nin, double *salida, int nout) {
+// prof_final, si no es NULL, recibe la profundidad que queda en la pila.
+static int ejecutar_arbol(const Bloque *raiz, const double *entrada, int nin, double *salida, int nout,
+                          int *prof_final) {
     double pila[JIT_PILA_MAX + JIT_CONTADORES];
     if (nin < 0 || nin > JIT_PILA_MAX || nout < 0) return -1;
     for (int i = 0; i < nin; i++) pila[i] = entrada ? entrada[i] : 0.0;
     int prof = nin;
     if (ejecutar_bloque(raiz, pila, &prof)) return -1;
     if (prof < nout) return -1;
+    if (prof_final) *prof_final = prof;
     for (int i = 0; i < nout; i++) salida[i] = pila[prof - nout + i];
     return 0;
 }
 
-#ifdef ANACLETO_PRUEBAS
 int jit_interpretar(const uint8_t *codigo, size_t n, const double *entrada, int nin,
                     double *salida, int nout) {
     Bloque *raiz = analizar(codigo, n);
     if (!raiz) return -1;
-    int r = ejecutar_arbol(raiz, entrada, nin, salida, nout);
+    int r = ejecutar_arbol(raiz, entrada, nin, salida, nout, NULL);
     bloque_libre(raiz);
     return r;
 }
-#endif
 
 #endif  // JIT_INTERPRETE
 
@@ -1185,6 +1253,7 @@ static void ar_llamar(Codigo *c, void *fn);
 static void ar_salto(Codigo *c, int etiqueta);
 static void ar_salto_cond(Codigo *c, int cond, int etiqueta);
 static void ar_salto_si_falso(Codigo *c, int freg, int etiqueta);
+static void ar_salto_si_nan(Codigo *c, int freg, int etiqueta);
 static void ar_bucle_fin(Codigo *c, int desp, int etiqueta);
 
 static void *memoria_ejecutable(size_t tam);
@@ -1316,6 +1385,13 @@ static void gen_ayudante(Gen *g, void *fn, int nargs) {
     ar_restar_i(c, I_SP, nargs - 1);
 }
 
+// Como gen_ayudante, pero para los ayudantes que señalan un error del PLRM con
+// NaN: si el resultado es NaN, se salta al camino de error.
+static void gen_ayudante_fallable(Gen *g, void *fn, int nargs) {
+    gen_ayudante(g, fn, nargs);
+    ar_salto_si_nan(g->c, F0, g->etiqueta_error);
+}
+
 // Ayudante de copy/index/roll: recibe (pila, profundidad) y devuelve la nueva
 // profundidad o -1.
 static void gen_ayudante_pila(Gen *g, void *fn) {
@@ -1386,29 +1462,29 @@ static void gen_op(Gen *g, uint8_t op) {
     case OP_ADD: gen_binaria(g, F_ADD); break;
     case OP_SUB: gen_binaria(g, F_SUB); break;
     case OP_MUL: gen_binaria(g, F_MUL); break;
-    case OP_DIV: gen_binaria(g, F_DIV); break;
+    case OP_DIV: gen_ayudante_fallable(g, (void *)ay_div, 2); break;
     case OP_NEG: gen_unaria(g, F_NEG); break;
     case OP_ABS: gen_unaria(g, F_ABS); break;
-    case OP_SQRT: gen_unaria(g, F_SQRT); break;
+    case OP_SQRT: gen_ayudante_fallable(g, (void *)ay_sqrt, 1); break;
     case OP_EQ: gen_comparar(g, C_EQ); break;
     case OP_NE: gen_comparar(g, C_NE); break;
     case OP_GT: gen_comparar(g, C_GT); break;
     case OP_GE: gen_comparar(g, C_GE); break;
     case OP_LT: gen_comparar(g, C_LT); break;
     case OP_LE: gen_comparar(g, C_LE); break;
-    case OP_IDIV: gen_ayudante(g, (void *)ay_idiv, 2); break;
-    case OP_MOD: gen_ayudante(g, (void *)ay_mod, 2); break;
+    case OP_IDIV: gen_ayudante_fallable(g, (void *)ay_idiv, 2); break;
+    case OP_MOD: gen_ayudante_fallable(g, (void *)ay_mod, 2); break;
     case OP_AND: gen_ayudante(g, (void *)ay_and, 2); break;
     case OP_OR: gen_ayudante(g, (void *)ay_or, 2); break;
     case OP_XOR: gen_ayudante(g, (void *)ay_xor, 2); break;
-    case OP_BITSHIFT: gen_ayudante(g, (void *)ay_bitshift, 2); break;
+    case OP_BITSHIFT: gen_ayudante_fallable(g, (void *)ay_bitshift, 2); break;
     case OP_ATAN: gen_ayudante(g, (void *)ay_atan, 2); break;
     case OP_EXP: gen_ayudante(g, (void *)ay_exp, 2); break;
     case OP_NOT: gen_ayudante(g, (void *)ay_not, 1); break;
     case OP_SIN: gen_ayudante(g, (void *)ay_seno, 1); break;
     case OP_COS: gen_ayudante(g, (void *)ay_coseno, 1); break;
-    case OP_LN: gen_ayudante(g, (void *)ay_ln, 1); break;
-    case OP_LOG: gen_ayudante(g, (void *)ay_log, 1); break;
+    case OP_LN: gen_ayudante_fallable(g, (void *)ay_ln, 1); break;
+    case OP_LOG: gen_ayudante_fallable(g, (void *)ay_log, 1); break;
     case OP_CEILING: gen_ayudante(g, (void *)ay_techo, 1); break;
     case OP_FLOOR: gen_ayudante(g, (void *)ay_suelo, 1); break;
     case OP_ROUND: gen_ayudante(g, (void *)ay_redondeo, 1); break;
@@ -1717,6 +1793,11 @@ static void ar_salto_si_falso(Codigo *c, int freg, int etiqueta) {
     arm(c, 0x1E602008u | ((uint32_t)freg << 5));  // fcmp dn, #0.0
     arm_salto_bruto(c, 0x54000000u, PARCHE_ARM_COND, etiqueta);       // b.eq (cero)
     arm_salto_bruto(c, 0x54000000u | 6u, PARCHE_ARM_COND, etiqueta);  // b.vs (NaN)
+}
+
+static void ar_salto_si_nan(Codigo *c, int freg, int etiqueta) {
+    arm(c, 0x1E602000u | ((uint32_t)freg << 16) | ((uint32_t)freg << 5));  // fcmp dn, dn
+    arm_salto_bruto(c, 0x54000000u | 6u, PARCHE_ARM_COND, etiqueta);       // b.vs (desordenado)
 }
 
 static void ar_bucle_fin(Codigo *c, int desp, int etiqueta) {
@@ -2059,6 +2140,11 @@ static void x64_jcc(Codigo *c, uint8_t op, int etiqueta) {
     parche_anota(c, pos, PARCHE_X64_REL32, etiqueta);
 }
 
+static void ar_salto_si_nan(Codigo *c, int freg, int etiqueta) {
+    x64_ucomisd(c, freg, freg);
+    x64_jcc(c, 0x8A, etiqueta);  // jp (desordenado)
+}
+
 static void ar_salto(Codigo *c, int etiqueta) {
     codigo8(c, 0xE9);
     size_t pos = c->n;
@@ -2179,13 +2265,16 @@ int jit_disponible(void) {
 
 #if defined(JIT_NATIVO)
 
-static int ejecutar_nativa(JitFunc *f, const double *entrada, int nin, double *salida, int nout) {
+// prof_final, si no es NULL, recibe la profundidad que queda en la pila.
+static int ejecutar_nativa(JitFunc *f, const double *entrada, int nin, double *salida, int nout,
+                           int64_t *prof_final) {
     double pila[JIT_PILA_MAX + JIT_CONTADORES];
     if (nin < 0 || nin > JIT_PILA_MAX || nout < 0) return -1;
     for (int i = 0; i < nin; i++) pila[i] = entrada ? entrada[i] : 0.0;
     int64_t prof = f->fn(pila, nin);
     if (prof < 0 || prof > JIT_PILA_MAX) return -1;
     if (prof < nout) return -1;
+    if (prof_final) *prof_final = prof;
     for (int i = 0; i < nout; i++) salida[i] = pila[prof - nout + i];
     return 0;
 }
@@ -2209,21 +2298,35 @@ static double valor_aleatorio(uint32_t *estado) {
     return ((double)(int32_t)x / 2147483648.0) * 3.0;
 }
 
-// Compara el intérprete con el código nativo con entradas aleatorias: si no
-// coinciden, el código generado no es de fiar y no se devuelve.
+// Compara el intérprete con el código nativo con entradas fijas de enteros
+// pequeños (los operandos de copy/index/roll, idiv, mod y bitshift son enteros)
+// y aleatorias. Si no coinciden los resultados o la profundidad final, el
+// código generado no es de fiar y no se devuelve.
 static int verificar(JitFunc *f, const Bloque *raiz) {
+    static const double enteras[][3] = {
+        {0, 0, 0}, {1, 0, 0}, {2, 1, 0}, {1, 2, 3}, {-1, 3, 2}, {5, -2, 1},
+    };
+    const int fijas = (int)(sizeof enteras / sizeof enteras[0]);
     uint32_t estado = 0x9E3779B9u;
-    for (int t = 0; t < 8; t++) {
+    for (int t = 0; t < fijas + 8; t++) {
         int nin = 1 + (t % 3);
         int nout = 1 + (t % 2);
         double entrada[4] = {0, 0, 0, 0}, sa[4] = {0, 0, 0, 0}, sb[4] = {0, 0, 0, 0};
-        for (int i = 0; i < nin; i++) entrada[i] = valor_aleatorio(&estado);
-        int ra = ejecutar_arbol(raiz, entrada, nin, sa, nout);
-        int rb = ejecutar_nativa(f, entrada, nin, sb, nout);
+        if (t < fijas) {
+            memcpy(entrada, enteras[t], (size_t)nin * sizeof entrada[0]);
+        } else {
+            for (int i = 0; i < nin; i++) entrada[i] = valor_aleatorio(&estado);
+        }
+        int pa = 0;
+        int64_t pb = 0;
+        int ra = ejecutar_arbol(raiz, entrada, nin, sa, nout, &pa);
+        int rb = ejecutar_nativa(f, entrada, nin, sb, nout, &pb);
         if (ra != rb) return 0;
-        if (ra == 0)
+        if (ra == 0) {
+            if ((int64_t)pa != pb) return 0;  // misma profundidad final
             for (int i = 0; i < nout; i++)
                 if (!doble_igual(sa[i], sb[i])) return 0;
+        }
     }
     return 1;
 }
@@ -2264,7 +2367,7 @@ int jit_eval(JitFunc *f, const double *entrada, int nin, double *salida, int nou
     if (!f || !f->fn) return -1;
     if (nin > 0 && !entrada) return -1;
     if (nout > 0 && !salida) return -1;
-    return ejecutar_nativa(f, entrada, nin, salida, nout);
+    return ejecutar_nativa(f, entrada, nin, salida, nout, NULL);
 #else
     (void)f;
     (void)entrada;

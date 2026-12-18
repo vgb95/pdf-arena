@@ -1015,6 +1015,326 @@ static void prueba_referencia_invalida(void) {
     b_liberar(&b);
 }
 
+// ------------------------------------------------------------------ índice y descenso
+
+// Introspección de pdf.c en modo prueba: no forma parte de pdf.h.
+size_t pdf_pruebas_objetos(const PdfDoc *d);
+int pdf_pruebas_indice(const PdfDoc *d);
+int pdf_pruebas_herencia(const PdfDoc *d);
+int pdf_pruebas_descenso(const PdfDoc *d);
+void pdf_pruebas_sin_indice(PdfDoc *d);
+
+// Cadena de páginas como el infinito: el nodo k tiene /Kids [página k,
+// nodo k+1] y nodos y páginas viven repartidos en object streams, así que
+// localizar una página decodifica muchos streams.
+#define PRUEBA_PAGINAS 2000
+#define PRUEBA_STM_NODOS 20
+#define PRUEBA_STM_PAGS 10
+
+typedef struct {
+    int num;
+    char valor[160];
+} ObjetoPrueba;
+
+static void escribir_objstm(Buf *b, size_t *off, int num, const ObjetoPrueba *objs, int n) {
+    Buf cab = {0}, datos = {0}, todo = {0}, z = {0};
+    for (int i = 0; i < n; i++) {
+        b_printf(&cab, "%d %zu ", objs[i].num, datos.n);
+        b_texto(&datos, objs[i].valor);
+        b_texto(&datos, " ");
+    }
+    b_datos(&todo, cab.p, cab.n);
+    b_datos(&todo, datos.p, datos.n);
+    zlib_almacenado(&z, todo.p, todo.n);
+    *off = b->n;
+    b_printf(b,
+             "%d 0 obj\n<< /Type /ObjStm /N %d /First %zu /Length %zu /Filter /FlateDecode "
+             ">>\nstream\n",
+             num, n, cab.n, z.n);
+    b_datos(b, z.p, z.n);
+    b_texto(b, "\nendstream\nendobj\n");
+    b_liberar(&cab);
+    b_liberar(&datos);
+    b_liberar(&todo);
+    b_liberar(&z);
+}
+
+// Escribe el PDF de la cadena: catálogo 1, nodo k = 2+k, página k = 2+N+k y
+// los object streams al final, con xref stream. La cadena lleva atributos
+// heredables: la raíz fija /Rotate 90 y /Resources, cada 250 nodos hay un
+// /MediaBox y el nodo 1900 un /UserUnit; cada 10 páginas la página no tiene
+// /MediaBox propio y lo hereda. Si `xref_mentirosa` es un número de objeto, su
+// entrada de la xref apunta a un stream que no lo contiene; si `parent_falso`
+// es una página, su /Parent apunta a la raíz.
+static void cadena_pdf(Buf *b, int xref_mentirosa, int parent_falso) {
+    enum {
+        N = PRUEBA_PAGINAS,
+        STM0 = 2 * N + 3,
+        N_STM = PRUEBA_STM_NODOS + PRUEBA_STM_PAGS,
+        XREF = STM0 + N_STM,
+        TOTAL = XREF + 1,
+    };
+    typedef struct {
+        uint8_t tipo;
+        uint32_t a, b;
+    } Entrada;
+    size_t off[TOTAL];
+    Entrada ent[TOTAL];
+    memset(off, 0, sizeof off);
+    memset(ent, 0, sizeof ent);
+
+    b_texto(b, "%PDF-1.5\n");
+    off[1] = b->n;
+    ent[1] = (Entrada){1, (uint32_t)b->n, 0};
+    b_texto(b, "1 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n");
+
+    for (int s = 0; s < PRUEBA_STM_NODOS; s++) {
+        ObjetoPrueba objs[N / PRUEBA_STM_NODOS];
+        int n = 0;
+        for (int k = 1; k <= N; k++) {
+            if ((k - 1) % PRUEBA_STM_NODOS != s) continue;
+            objs[n].num = 2 + k;
+            char extra[96] = "";
+            if (k == 1) snprintf(extra, sizeof extra, " /Rotate 90 /Resources << /X 1 >>");
+            if (k % 250 == 0)
+                snprintf(extra + strlen(extra), sizeof extra - strlen(extra),
+                         " /MediaBox [0 0 %d %d]", 1000 + k, 1000 + k);
+            if (k == 1900)
+                snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " /UserUnit 2");
+            if (k < N)
+                snprintf(objs[n].valor, sizeof objs[n].valor,
+                         "<< /Type /Pages /Kids [%d 0 R %d 0 R] /Count %d%s >>", 2 + N + k,
+                         2 + k + 1, N - k + 1, extra);
+            else
+                snprintf(objs[n].valor, sizeof objs[n].valor,
+                         "<< /Type /Pages /Kids [%d 0 R] /Count 1%s >>", 2 + N + k, extra);
+            n++;
+        }
+        int numstm = STM0 + s;
+        escribir_objstm(b, &off[numstm], numstm, objs, n);
+        ent[numstm] = (Entrada){1, (uint32_t)off[numstm], 0};
+        for (int i = 0; i < n; i++)
+            ent[objs[i].num] = (Entrada){2, (uint32_t)numstm, (uint32_t)i};
+    }
+    for (int s = 0; s < PRUEBA_STM_PAGS; s++) {
+        ObjetoPrueba objs[N / PRUEBA_STM_PAGS];
+        int n = 0;
+        for (int k = 1; k <= N; k++) {
+            if ((k - 1) % PRUEBA_STM_PAGS != s) continue;
+            objs[n].num = 2 + N + k;
+            int parent = parent_falso == k ? 3 : 2 + k;  // 3 es el nodo raíz
+            if (k % 10 == 0 && k >= 250)
+                snprintf(objs[n].valor, sizeof objs[n].valor,
+                         "<< /Type /Page /Parent %d 0 R >>", parent);
+            else
+                snprintf(objs[n].valor, sizeof objs[n].valor,
+                         "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %d %d] >>", parent, k, k);
+            n++;
+        }
+        int numstm = STM0 + PRUEBA_STM_NODOS + s;
+        escribir_objstm(b, &off[numstm], numstm, objs, n);
+        ent[numstm] = (Entrada){1, (uint32_t)off[numstm], 0};
+        for (int i = 0; i < n; i++)
+            ent[objs[i].num] = (Entrada){2, (uint32_t)numstm, (uint32_t)i};
+    }
+
+    off[XREF] = b->n;
+    ent[XREF] = (Entrada){1, (uint32_t)b->n, 0};
+    if (xref_mentirosa > 0 && xref_mentirosa < TOTAL)
+        ent[xref_mentirosa] = (Entrada){2, STM0, 0};
+    Buf datos = {0};
+    for (int i = 0; i < TOTAL; i++) {
+        uint8_t fila[7] = {
+            ent[i].tipo,
+            (uint8_t)(ent[i].a >> 24),
+            (uint8_t)(ent[i].a >> 16),
+            (uint8_t)(ent[i].a >> 8),
+            (uint8_t)ent[i].a,
+            (uint8_t)(ent[i].b >> 8),
+            (uint8_t)ent[i].b,
+        };
+        b_datos(&datos, fila, sizeof fila);
+    }
+    Buf z = {0};
+    zlib_almacenado(&z, datos.p, datos.n);
+    b_printf(b,
+             "%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root 1 0 R /Filter /FlateDecode "
+             "/Length %zu >>\nstream\n",
+             XREF, TOTAL, z.n);
+    b_datos(b, z.p, z.n);
+    b_texto(b, "\nendstream\nendobj\nstartxref\n");
+    b_printf(b, "%zu\n%%%%EOF\n", off[XREF]);
+    b_liberar(&datos);
+    b_liberar(&z);
+}
+
+static int caja_es(const PdfPagina *p, int valor) {
+    Rect caja = pdf_pagina_caja(p);
+    return caja.x0 == 0 && caja.y0 == 0 && caja.x1 == valor && caja.y1 == valor;
+}
+
+// Caja esperada de la página k de la cadena: su /MediaBox propio salvo cada 10
+// páginas (desde la 250), que hereda el del nodo múltiplo de 250 más cercano;
+// desde la 1900 se duplica por el /UserUnit del nodo 1900.
+static int caja_esperada(int k) {
+    int v = (k % 10 || k < 250) ? k : 1000 + (k - k % 250);
+    if (k >= 1900) v *= 2;
+    return v;
+}
+
+static void prueba_indice_paginas(void) {
+    Buf b = {0};
+    cadena_pdf(&b, 0, 0);
+
+    // 1. Pedir la última: el índice plano responde sin materializar el árbol
+    //    ni subir la cadena /Parent.
+    PdfDoc *d = abrir_buf(&b, "cadena de páginas");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, PRUEBA_PAGINAS);
+        COMPROBAR(p != NULL, "la última página de la cadena");
+        if (p) {
+            COMPROBAR(caja_es(p, caja_esperada(PRUEBA_PAGINAS)), "caja de la última página (%g)",
+                      pdf_pagina_caja(p).x1);
+            COMPROBAR(pdf_pagina_rotacion(p) == 90, "rotación heredada de la raíz");
+            COMPROBAR(pdf_pagina_userunit(p) == 2, "UserUnit heredado del nodo 1900");
+            COMPROBAR(pdf_pagina_recursos(p) != NULL, "recursos heredados de la raíz");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_pruebas_indice(d) == 1, "el índice plano se construyó");
+        COMPROBAR(pdf_pruebas_herencia(d) == 1, "el índice guarda la herencia");
+        size_t objetos = pdf_pruebas_objetos(d);
+        COMPROBAR(objetos < 400, "no se materializa el árbol entero (%zu objetos)", objetos);
+        COMPROBAR(pdf_paginas(d) == PRUEBA_PAGINAS, "total con el índice");
+        p = pdf_pagina(d, 777);
+        COMPROBAR(p != NULL, "página 777 por el índice");
+        if (p) {
+            COMPROBAR(caja_es(p, caja_esperada(777)), "caja de la página 777");
+            COMPROBAR(pdf_pagina_userunit(p) == 1, "sin UserUnit antes del nodo 1900");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_pagina(d, PRUEBA_PAGINAS + 1) == NULL,
+                  "no hay página más allá del total");
+        pdf_cerrar(d);
+    }
+
+    // 2. Sin índice: el recorrido normal, reanudado por la caché de descenso,
+    //    da las mismas páginas y la misma herencia.
+    d = abrir_buf(&b, "cadena sin índice");
+    if (d) {
+        pdf_pruebas_sin_indice(d);
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "página 1 sin índice");
+        if (p) {
+            COMPROBAR(caja_es(p, caja_esperada(1)), "caja de la página 1");
+            COMPROBAR(pdf_pagina_rotacion(p) == 90, "rotación de la página 1");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_pruebas_descenso(d) == 1, "el descenso queda en la página 1");
+        p = pdf_pagina(d, 300);
+        COMPROBAR(p != NULL, "página 300 sin índice");
+        if (p) {
+            COMPROBAR(caja_es(p, caja_esperada(300)), "caja de la página 300");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_pruebas_descenso(d) == 300, "el descenso continúa hasta la 300");
+        p = pdf_pagina(d, 1500);
+        COMPROBAR(p != NULL, "página 1500 con el descenso reanudado");
+        if (p) {
+            COMPROBAR(caja_es(p, caja_esperada(1500)), "caja de la página 1500");
+            COMPROBAR(pdf_pagina_userunit(p) == 1, "sin UserUnit en la página 1500");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_paginas(d) == PRUEBA_PAGINAS, "total con el recorrido normal");
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
+// Si el /Parent de una página no es el que se usó al indexarla, se recorre la
+// cadena normal: la página 1999 solo hereda el /UserUnit del nodo 1900 por la
+// cadena real, así que con el /Parent torcido no lo recibe.
+static void prueba_herencia_parent_falso(void) {
+    Buf b = {0};
+    cadena_pdf(&b, 0, 1999);
+    PdfDoc *d = abrir_buf(&b, "parent torcido");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, 1999);
+        COMPROBAR(p != NULL, "página 1999 con /Parent torcido");
+        if (p) {
+            COMPROBAR(caja_es(p, 1999), "sin /UserUnit heredado por la cadena rota (%g)",
+                      pdf_pagina_caja(p).x1);
+            COMPROBAR(pdf_pagina_userunit(p) == 1, "UserUnit no viene del índice");
+            COMPROBAR(pdf_pagina_rotacion(p) == 90, "rotación desde la raíz");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_pruebas_herencia(d) == 1, "el índice sí tiene herencia");
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
+// Con la xref mintiendo (un nodo apunta a un object stream que no lo contiene),
+// el índice se descarta y manda el recorrido normal, que pierde ese nodo.
+static void prueba_indice_descartado(void) {
+    Buf b = {0};
+    cadena_pdf(&b, 100, 0);  // objeto 100 = nodo 98
+    PdfDoc *d = abrir_buf(&b, "xref mentirosa");
+    if (d) {
+        int n = pdf_paginas(d);
+        COMPROBAR(n == 97, "la cadena se corta en el nodo con la xref mentirosa (%d)", n);
+        COMPROBAR(pdf_pruebas_indice(d) == 0, "el índice no se usa si la xref no cuadra");
+        PdfPagina *p = pdf_pagina(d, 97);
+        COMPROBAR(p != NULL, "la última página alcanzable");
+        if (p) pdf_pagina_libre(p);
+        COMPROBAR(pdf_pagina(d, 98) == NULL, "detrás del corte no hay páginas");
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
+// Un subárbol compartido no se cuenta dos veces al reanudar el descenso: el
+// conjunto de nodos vistos viaja con la caché.
+static void prueba_descenso_repetido(void) {
+    Buf b = {0};
+    size_t off[9] = {0};
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R 3 0 R] /Count 3 >>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Pages /Kids [6 0 R 7 0 R] /Count 2 >>\nendobj\n");
+    off[5] = b.n;
+    b_texto(&b, "5 0 obj\n<< /Type /Pages /Kids [8 0 R] /Count 1 >>\nendobj\n");
+    off[6] = b.n;
+    b_texto(&b, "6 0 obj\n<< /Type /Page /MediaBox [0 0 10 10] >>\nendobj\n");
+    off[7] = b.n;
+    b_texto(&b, "7 0 obj\n<< /Type /Page /MediaBox [0 0 20 20] >>\nendobj\n");
+    off[8] = b.n;
+    b_texto(&b, "8 0 obj\n<< /Type /Page /MediaBox [0 0 30 30] >>\nendobj\n");
+    xref_clasica(&b, off, 9, "");
+
+    PdfDoc *d = abrir_buf(&b, "subárbol compartido");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "página 1 del subárbol compartido");
+        if (p) pdf_pagina_libre(p);
+        p = pdf_pagina(d, 2);
+        COMPROBAR(p != NULL, "página 2 del subárbol compartido");
+        if (p) pdf_pagina_libre(p);
+        p = pdf_pagina(d, 3);
+        COMPROBAR(p != NULL, "página 3 del subárbol compartido");
+        if (p) {
+            COMPROBAR(caja_es(p, 30), "la página 3 es la del nodo 5");
+            pdf_pagina_libre(p);
+        }
+        COMPROBAR(pdf_pagina(d, 4) == NULL, "el subárbol repetido no cuenta dos veces");
+        COMPROBAR(pdf_paginas(d) == 3, "tres páginas contadas");
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 // ------------------------------------------------------------------ errores
 
 static void prueba_errores(void) {
@@ -1066,6 +1386,10 @@ int main(void) {
     prueba_cabecera_desplazada();
     prueba_longitud_mala();
     prueba_referencia_invalida();
+    prueba_indice_paginas();
+    prueba_herencia_parent_falso();
+    prueba_indice_descartado();
+    prueba_descenso_repetido();
     prueba_errores();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);

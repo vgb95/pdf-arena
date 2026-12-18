@@ -13,6 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ANACLETO_PRUEBAS
+// Contadores internos de raster.c (solo existen en modo prueba) para
+// comprobar que el aplanado se comparte entre bandas.
+extern long raster_pruebas_aplanados(void);
+extern void raster_pruebas_reiniciar(void);
+#endif
+
 static int fallos;
 static int comprobaciones;
 
@@ -402,6 +409,61 @@ static void prueba_devanados_opuestos(void) {
         comprueba(mezcla > 0 && mezcla < 255,
                   "devanados: el píxel con las dos orillas no se anula");
         escena_libre(e);
+    }
+}
+
+// Diez mil rectángulos alineados en un solo camino, solapados y con los dos
+// sentidos (como un nivel del quadtree del abismo): el atajo por tabla de
+// devanados tiene que coincidir byte a byte con el camino general, con las dos
+// reglas. La máscara toda a 255 no cambia la cobertura, pero desactiva el atajo
+// y deja medir el camino general.
+static void prueba_rects_alineados(void) {
+    enum { N = 10000, ANCHO = 64, ALTO = 64 };
+    uint8_t mascara[ANCHO * ALTO];
+    memset(mascara, 255, sizeof mascara);
+    for (int regla = 0; regla < 2; regla++) {
+        ReglaRelleno rr = regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA;
+        Ruta *r = ruta_nueva();
+        uint32_t s = 2463534242u;
+        for (int i = 0; i < N; i++) {
+            // xorshift32: secuencia fija y reproducible.
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            int x = (int)(s % 60);
+            int y = (int)((s >> 8) % 60);
+            int w = 1 + (int)((s >> 16) % 8);
+            int h = 1 + (int)((s >> 24) % 8);
+            if (i % 3 == 0) {  // sentido contrario al de ruta_rect
+                ruta_mover(r, x, y);
+                ruta_linea(r, x, y + h);
+                ruta_linea(r, x + w, y + h);
+                ruta_linea(r, x + w, y);
+                ruta_cerrar(r);
+            } else {
+                ruta_rect(r, x, y, w, h);
+            }
+        }
+        Lienzo *atajo = lienzo_nuevo(ANCHO, ALTO);
+        Pintor *pa = pintor_nuevo(atajo);
+        pintor_color_relleno(pa, (Color){0.4f, 0.7f, 0.2f, 1});
+        pintor_rellenar(pa, r, rr);
+
+        Lienzo *general = lienzo_nuevo(ANCHO, ALTO);
+        Pintor *pb = pintor_nuevo(general);
+        pintor_color_relleno(pb, (Color){0.4f, 0.7f, 0.2f, 1});
+        pintor_clip_mascara(pb, mascara, ANCHO);
+        pintor_rellenar(pb, r, rr);
+
+        comprueba(lienzos_iguales(atajo, general),
+                  regla ? "rects alineados (par-impar): el atajo coincide con el general"
+                        : "rects alineados (no nula): el atajo coincide con el general");
+        comprueba(suma_alfa(atajo) > 0, "rects alineados: la escena dibuja algo");
+        ruta_libre(r);
+        pintor_libre(pa);
+        pintor_libre(pb);
+        lienzo_libre(atajo);
+        lienzo_libre(general);
     }
 }
 
@@ -854,6 +916,26 @@ static void prueba_ruta_muchos_puntos(void) {
     long suma = suma_alfa(e.l);
     comprueba(labs(suma - 20 * 20 * 255) <= 400,
               "muchos puntos: el cuadrado de 20x20 se rellena entero");
+    escena_libre(e);
+}
+
+// Cien subcaminos de tres comandos (mover, linea, cerrar): cap vale a la vez
+// para los puntos y para los comandos, y CERRAR añade un comando sin punto.
+// Antes la reserva solo contaba puntos y cmd[n++] se salía del bloque (ASan:
+// heap-buffer-overflow); ahora la ruta se rellena y se traza entera.
+static void prueba_muchos_cerrar(void) {
+    Escena e = escena_u8(32, 32);
+    for (int i = 0; i < 100; i++) {
+        double x = 4.0 + (double)(i % 20);
+        double y = 4.0 + (double)(i / 20);
+        ruta_mover(e.r, x, y);
+        ruta_linea(e.r, x + 4, y + 4);
+        ruta_cerrar(e.r);
+    }
+    comprueba(!ruta_rota(e.r), "cerrar: 300 comandos caben sin desbordar");
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    pintor_trazar(e.p, e.r);
+    comprueba(suma_alfa(e.l) > 0, "cerrar: la ruta se rellena y se traza");
     escena_libre(e);
 }
 
@@ -1375,6 +1457,106 @@ static void prueba_bandas_trazo(void) {
     lienzo_libre(bandas);
 }
 
+// Camino grande (100.000 segmentos) repartido en bandas: las bandas tienen que
+// dar exactamente el mismo lienzo que el rango completo y, en modo prueba, el
+// camino se aplana una sola vez por operación, no una vez por banda.
+static void ruta_camino_grande(Ruta *r) {
+    enum { ALTO = 2000, FRANJAS = 100, TRAMOS = 1000 };
+    // Cada franja es una polilínea monótona de 1000 tramos dentro de su columna:
+    // 100.000 segmentos y como mucho un cruce por franja y fila. El círculo
+    // añade curvas para que el aplanado compartido también las subdivida.
+    for (int s = 0; s < FRANJAS; s++) {
+        double x = 2.0 * (double)s + 1.0;
+        ruta_mover(r, x, 0);
+        for (int k = 1; k <= TRAMOS; k++) {
+            double y = (double)ALTO * (double)k / (double)TRAMOS;
+            ruta_linea(r, x + ((k & 1) ? 0.25 : -0.25), y);
+        }
+    }
+    ruta_circulo(r, 100, 1000, 40);
+}
+
+static void prueba_bandas_camino_grande(void) {
+    enum { ANCHO = 200, ALTO = 2000, N_BANDAS = 10 };
+    Ruta *r = ruta_nueva();
+    ruta_camino_grande(r);
+    comprueba(!ruta_rota(r), "camino grande: la ruta de 100.000 segmentos no se trunca");
+    Rect caja = ruta_caja(r);
+    comprueba(caja.y0 == 0 && caja.y1 == (double)ALTO,
+              "camino grande: la caja cubre todo el alto");
+
+    Lienzo *completo = lienzo_nuevo(ANCHO, ALTO);
+    Pintor *pc = pintor_nuevo(completo);
+#ifdef ANACLETO_PRUEBAS
+    raster_pruebas_reiniciar();
+#endif
+    pintor_rellenar(pc, r, REGLA_NO_NULA);
+#ifdef ANACLETO_PRUEBAS
+    comprueba(raster_pruebas_aplanados() == 1,
+              "camino grande: el rango completo aplana una vez");
+    // Repetir sobre la misma ruta no vuelve a aplanar (en otro lienzo, para no
+    // cambiar el que se compara después).
+    raster_pruebas_reiniciar();
+    Lienzo *otro = lienzo_nuevo(ANCHO, ALTO);
+    Pintor *po = pintor_nuevo(otro);
+    pintor_rellenar_rango(po, r, REGLA_NO_NULA, 0, ALTO / 2);
+    comprueba(raster_pruebas_aplanados() == 0,
+              "camino grande: volver a dibujar reutiliza el aplanado");
+    pintor_libre(po);
+    lienzo_libre(otro);
+#endif
+    comprueba(suma_alfa(completo) > 0, "camino grande: el rango completo dibuja algo");
+
+    // Bandas pedidas por rango de filas, en una ruta nueva para partir de cero.
+    Ruta *r2 = ruta_nueva();
+    ruta_camino_grande(r2);
+    Lienzo *bandas = lienzo_nuevo(ANCHO, ALTO);
+    Pintor *pb = pintor_nuevo(bandas);
+#ifdef ANACLETO_PRUEBAS
+    raster_pruebas_reiniciar();
+#endif
+    for (int b = 0; b < N_BANDAS; b++)
+        pintor_rellenar_rango(pb, r2, REGLA_NO_NULA, b * ALTO / N_BANDAS,
+                              (b + 1) * ALTO / N_BANDAS);
+    comprueba(lienzos_iguales(completo, bandas),
+              "camino grande: las bandas por rango coinciden con el rango completo");
+#ifdef ANACLETO_PRUEBAS
+    comprueba(raster_pruebas_aplanados() == 1,
+              "camino grande: las 10 bandas aplanan una sola vez");
+#endif
+
+    // Bandas por recorte, que es como las reparte dispositivo.c: un pintor por
+    // banda con el recorte de su franja.
+    Ruta *r3 = ruta_nueva();
+    ruta_camino_grande(r3);
+    Lienzo *recortadas = lienzo_nuevo(ANCHO, ALTO);
+    Pintor *pr = pintor_nuevo(recortadas);
+#ifdef ANACLETO_PRUEBAS
+    raster_pruebas_reiniciar();
+#endif
+    for (int b = 0; b < N_BANDAS; b++) {
+        pintor_clip_reiniciar(pr);
+        pintor_clip_rect(pr, (Rect){0, b * ALTO / N_BANDAS, ANCHO, (b + 1) * ALTO / N_BANDAS});
+        pintor_rellenar(pr, r3, REGLA_NO_NULA);
+    }
+    comprueba(lienzos_iguales(completo, recortadas),
+              "camino grande: el recorte por banda coincide con el rango completo");
+#ifdef ANACLETO_PRUEBAS
+    comprueba(raster_pruebas_aplanados() == 1,
+              "camino grande: el recorte por banda aplana una sola vez");
+#endif
+
+    ruta_libre(r);
+    ruta_libre(r2);
+    ruta_libre(r3);
+    pintor_libre(pc);
+    pintor_libre(pb);
+    pintor_libre(pr);
+    lienzo_libre(completo);
+    lienzo_libre(bandas);
+    lienzo_libre(recortadas);
+}
+
 // ------------------------------------------------------------------ main
 
 int main(void) {
@@ -1389,6 +1571,7 @@ int main(void) {
     prueba_triangulo();
     prueba_reglas_anidadas();
     prueba_devanados_opuestos();
+    prueba_rects_alineados();
     prueba_circulo();
     prueba_uniones();
     prueba_extremos();
@@ -1401,6 +1584,7 @@ int main(void) {
     prueba_matrices();
     prueba_coordenadas_enormes();
     prueba_ruta_muchos_puntos();
+    prueba_muchos_cerrar();
     prueba_curva_degenerada();
     prueba_curva_no_finita();
     prueba_color_y_opacidad();
@@ -1413,6 +1597,7 @@ int main(void) {
     prueba_a_rgb_ancho();
     prueba_bandas();
     prueba_bandas_signos();
+    prueba_bandas_camino_grande();
     prueba_memoria_reutilizada();
     prueba_bandas_trazo();
     if (fallos == 0) {

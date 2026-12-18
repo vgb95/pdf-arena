@@ -126,6 +126,30 @@ static Matriz matriz_pagina(Rect caja, int rotacion, double escala, double useru
     }
 }
 
+// Tamaño del lienzo: el lado mayor cae exacto en `lado` y el menor se redondea
+// hacia arriba. Es lo que hace el lector de referencia del arnés de dibujo
+// (MuPDF redondea la caja transformada hacia fuera: suelo del origen y techo del
+// extremo): una página A0 (2384×3370 pt) a 300 px tiene el lado menor en
+// 212,225…, que MuPDF sube a 213. encajar() de comun.h redondea al más cercano y
+// daría 212, y el arnés compara el tamaño exacto y lo marca como distinto.
+//
+// El lado mayor se fija a `lado` en vez de redondearlo: así un error de coma
+// flotante no lo sube a LADO+1. Con el origen de la caja en (0,0) (todas las
+// cajas de la arena) el techo del extremo basta; MuPDF incluiría además la parte
+// fraccionaria del origen, que aquí no se replica porque la matriz de la página
+// ya lleva la caja a (0,0).
+static void dimensiones_lienzo(double w, double h, int lado, int *wpx, int *hpx) {
+    if (w >= h) {
+        *wpx = lado;
+        *hpx = (int)ceil(lado * h / w);
+    } else {
+        *hpx = lado;
+        *wpx = (int)ceil(lado * w / h);
+    }
+    if (*wpx < 1) *wpx = 1;
+    if (*hpx < 1) *hpx = 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "uso: %s FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]\n", argv[0]);
@@ -246,7 +270,7 @@ int main(int argc, char **argv) {
             h = aux;
         }
         int wpx, hpx;
-        encajar(w, h, lado, &wpx, &hpx);
+        dimensiones_lienzo(w, h, lado, &wpx, &hpx);
         if ((long long)wpx * hpx > 268435456) {  // 256 Mpx: con más no hay dibujo digno
             evento_error("pagina", p, "la página pide demasiados píxeles para este lado");
             pdf_pagina_libre(pag);
