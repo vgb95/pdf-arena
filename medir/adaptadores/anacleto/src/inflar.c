@@ -526,6 +526,10 @@ static int emitir(Lector *l, Salida *s, size_t n) {
                 memcpy(d + hecho, l->p, k);
                 l->p += k;
                 hecho += k;
+                // 'p' ha avanzado sin consumir bits: lo que hubiera por encima
+                // de nbits ya no es el lookahead del lector y se tira. Los
+                // nbits bajos sí son válidos (y aquí nbits < 8).
+                l->bits &= (((uint64_t)1) << l->nbits) - 1;
             }
         }
         if (hecho < m) return -1;

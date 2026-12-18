@@ -24,6 +24,7 @@ dibujarlos bien y ser el más rápido en cada prueba.
 | `src/trans.c` | grupos de transparencia, modos de fusión y máscaras suaves |
 | `src/color.c` | espacios de color y conversión a RGB |
 | `src/jpeg.c` | imágenes DCTDecode |
+| `src/ppm.c` | escritura y lectura de PPM |
 | `src/hilos.c` | pool de hilos, atómicos y franjas |
 | `src/perfil.c` | contadores por fase con coste cero apagados |
 

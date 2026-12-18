@@ -461,14 +461,14 @@ static inline void traspone_4x4(int32x4_t *r0, int32x4_t *r1, int32x4_t *r2,
                                 int32x4_t *r3) {
     int32x4x2_t t0 = vtrnq_s32(*r0, *r1);
     int32x4x2_t t1 = vtrnq_s32(*r2, *r3);
-    int64x2x2_t t2 = vtrnq_s64(vreinterpretq_s64_s32(t0.val[0]),
-                              vreinterpretq_s64_s32(t1.val[0]));
-    int64x2x2_t t3 = vtrnq_s64(vreinterpretq_s64_s32(t0.val[1]),
-                              vreinterpretq_s64_s32(t1.val[1]));
-    *r0 = vreinterpretq_s32_s64(t2.val[0]);
-    *r1 = vreinterpretq_s32_s64(t3.val[0]);
-    *r2 = vreinterpretq_s32_s64(t2.val[1]);
-    *r3 = vreinterpretq_s32_s64(t3.val[1]);
+    // vtrn1q/vtrn2q en vez de vtrnq_s64: GCC no acepta el inicializador de
+    // vtrnq_s64, pero las dos mitades son exactamente el mismo intercambio.
+    int64x2_t a0 = vreinterpretq_s64_s32(t0.val[0]), a1 = vreinterpretq_s64_s32(t0.val[1]);
+    int64x2_t b0 = vreinterpretq_s64_s32(t1.val[0]), b1 = vreinterpretq_s64_s32(t1.val[1]);
+    *r0 = vreinterpretq_s32_s64(vtrn1q_s64(a0, b0));
+    *r1 = vreinterpretq_s32_s64(vtrn1q_s64(a1, b1));
+    *r2 = vreinterpretq_s32_s64(vtrn2q_s64(a0, b0));
+    *r3 = vreinterpretq_s32_s64(vtrn2q_s64(a1, b1));
 }
 
 // Pasada de columnas: cuatro columnas a la vez, con la misma aritmética y el

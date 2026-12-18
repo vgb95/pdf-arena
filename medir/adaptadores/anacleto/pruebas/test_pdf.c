@@ -569,8 +569,10 @@ static void prueba_herencia(void) {
         COMPROBAR(p != NULL, "página 3 (5)");
         if (p) {
             Rect caja = pdf_pagina_caja(p);
-            COMPROBAR(caja.x0 == 100 && caja.y0 == 100 && caja.x1 == 220 && caja.y1 == 440,
-                      "página 3: CropBox heredada recortada a su MediaBox (%g %g %g %g)",
+            // Su /Parent es la raíz, no el nodo 3: no hereda la CropBox del
+            // subárbol hermano, así que la caja es su MediaBox por /UserUnit.
+            COMPROBAR(caja.x0 == 20 && caja.y0 == 40 && caja.x1 == 220 && caja.y1 == 440,
+                      "página 3: sin CropBox en su cadena, MediaBox por UserUnit (%g %g %g %g)",
                       caja.x0, caja.y0, caja.x1, caja.y1);
             COMPROBAR(pdf_pagina_rotacion(p) == 270, "página 3: -90 se normaliza a 270");
             pdf_pagina_libre(p);

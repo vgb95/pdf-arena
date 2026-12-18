@@ -150,14 +150,8 @@ static size_t zlib_fijo(const uint8_t *texto, size_t n, uint8_t *salida) {
 // ------------------------------------------------------------------ lienzo falso
 //
 // Cada prueba se enlaza sola con su módulo, así que el rasterizador no está:
-// se completa el tipo opaco de raster.h y se imitan las funciones que usa el
-// dibujo, con la misma semántica (RGBA premultiplicado, paso en bytes).
-
-struct Lienzo {
-    int ancho, alto, paso;
-    LienzoFormato formato;
-    void *datos;
-};
+// se imitan las funciones que usa el dibujo, con la misma semántica (RGBA
+// premultiplicado, paso en bytes). `struct Lienzo` ya lo define raster.h.
 
 static Lienzo *crear_lienzo(int ancho, int alto, LienzoFormato formato) {
     if (ancho <= 0 || alto <= 0) return NULL;

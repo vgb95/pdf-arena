@@ -518,6 +518,52 @@ static void prueba_almacenado_grande(void) {
     free(sal);
 }
 
+// Bloques Huffman a los dos lados de un bloque almacenado: el almacenado
+// avanza 'p' en crudo y el refill siguiente no debe arrastrar bits viejos.
+static void prueba_almacenado_entre_bloques(void) {
+    uint8_t comp[4096];
+    uint8_t sal[1024];
+    uint8_t esperado[1024];
+    Escritor e = {comp, 0, sizeof comp, 0, 0, 0};
+    size_t ne = 0, i;
+    ptrdiff_t r;
+
+    esc_bits(&e, 0, 1);  // BFINAL = 0
+    esc_bits(&e, 1, 2);  // BTYPE = 01 (fijo)
+    for (i = 0; i < 200; i++) {
+        esc_literal_fijo(&e, 'A');
+        esperado[ne++] = 'A';
+    }
+    esc_literal_fijo(&e, 256);
+
+    esc_bits(&e, 0, 1);  // BFINAL = 0
+    esc_bits(&e, 0, 2);  // BTYPE = 00 (almacenado)
+    esc_cerrar(&e);     // LEN/NLEN van alineados al byte
+    esc_bits(&e, 300, 16);
+    esc_bits(&e, (uint32_t)(~300u) & 0xffffu, 16);
+    for (i = 0; i < 300; i++) {
+        esc_bits(&e, 's', 8);
+        esperado[ne++] = 's';
+    }
+
+    esc_bits(&e, 1, 1);  // BFINAL = 1
+    esc_bits(&e, 1, 2);  // BTYPE = 01 (fijo)
+    for (i = 0; i < 100; i++) {
+        esc_literal_fijo(&e, 'B');
+        esperado[ne++] = 'B';
+    }
+    esc_literal_fijo(&e, 256);
+    esc_cerrar(&e);
+
+    r = inflar(comp, e.n, sal, sizeof sal, 1);
+    COMPROBAR(r == (ptrdiff_t)ne && memcmp(sal, esperado, ne) == 0,
+              "almacenado entre bloques: %td", r);
+    memset(sal, 0, sizeof sal);
+    r = inflar_paralelo(comp, e.n, sal, sizeof sal, 1, 4);
+    COMPROBAR(r == (ptrdiff_t)ne && memcmp(sal, esperado, ne) == 0,
+              "almacenado entre bloques paralelo: %td", r);
+}
+
 // Datos con tramos de periodo corto (copias de distancia 1..9, 16, 17 y 100,
 // los casos especiales de copiar_match) mezclados con tramos variados para que
 // el stream comprimido pase de 4 MB y se use el camino paralelo.
@@ -575,6 +621,7 @@ int main(void) {
     prueba_copias();
     prueba_grande();
     prueba_almacenado_grande();
+    prueba_almacenado_entre_bloques();
     prueba_periodos();
     if (fallos) {
         printf("%d fallos\n", fallos);

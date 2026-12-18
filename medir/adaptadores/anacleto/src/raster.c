@@ -346,8 +346,8 @@ static int ruta_reserva(Ruta *r, int puntos) {
         float *f = a_malloc((size_t)cap * 2 * sizeof(float));
         if (f) {
             for (int k = 0; k < r->np; k++) {
-                f[2 * k] = (float)r->pts.d[k].x;
-                f[2 * k + 1] = (float)r->pts.d[k].y;
+                f[2 * k] = (float)r->pts.d[2 * k];
+                f[2 * k + 1] = (float)r->pts.d[2 * k + 1];
             }
             free(r->pts.d);
             r->pts.f = f;
@@ -380,7 +380,8 @@ static void ruta_anade(Ruta *r, uint8_t cmd, const Punto *ps, int m) {
             r->pts.f[2 * (r->np + i)] = (float)ps[i].x;
             r->pts.f[2 * (r->np + i) + 1] = (float)ps[i].y;
         } else {
-            r->pts.d[r->np + i] = ps[i];
+            r->pts.d[2 * (r->np + i)] = ps[i].x;
+            r->pts.d[2 * (r->np + i) + 1] = ps[i].y;
         }
         r->caja = rect_union(r->caja, (Rect){ps[i].x, ps[i].y, ps[i].x, ps[i].y});
     }
@@ -390,7 +391,7 @@ static void ruta_anade(Ruta *r, uint8_t cmd, const Punto *ps, int m) {
 
 static inline Punto ruta_punto(const Ruta *r, int k) {
     if (r->compacta) return (Punto){r->pts.f[2 * k], r->pts.f[2 * k + 1]};
-    return r->pts.d[k];
+    return (Punto){r->pts.d[2 * k], r->pts.d[2 * k + 1]};
 }
 
 void ruta_mover(Ruta *r, double x, double y) {
