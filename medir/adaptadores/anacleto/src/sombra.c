@@ -583,10 +583,95 @@ typedef struct {
     double xmin, xmax, ymin, ymax;
 } TareaTipo1;
 
-static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
+static void tipo1_celda(const TareaTipo1 *t, int cx, int cy, int cx1, int cy1,
+                        const double *c00, const double *c10,
+                        const double *c01, const double *c11,
+                        int nivel, double *comp, float rgb[3]) {
     LienzoSombra *l = t->l;
     const SombraDef *def = t->def;
     int ncomp = def->ncomp;
+    int w = cx1 - cx + 1, h = cy1 - cy + 1;
+    // Celdas diminutas: evaluar directamente.
+    if (w * h <= 16 || nivel >= 3) {
+        for (int y = cy; y <= cy1; y++)
+            for (int x = cx; x <= cx1; x++)
+                tipo1_pixel(l, def, t->inv, t->fn, t->fnctx, x, y,
+                            t->xmin, t->xmax, t->ymin, t->ymax, comp, rgb);
+        return;
+    }
+    int mx = (cx + cx1) / 2;
+    int my = (cy + cy1) / 2;
+    int sx[3] = {cx, mx, cx1};
+    int sy[3] = {cy, my, cy1};
+    double v[9][SOMBRA_MAX_COMP];
+    int dentro = 0;
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+            const double *conocido = NULL;
+            if (j == 0 && i == 0) conocido = c00;
+            else if (j == 0 && i == 2) conocido = c10;
+            else if (j == 2 && i == 0) conocido = c01;
+            else if (j == 2 && i == 2) conocido = c11;
+            if (conocido) {
+                memcpy(v[j * 3 + i], conocido, (size_t)ncomp * sizeof(double));
+                dentro++;
+                continue;
+            }
+            Punto p = matriz_aplica(t->inv, (Punto){sx[i] + 0.5, sy[j] + 0.5});
+            if (p.x >= t->xmin && p.x <= t->xmax && p.y >= t->ymin && p.y <= t->ymax) {
+                double in[2] = {p.x, p.y};
+                t->fn(t->fnctx, in, v[j * 3 + i]);
+                dentro++;
+            } else {
+                for (int k = 0; k < ncomp; k++) v[j * 3 + i][k] = 0.0;
+            }
+        }
+    }
+    int suave = dentro == 9;
+    for (int k = 0; k < ncomp && suave; k++) {
+        double mn = v[0][k], mxv = v[0][k];
+        for (int s = 1; s < 9; s++) {
+            if (v[s][k] < mn) mn = v[s][k];
+            if (v[s][k] > mxv) mxv = v[s][k];
+        }
+        if (mxv - mn > TOL_CELDA) suave = 0;
+    }
+    if (suave) {
+        double du = sx[2] > sx[0] ? 1.0 / (double)(sx[2] - sx[0]) : 0.0;
+        double dv = sy[2] > sy[0] ? 1.0 / (double)(sy[2] - sy[0]) : 0.0;
+        for (int y = cy; y <= cy1; y++) {
+            double fv = (y - sy[0]) * dv, gv = 1.0 - fv;
+            for (int x = cx; x <= cx1; x++) {
+                double fu = (x - sx[0]) * du, gu = 1.0 - fu;
+                double w00 = gu * gv, w10 = fu * gv, w01 = gu * fv, w11 = fu * fv;
+                for (int k = 0; k < ncomp; k++)
+                    comp[k] = w00 * v[0][k] + w10 * v[2][k] + w01 * v[6][k] + w11 * v[8][k];
+                aplicar_color(def, comp, rgb);
+                lienzo_poner(l, x, y, rgb);
+            }
+        }
+        return;
+    }
+    // Subdivisión adaptativa en cuadrantes si la celda es suficientemente grande.
+    if (w >= 8 && h >= 8) {
+        int qx1 = mx, qy1 = my;
+        int qx0 = mx + 1, qy0 = my + 1;
+        tipo1_celda(t, cx, cy, qx1, qy1, v[0], NULL, NULL, NULL, nivel + 1, comp, rgb);
+        if (qx0 <= cx1)
+            tipo1_celda(t, qx0, cy, cx1, qy1, NULL, v[2], NULL, NULL, nivel + 1, comp, rgb);
+        if (qy0 <= cy1)
+            tipo1_celda(t, cx, qy0, qx1, cy1, NULL, NULL, v[6], NULL, nivel + 1, comp, rgb);
+        if (qx0 <= cx1 && qy0 <= cy1)
+            tipo1_celda(t, qx0, qy0, cx1, cy1, NULL, NULL, NULL, v[8], nivel + 1, comp, rgb);
+        return;
+    }
+    for (int y = cy; y <= cy1; y++)
+        for (int x = cx; x <= cx1; x++)
+            tipo1_pixel(l, def, t->inv, t->fn, t->fnctx, x, y,
+                        t->xmin, t->xmax, t->ymin, t->ymax, comp, rgb);
+}
+
+static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
     double comp[SOMBRA_MAX_COMP];
     float rgb[3];
     for (int cy = y_ini; cy <= y_fin; cy += CELDA) {
@@ -595,59 +680,7 @@ static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
         for (int cx = t->ix0; cx <= t->ix1; cx += CELDA) {
             int cx1 = cx + CELDA - 1;
             if (cx1 > t->ix1) cx1 = t->ix1;
-            // Celdas diminutas: no compensa sondear.
-            if ((cx1 - cx + 1) * (cy1 - cy + 1) <= 16) {
-                for (int y = cy; y <= cy1; y++)
-                    for (int x = cx; x <= cx1; x++)
-                        tipo1_pixel(l, def, t->inv, t->fn, t->fnctx, x, y,
-                                    t->xmin, t->xmax, t->ymin, t->ymax, comp, rgb);
-                continue;
-            }
-            int sx[3] = {cx, (cx + cx1) / 2, cx1};
-            int sy[3] = {cy, (cy + cy1) / 2, cy1};
-            double v[9][SOMBRA_MAX_COMP];
-            int dentro = 0;
-            for (int j = 0; j < 3; j++) {
-                for (int i = 0; i < 3; i++) {
-                    Punto p = matriz_aplica(t->inv, (Punto){sx[i] + 0.5, sy[j] + 0.5});
-                    if (p.x >= t->xmin && p.x <= t->xmax && p.y >= t->ymin && p.y <= t->ymax) {
-                        double in[2] = {p.x, p.y};
-                        t->fn(t->fnctx, in, v[j * 3 + i]);
-                        dentro++;
-                    } else {
-                        for (int k = 0; k < ncomp; k++) v[j * 3 + i][k] = 0.0;
-                    }
-                }
-            }
-            int suave = dentro == 9;
-            for (int k = 0; k < ncomp && suave; k++) {
-                double mn = v[0][k], mx = v[0][k];
-                for (int s = 1; s < 9; s++) {
-                    if (v[s][k] < mn) mn = v[s][k];
-                    if (v[s][k] > mx) mx = v[s][k];
-                }
-                if (mx - mn > TOL_CELDA) suave = 0;
-            }
-            if (!suave) {
-                for (int y = cy; y <= cy1; y++)
-                    for (int x = cx; x <= cx1; x++)
-                        tipo1_pixel(l, def, t->inv, t->fn, t->fnctx, x, y,
-                                    t->xmin, t->xmax, t->ymin, t->ymax, comp, rgb);
-                continue;
-            }
-            double du = sx[2] > sx[0] ? 1.0 / (double)(sx[2] - sx[0]) : 0.0;
-            double dv = sy[2] > sy[0] ? 1.0 / (double)(sy[2] - sy[0]) : 0.0;
-            for (int y = cy; y <= cy1; y++) {
-                double fv = (y - sy[0]) * dv, gv = 1.0 - fv;
-                for (int x = cx; x <= cx1; x++) {
-                    double fu = (x - sx[0]) * du, gu = 1.0 - fu;
-                    double w00 = gu * gv, w10 = fu * gv, w01 = gu * fv, w11 = fu * fv;
-                    for (int k = 0; k < ncomp; k++)
-                        comp[k] = w00 * v[0][k] + w10 * v[2][k] + w01 * v[6][k] + w11 * v[8][k];
-                    aplicar_color(def, comp, rgb);
-                    lienzo_poner(l, x, y, rgb);
-                }
-            }
+            tipo1_celda(t, cx, cy, cx1, cy1, NULL, NULL, NULL, NULL, 0, comp, rgb);
         }
     }
 }

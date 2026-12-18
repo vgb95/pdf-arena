@@ -97,9 +97,9 @@ struct JitFunc {
     size_t tam;
     int bucles;     // tramos repetidos compilados como bucle (solo informativo)
     int tiene_plan;
-    FnNativa fn_pre, fn_post;
-    void *mem_pre, *mem_post;
-    size_t tam_pre, tam_post;
+    FnNativa fn_pre, fn_plan, fn_post;
+    void *mem_pre, *mem_plan, *mem_post;
+    size_t tam_pre, tam_plan, tam_post;
     SimbPlan *plan;
     int plan_reps;
 };
@@ -3008,6 +3008,722 @@ static void ar_parchear(Codigo *c, size_t pos, int tipo, int64_t desp) {
 
 #endif  // JIT_X86_64
 
+// ------------------------------------------------------------------ compilador nativo de SimbPlan
+//
+// Compila un SimbPlan directamente a instrucciones SSE2 / NEON con todos los
+// slots de estado y constantes en registros de coma flotante (sin derramar la
+// pila a memoria), salto condicional directo en la salida temprana y detección
+// de ciclos de Brent en línea sobre los slots mutables.
+
+#if defined(JIT_NATIVO)
+
+typedef struct {
+    int n_regs;
+    int reg_of[SIMB_PLAN_MAX];
+    int es_hoisted[SIMB_PLAN_MAX];  // constante cargada antes del bucle
+    int reg_neg_mask;
+    int reg_abs_mask;
+    int n_mut;
+    int mut_idx[4];
+    int mut_stage;
+    int cond_es_cmp;
+    int cond_ins_idx;
+    int cond_op;
+    int cond_a_reg, cond_b_reg;
+    int es_invariante[16];
+} SimbRegPlan;
+
+static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPlan *rp) {
+    memset(rp, 0, sizeof *rp);
+    rp->reg_neg_mask = -1;
+    rp->reg_abs_mask = -1;
+    rp->cond_ins_idx = -1;
+    int ns = pl->n_slots;
+    int n_ins = pl->n_ins;
+    if (ns <= 0 || ns > 16 || n_ins <= 0 || ns + n_ins > SIMB_PLAN_MAX) return 0;
+
+    for (int i = 0; i < ns + n_ins; i++) rp->reg_of[i] = -1;
+
+    int usa_neg = 0, usa_abs = 0;
+    for (int i = 0; i < n_ins; i++) {
+        if (pl->ins[i].op == OP_NEG) usa_neg = 1;
+        else if (pl->ins[i].op == OP_ABS) usa_abs = 1;
+    }
+
+    // Identifica slots mutables (ni contador ni invariante).
+    for (int s = 0; s < ns; s++) {
+        if (pl->es_contador[s]) continue;
+        if (pl->out_reg[s] == s) {
+            rp->es_invariante[s] = 1;
+            continue;
+        }
+        if (rp->n_mut >= 4) return 0;  // demasiados slots mutables para Brent en línea
+        rp->mut_idx[rp->n_mut++] = s;
+        if (pl->out_reg[s] < ns) rp->mut_stage = 1;
+    }
+
+    // Detecta si la condición viene directamente de una comparación.
+    if (pl->cond_reg >= ns) {
+        int ci = pl->cond_reg - ns;
+        uint8_t cop = pl->ins[ci].op;
+        if (cop == OP_LT || cop == OP_LE || cop == OP_GT || cop == OP_GE ||
+            cop == OP_EQ || cop == OP_NE) {
+            rp->cond_es_cmp = 1;
+            rp->cond_ins_idx = ci;
+            rp->cond_op = cop;
+        }
+    }
+
+    // Calcula último uso de cada instrucción temporal (los slots y constantes son permanentes).
+    int last_use[SIMB_PLAN_MAX];
+    for (int i = 0; i < ns + n_ins; i++) last_use[i] = -1;
+    for (int i = 0; i < n_ins; i++) {
+        const SimbIns *in = &pl->ins[i];
+        if (in->op == SIMB_INS_CONST) continue;
+        if (in->a >= ns) last_use[in->a] = i;
+        if (in->op != OP_NEG && in->op != OP_ABS && in->b >= ns) last_use[in->b] = i;
+    }
+    if (pl->cond_reg >= ns) last_use[pl->cond_reg] = n_ins;
+    if (rp->cond_es_cmp) {
+        const SimbIns *ci = &pl->ins[rp->cond_ins_idx];
+        if (ci->a >= ns) last_use[ci->a] = n_ins;
+        if (ci->b >= ns) last_use[ci->b] = n_ins;
+    }
+    for (int k = 0; k < rp->n_mut; k++) {
+        int out_r = pl->out_reg[rp->mut_idx[k]];
+        if (out_r >= ns) last_use[out_r] = n_ins + 1;
+    }
+
+    // Asigna registros permanentes: slots no-contador, máscaras y constantes.
+    uint32_t ocupado = 0;
+    int prox = 0;
+    for (int s = 0; s < ns; s++) {
+        if (pl->es_contador[s]) continue;
+        if (prox >= avail_regs) return 0;
+        rp->reg_of[s] = prox;
+        ocupado |= (1u << prox);
+        prox++;
+    }
+    if (usa_neg) {
+        if (prox >= avail_regs) return 0;
+        rp->reg_neg_mask = prox;
+        ocupado |= (1u << prox);
+        prox++;
+    }
+    if (usa_abs) {
+        if (prox >= avail_regs) return 0;
+        rp->reg_abs_mask = prox;
+        ocupado |= (1u << prox);
+        prox++;
+    }
+    for (int i = 0; i < n_ins; i++) {
+        if (pl->ins[i].op != SIMB_INS_CONST) continue;
+        if (prox >= avail_regs) return 0;
+        rp->reg_of[ns + i] = prox;
+        rp->es_hoisted[ns + i] = 1;
+        ocupado |= (1u << prox);
+        prox++;
+    }
+
+    // Asigna registros temporales reutilizando los que mueren.
+    uint32_t perm = ocupado;
+    for (int i = 0; i < n_ins; i++) {
+        const SimbIns *in = &pl->ins[i];
+        if (in->op == SIMB_INS_CONST) continue;
+        int ra = rp->reg_of[in->a];
+        int rb = (in->op != OP_NEG && in->op != OP_ABS) ? rp->reg_of[in->b] : -1;
+        if (ra < 0 || (in->op != OP_NEG && in->op != OP_ABS && rb < 0)) return 0;
+
+        if (i == rp->cond_ins_idx && last_use[ns + i] == n_ins) {
+            rp->cond_a_reg = ra;
+            rp->cond_b_reg = rb;
+            // Libera los operandos que mueren aquí.
+            if (in->a >= ns && last_use[in->a] == i && !(perm & (1u << ra)))
+                ocupado &= ~(1u << ra);
+            if (in->op != OP_NEG && in->op != OP_ABS && in->b >= ns &&
+                last_use[in->b] == i && !(perm & (1u << rb)))
+                ocupado &= ~(1u << rb);
+            continue;
+        }
+
+        // Busca un registro libre (preferiblemente reutilizando ra si muere).
+        int dst = -1;
+        if (in->a >= ns && last_use[in->a] == i && !(perm & (1u << ra))) {
+            dst = ra;
+        } else {
+            for (int r = 0; r < avail_regs; r++) {
+                if (!(ocupado & (1u << r))) { dst = r; break; }
+            }
+        }
+        if (dst < 0) return 0;
+        rp->reg_of[ns + i] = dst;
+        ocupado |= (1u << dst);
+        if (i == rp->cond_ins_idx) {
+            rp->cond_a_reg = ra;
+            rp->cond_b_reg = rb;
+        }
+
+        // Libera operandos temporales muertos.
+        if (in->a >= ns && last_use[in->a] == i && ra != dst && !(perm & (1u << ra)))
+            ocupado &= ~(1u << ra);
+        if (in->op != OP_NEG && in->op != OP_ABS && in->b >= ns &&
+            last_use[in->b] == i && rb != dst && !(perm & (1u << rb)))
+            ocupado &= ~(1u << rb);
+    }
+
+    // Evita pisar una salida mutable todavía no escrita si no hay etapa intermedia.
+    if (!rp->mut_stage) {
+        for (int k = 0; k < rp->n_mut; k++) {
+            int r_dst = rp->reg_of[rp->mut_idx[k]];
+            for (int j = k + 1; j < rp->n_mut; j++) {
+                int r_src = rp->reg_of[pl->out_reg[rp->mut_idx[j]]];
+                if (r_src == r_dst) {
+                    rp->mut_stage = 1;
+                    break;
+                }
+            }
+        }
+    }
+    rp->n_regs = avail_regs;
+    return 1;
+}
+
+#if defined(JIT_X86_64)
+
+static void x64_rsp_mem_op(Codigo *c, int xmm, int cargar, int32_t disp) {
+    codigo8(c, 0xF2);
+    x64_rex(c, 0, xmm >= 8, 0, 0);
+    codigo8(c, 0x0F);
+    codigo8(c, cargar ? 0x10 : 0x11);
+    int mod = (disp >= -128 && disp <= 127) ? 1 : 2;
+    x64_modrm(c, mod, xmm & 7, 4);
+    codigo8(c, 0x24);  // SIB: base rsp, sin índice
+    if (mod == 1) codigo8(c, (uint8_t)(int8_t)disp);
+    else codigo32(c, (uint32_t)disp);
+}
+
+static void x64_i_rsp(Codigo *c, int ireg, int cargar, int32_t disp) {
+    x64_rex(c, 1, ireg >= 8, 0, 0);
+    codigo8(c, cargar ? 0x8B : 0x89);
+    int mod = (disp >= -128 && disp <= 127) ? 1 : 2;
+    x64_modrm(c, mod, ireg & 7, 4);
+    codigo8(c, 0x24);
+    if (mod == 1) codigo8(c, (uint8_t)(int8_t)disp);
+    else codigo32(c, (uint32_t)disp);
+}
+
+static void x64_cmp_i_rsp(Codigo *c, int ireg, int32_t disp) {
+    x64_rex(c, 1, ireg >= 8, 0, 0);
+    codigo8(c, 0x3B);  // cmp ireg, [rsp+disp]
+    int mod = (disp >= -128 && disp <= 127) ? 1 : 2;
+    x64_modrm(c, mod, ireg & 7, 4);
+    codigo8(c, 0x24);
+    if (mod == 1) codigo8(c, (uint8_t)(int8_t)disp);
+    else codigo32(c, (uint32_t)disp);
+}
+
+static void x64_movq_gpr_xmm(Codigo *c, int gpr, int xmm) {
+    codigo8(c, 0x66);
+    x64_rex(c, 1, xmm >= 8, 0, gpr >= 8);
+    codigo8(c, 0x0F);
+    codigo8(c, 0x7E);
+    x64_modrm(c, 3, xmm & 7, gpr & 7);
+}
+
+static void x64_pd_rr(Codigo *c, uint8_t op, int dst, int src) {
+    codigo8(c, 0x66);
+    x64_rex(c, 0, dst >= 8, 0, src >= 8);
+    codigo8(c, 0x0F);
+    codigo8(c, op);
+    x64_modrm(c, 3, dst & 7, src & 7);
+}
+
+static void x64_cmp_salir(Codigo *c, int op, int ra, int rb, int l_fin) {
+    switch (op) {
+    case OP_LT: x64_ucomisd(c, rb, ra); x64_jcc(c, 0x86, l_fin); break;  // jbe
+    case OP_LE: x64_ucomisd(c, rb, ra); x64_jcc(c, 0x82, l_fin); break;  // jb
+    case OP_GT: x64_ucomisd(c, ra, rb); x64_jcc(c, 0x86, l_fin); break;  // jbe
+    case OP_GE: x64_ucomisd(c, ra, rb); x64_jcc(c, 0x82, l_fin); break;  // jb
+    case OP_EQ:
+        x64_ucomisd(c, ra, rb);
+        x64_jcc(c, 0x85, l_fin);  // jne
+        x64_jcc(c, 0x8A, l_fin);  // jp
+        break;
+    case OP_NE: {
+        int l_ok = etiqueta_nueva(c);
+        x64_ucomisd(c, ra, rb);
+        x64_jcc(c, 0x8A, l_ok);   // jp -> NaN != NaN -> verdadero
+        x64_jcc(c, 0x84, l_fin);  // je -> iguales -> falso
+        etiqueta_marca(c, l_ok);
+        break;
+    }
+    default: break;
+    }
+}
+
+static JitFunc *generar_simb_plan_nativo(const SimbPlan *pl, int reps) {
+    SimbRegPlan rp;
+    if (!simb_plan_asignar_regs(pl, 14, &rp)) return NULL;  // xmm14, xmm15 rascadores
+    const int SCR = 14, SCR2 = 15;
+    int ns = pl->n_slots;
+    Codigo c;
+    memset(&c, 0, sizeof c);
+    int l_err = etiqueta_nueva(&c);
+    int l_ini = etiqueta_nueva(&c);
+    int l_fin = etiqueta_nueva(&c);
+    int l_ret = etiqueta_nueva(&c);
+
+    // Prólogo: [rsp+0..31]=snap, [rsp+32]=snap_len, [rsp+40]=snap_step,
+    //          [rsp+48]=prof, [rsp+64..95]=stage
+    ar_prologo(&c);
+    codigo8(&c, 0x48); codigo8(&c, 0x83); codigo8(&c, 0xEC); codigo8(&c, 96);  // sub rsp, 96
+    x64_i_rsp(&c, X_R12, 0, 48);  // guarda prof
+    ar_cmp_i_imm(&c, I_SP, ns);
+    ar_salto_cond(&c, CC_LT, l_err);
+
+    // rbx = pila + (prof - ns) * 8
+    x64_mov_i(&c, X_AX, X_R12);
+    x64_addsub_i_imm(&c, X_AX, -ns);
+    codigo8(&c, 0x48); codigo8(&c, 0xC1); codigo8(&c, 0xE0); codigo8(&c, 3);  // shl rax, 3
+    codigo8(&c, 0x48); codigo8(&c, 0x01); codigo8(&c, 0xC3);  // add rbx, rax
+
+    // Carga slots iniciales (excepto contadores).
+    for (int s = 0; s < ns; s++) {
+        if (pl->es_contador[s]) continue;
+        ar_cargar_f(&c, rp.reg_of[s], DIR_BASE, X_BX, s * 8);
+    }
+    // Constantes y máscaras fuera del bucle.
+    if (rp.reg_neg_mask >= 0) {
+        uint64_t m = 0x8000000000000000ull;
+        double dm;
+        memcpy(&dm, &m, sizeof dm);
+        ar_const_f(&c, rp.reg_neg_mask, dm);
+    }
+    if (rp.reg_abs_mask >= 0) {
+        uint64_t m = 0x7FFFFFFFFFFFFFFFull;
+        double dm;
+        memcpy(&dm, &m, sizeof dm);
+        ar_const_f(&c, rp.reg_abs_mask, dm);
+    }
+    for (int i = 0; i < pl->n_ins; i++) {
+        if (rp.es_hoisted[ns + i]) ar_const_f(&c, rp.reg_of[ns + i], pl->ins[i].val);
+    }
+
+    // Estado del bucle y Brent: r12=iter, r13=reps, r14=ciclo_hallado.
+    x64_mov_i_imm(&c, X_R12, 0);
+    x64_mov_i_imm(&c, X_R13, reps);
+    x64_mov_i_imm(&c, X_R14, 0);
+    if (rp.n_mut > 0) {
+        for (int k = 0; k < rp.n_mut; k++) {
+            x64_movq_gpr_xmm(&c, X_AX, rp.reg_of[rp.mut_idx[k]]);
+            x64_i_rsp(&c, X_AX, 0, k * 8);
+        }
+        x64_mov_i_imm(&c, X_AX, 1);
+        x64_i_rsp(&c, X_AX, 0, 32);  // snap_len = 1
+        x64_mov_i_imm(&c, X_AX, 0);
+        x64_i_rsp(&c, X_AX, 0, 40);  // snap_step = 0
+    }
+    if (reps <= 0) ar_salto(&c, l_fin);
+
+    etiqueta_marca(&c, l_ini);
+    for (int i = 0; i < pl->n_ins; i++) {
+        const SimbIns *in = &pl->ins[i];
+        if (in->op == SIMB_INS_CONST) continue;
+        if (i == rp.cond_ins_idx && rp.reg_of[ns + i] < 0) continue;
+        int dst = rp.reg_of[ns + i];
+        int ra = rp.reg_of[in->a];
+        int rb = (in->op != OP_NEG && in->op != OP_ABS) ? rp.reg_of[in->b] : -1;
+        switch (in->op) {
+        case OP_ADD: ar_op_f(&c, F_ADD, dst, ra, rb); break;
+        case OP_SUB: ar_op_f(&c, F_SUB, dst, ra, rb); break;
+        case OP_MUL: ar_op_f(&c, F_MUL, dst, ra, rb); break;
+        case OP_NEG:
+            if (dst != ra) x64_movsd_rr(&c, dst, ra);
+            x64_pd_rr(&c, 0x57, dst, rp.reg_neg_mask);  // xorpd
+            break;
+        case OP_ABS:
+            if (dst != ra) x64_movsd_rr(&c, dst, ra);
+            x64_pd_rr(&c, 0x54, dst, rp.reg_abs_mask);  // andpd
+            break;
+        case OP_LT: ar_cmp_f(&c, C_LT, dst, ra, rb); break;
+        case OP_LE: ar_cmp_f(&c, C_LE, dst, ra, rb); break;
+        case OP_GT: ar_cmp_f(&c, C_GT, dst, ra, rb); break;
+        case OP_GE: ar_cmp_f(&c, C_GE, dst, ra, rb); break;
+        case OP_EQ: ar_cmp_f(&c, C_EQ, dst, ra, rb); break;
+        case OP_NE: ar_cmp_f(&c, C_NE, dst, ra, rb); break;
+        default: codigo_libre(&c); return NULL;
+        }
+    }
+
+    // Salida temprana por condición.
+    if (rp.cond_es_cmp) {
+        x64_cmp_salir(&c, rp.cond_op, rp.cond_a_reg, rp.cond_b_reg, l_fin);
+    } else {
+        ar_salto_si_falso(&c, rp.reg_of[pl->cond_reg], l_fin);
+    }
+
+    // Actualiza slots mutables.
+    if (rp.mut_stage) {
+        for (int k = 0; k < rp.n_mut; k++)
+            x64_rsp_mem_op(&c, rp.reg_of[pl->out_reg[rp.mut_idx[k]]], 0, 64 + k * 8);
+        for (int k = 0; k < rp.n_mut; k++)
+            x64_rsp_mem_op(&c, rp.reg_of[rp.mut_idx[k]], 1, 64 + k * 8);
+    } else {
+        for (int k = 0; k < rp.n_mut; k++)
+            x64_movsd_rr(&c, rp.reg_of[rp.mut_idx[k]], rp.reg_of[pl->out_reg[rp.mut_idx[k]]]);
+    }
+
+    // iter++ ; if (iter >= reps) break;
+    x64_addsub_i_imm(&c, X_R12, 1);
+    x64_rex(&c, 1, X_R13 >= 8, 0, X_R12 >= 8);
+    codigo8(&c, 0x39);  // cmp r12, r13
+    x64_modrm(&c, 3, X_R13 & 7, X_R12 & 7);
+    x64_jcc(&c, 0x8D, l_fin);  // jge
+
+    // Detección de ciclos de Brent en línea.
+    if (rp.n_mut > 0) {
+        int l_no_eq = etiqueta_nueva(&c);
+        int l_no_snap = etiqueta_nueva(&c);
+        codigo8(&c, 0x4D); codigo8(&c, 0x85); codigo8(&c, 0xF6);  // test r14, r14
+        x64_jcc(&c, 0x85, l_ini);  // jnz -> ciclo ya hallado
+        for (int k = 0; k < rp.n_mut; k++) {
+            x64_movq_gpr_xmm(&c, X_AX, rp.reg_of[rp.mut_idx[k]]);
+            x64_cmp_i_rsp(&c, X_AX, k * 8);
+            x64_jcc(&c, 0x85, l_no_eq);  // jne
+        }
+        // Ciclo hallado: periodo = snap_step + 1; rem = (reps - iter) % periodo; iter = reps - rem.
+        x64_i_rsp(&c, X_CX, 1, 40);
+        x64_addsub_i_imm(&c, X_CX, 1);
+        x64_mov_i(&c, X_AX, X_R13);
+        codigo8(&c, 0x4C); codigo8(&c, 0x29); codigo8(&c, 0xE0);  // sub rax, r12
+        codigo8(&c, 0x48); codigo8(&c, 0x31); codigo8(&c, 0xD2);  // xor rdx, rdx
+        codigo8(&c, 0x48); codigo8(&c, 0xF7); codigo8(&c, 0xF1);  // div rcx (rdx = rem)
+        x64_mov_i(&c, X_R12, X_R13);
+        codigo8(&c, 0x49); codigo8(&c, 0x29); codigo8(&c, 0xD4);  // sub r12, rdx
+        x64_mov_i_imm(&c, X_R14, 1);
+        x64_rex(&c, 1, X_R13 >= 8, 0, X_R12 >= 8);
+        codigo8(&c, 0x39);
+        x64_modrm(&c, 3, X_R13 & 7, X_R12 & 7);
+        x64_jcc(&c, 0x8D, l_fin);  // jge -> rem == 0
+        ar_salto(&c, l_ini);
+
+        etiqueta_marca(&c, l_no_eq);
+        x64_i_rsp(&c, X_AX, 1, 40);  // snap_step
+        x64_addsub_i_imm(&c, X_AX, 1);
+        x64_i_rsp(&c, X_AX, 0, 40);
+        x64_cmp_i_rsp(&c, X_AX, 32);  // cmp snap_step, snap_len
+        x64_jcc(&c, 0x8C, l_no_snap);  // jl
+        for (int k = 0; k < rp.n_mut; k++) {
+            x64_movq_gpr_xmm(&c, X_AX, rp.reg_of[rp.mut_idx[k]]);
+            x64_i_rsp(&c, X_AX, 0, k * 8);
+        }
+        x64_mov_i_imm(&c, X_AX, 0);
+        x64_i_rsp(&c, X_AX, 0, 40);  // snap_step = 0
+        x64_i_rsp(&c, X_AX, 1, 32);  // snap_len
+        ar_cmp_i_imm(&c, I_RET, 1024);
+        x64_jcc(&c, 0x8D, l_no_snap);  // jge
+        codigo8(&c, 0x48); codigo8(&c, 0xD1); codigo8(&c, 0xE0);  // shl rax, 1
+        x64_i_rsp(&c, X_AX, 0, 32);
+        etiqueta_marca(&c, l_no_snap);
+    }
+    ar_salto(&c, l_ini);
+
+    etiqueta_marca(&c, l_fin);
+    for (int s = 0; s < ns; s++) {
+        if (pl->es_contador[s]) {
+            codigo8(&c, 0xF2);
+            x64_rex(&c, 1, SCR >= 8, 0, X_R12 >= 8);
+            codigo8(&c, 0x0F);
+            codigo8(&c, 0x2A);
+            x64_modrm(&c, 3, SCR & 7, X_R12 & 7);  // cvtsi2sd xmm14, r12
+            if (pl->delta_contador[s] != 1.0) {
+                ar_const_f(&c, SCR2, pl->delta_contador[s]);
+                x64_ss(&c, 0x59, SCR, SCR2);  // mulsd xmm14, xmm15
+            }
+            ar_cargar_f(&c, SCR2, DIR_BASE, X_BX, s * 8);
+            x64_ss(&c, 0x58, SCR, SCR2);  // addsd xmm14, [rbx+s*8]
+            ar_guardar_f(&c, DIR_BASE, X_BX, s * 8, SCR);
+        } else if (!rp.es_invariante[s]) {
+            ar_guardar_f(&c, DIR_BASE, X_BX, s * 8, rp.reg_of[s]);
+        }
+    }
+    x64_i_rsp(&c, X_AX, 1, 48);  // devuelve prof
+    ar_salto(&c, l_ret);
+
+    etiqueta_marca(&c, l_err);
+    ar_retorno_error(&c);
+    etiqueta_marca(&c, l_ret);
+    codigo8(&c, 0x48); codigo8(&c, 0x83); codigo8(&c, 0xC4); codigo8(&c, 96);  // add rsp, 96
+    ar_epilogo(&c);
+    parches_resolver(&c);
+    if (c.error || c.n == 0) {
+        codigo_libre(&c);
+        return NULL;
+    }
+    size_t tam = (c.n + 15) & ~(size_t)15;
+    void *mem = memoria_ejecutable(tam);
+    if (!mem) {
+        codigo_libre(&c);
+        return NULL;
+    }
+    escribir_codigo(mem, c.datos, c.n);
+    JitFunc *f = a_calloc(1, sizeof *f);
+    if (!f) {
+        munmap(mem, tam);
+        codigo_libre(&c);
+        return NULL;
+    }
+    f->fn = (FnNativa)mem;
+    f->memoria = mem;
+    f->tam = tam;
+    f->bucles = 1;
+    codigo_libre(&c);
+    return f;
+}
+
+#elif defined(JIT_ARM64)
+
+static void arm_ldr_sp(Codigo *c, int gpr, int disp) {
+    uint32_t imm = ((uint32_t)(disp / 8) & 0xFFFu) << 10;
+    arm(c, 0xF94003E0u | imm | (uint32_t)gpr);  // ldr xgpr, [sp, #disp]
+}
+
+static void arm_str_sp(Codigo *c, int gpr, int disp) {
+    uint32_t imm = ((uint32_t)(disp / 8) & 0xFFFu) << 10;
+    arm(c, 0xF90003E0u | imm | (uint32_t)gpr);  // str xgpr, [sp, #disp]
+}
+
+static void arm_ldr_f_sp(Codigo *c, int dreg, int disp) {
+    uint32_t imm = ((uint32_t)(disp / 8) & 0xFFFu) << 10;
+    arm(c, 0xFD4003E0u | imm | (uint32_t)dreg);
+}
+
+static void arm_str_f_sp(Codigo *c, int dreg, int disp) {
+    uint32_t imm = ((uint32_t)(disp / 8) & 0xFFFu) << 10;
+    arm(c, 0xFD0003E0u | imm | (uint32_t)dreg);
+}
+
+static void arm_fmov_x_d(Codigo *c, int gpr, int dreg) {
+    arm(c, 0x9E660000u | ((uint32_t)dreg << 5) | (uint32_t)gpr);  // fmov x, d
+}
+
+static void arm_cmp_salir(Codigo *c, int op, int ra, int rb, int l_fin) {
+    switch (op) {
+    case OP_LT:
+        arm(c, 0x1E602000u | ((uint32_t)ra << 16) | ((uint32_t)rb << 5));  // fcmp db, da
+        arm_salto_bruto(c, 0x54000000u | 13u, PARCHE_ARM_COND, l_fin);     // b.le (incl. NaN)
+        break;
+    case OP_LE:
+        arm(c, 0x1E602000u | ((uint32_t)ra << 16) | ((uint32_t)rb << 5));
+        arm_salto_bruto(c, 0x54000000u | 11u, PARCHE_ARM_COND, l_fin);     // b.lt (incl. NaN)
+        break;
+    case OP_GT:
+        arm(c, 0x1E602000u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5));
+        arm_salto_bruto(c, 0x54000000u | 13u, PARCHE_ARM_COND, l_fin);
+        break;
+    case OP_GE:
+        arm(c, 0x1E602000u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5));
+        arm_salto_bruto(c, 0x54000000u | 11u, PARCHE_ARM_COND, l_fin);
+        break;
+    case OP_EQ:
+        arm(c, 0x1E602000u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5));
+        arm_salto_bruto(c, 0x54000000u | 1u, PARCHE_ARM_COND, l_fin);      // b.ne (incl. NaN)
+        break;
+    case OP_NE:
+        arm(c, 0x1E602000u | ((uint32_t)rb << 16) | ((uint32_t)ra << 5));
+        arm_salto_bruto(c, 0x54000000u | 0u, PARCHE_ARM_COND, l_fin);      // b.eq
+        break;
+    default: break;
+    }
+}
+
+static JitFunc *generar_simb_plan_nativo(const SimbPlan *pl, int reps) {
+    SimbRegPlan rp;
+    if (!simb_plan_asignar_regs(pl, 30, &rp)) return NULL;  // d30, d31 rascadores
+    const int SCR = 30, SCR2 = 31;
+    int ns = pl->n_slots;
+    Codigo c;
+    memset(&c, 0, sizeof c);
+    int l_err = etiqueta_nueva(&c);
+    int l_ini = etiqueta_nueva(&c);
+    int l_fin = etiqueta_nueva(&c);
+    int l_ret = etiqueta_nueva(&c);
+
+    ar_prologo(&c);
+    arm(&c, 0xD10183FFu);  // sub sp, sp, #96
+    arm_str_sp(&c, X_SP, 48);  // guarda prof
+    ar_cmp_i_imm(&c, I_SP, ns);
+    ar_salto_cond(&c, CC_LT, l_err);
+
+    // x19 = pila + (prof - ns) * 8
+    arm(&c, 0xD1000000u | ((uint32_t)ns << 10) | ((uint32_t)X_SP << 5) | (uint32_t)X_RASCADOR);  // sub x16, x20, #ns
+    arm(&c, 0x8B000C00u | ((uint32_t)X_RASCADOR << 16) | ((uint32_t)X_BASE << 5) | (uint32_t)X_BASE);  // add x19, x19, x16, lsl #3
+
+    for (int s = 0; s < ns; s++) {
+        if (pl->es_contador[s]) continue;
+        ar_cargar_f(&c, rp.reg_of[s], DIR_BASE, I_BASE, s * 8);
+    }
+    for (int i = 0; i < pl->n_ins; i++) {
+        if (rp.es_hoisted[ns + i]) ar_const_f(&c, rp.reg_of[ns + i], pl->ins[i].val);
+    }
+
+    // x20=iter, x21=reps, x22=ciclo_hallado
+    ar_const_i(&c, I_SP, 0);
+    ar_const_i(&c, I_TMP, reps);
+    ar_const_i(&c, I_TMP2, 0);
+    if (rp.n_mut > 0) {
+        for (int k = 0; k < rp.n_mut; k++) {
+            arm_fmov_x_d(&c, X_RASCADOR, rp.reg_of[rp.mut_idx[k]]);
+            arm_str_sp(&c, X_RASCADOR, k * 8);
+        }
+        arm_mov_ancho(&c, X_RASCADOR, 1);
+        arm_str_sp(&c, X_RASCADOR, 32);  // snap_len = 1
+        arm_mov_ancho(&c, X_RASCADOR, 0);
+        arm_str_sp(&c, X_RASCADOR, 40);  // snap_step = 0
+    }
+    if (reps <= 0) ar_salto(&c, l_fin);
+
+    etiqueta_marca(&c, l_ini);
+    for (int i = 0; i < pl->n_ins; i++) {
+        const SimbIns *in = &pl->ins[i];
+        if (in->op == SIMB_INS_CONST) continue;
+        if (i == rp.cond_ins_idx && rp.reg_of[ns + i] < 0) continue;
+        int dst = rp.reg_of[ns + i];
+        int ra = rp.reg_of[in->a];
+        int rb = (in->op != OP_NEG && in->op != OP_ABS) ? rp.reg_of[in->b] : -1;
+        switch (in->op) {
+        case OP_ADD: ar_op_f(&c, F_ADD, dst, ra, rb); break;
+        case OP_SUB: ar_op_f(&c, F_SUB, dst, ra, rb); break;
+        case OP_MUL: ar_op_f(&c, F_MUL, dst, ra, rb); break;
+        case OP_NEG: ar_op_f(&c, F_NEG, dst, ra, ra); break;
+        case OP_ABS: ar_op_f(&c, F_ABS, dst, ra, ra); break;
+        case OP_LT: ar_cmp_f(&c, C_LT, dst, ra, rb); break;
+        case OP_LE: ar_cmp_f(&c, C_LE, dst, ra, rb); break;
+        case OP_GT: ar_cmp_f(&c, C_GT, dst, ra, rb); break;
+        case OP_GE: ar_cmp_f(&c, C_GE, dst, ra, rb); break;
+        case OP_EQ: ar_cmp_f(&c, C_EQ, dst, ra, rb); break;
+        case OP_NE: ar_cmp_f(&c, C_NE, dst, ra, rb); break;
+        default: codigo_libre(&c); return NULL;
+        }
+    }
+
+    if (rp.cond_es_cmp) {
+        arm_cmp_salir(&c, rp.cond_op, rp.cond_a_reg, rp.cond_b_reg, l_fin);
+    } else {
+        ar_salto_si_falso(&c, rp.reg_of[pl->cond_reg], l_fin);
+    }
+
+    if (rp.mut_stage) {
+        for (int k = 0; k < rp.n_mut; k++)
+            arm_str_f_sp(&c, rp.reg_of[pl->out_reg[rp.mut_idx[k]]], 64 + k * 8);
+        for (int k = 0; k < rp.n_mut; k++)
+            arm_ldr_f_sp(&c, rp.reg_of[rp.mut_idx[k]], 64 + k * 8);
+    } else {
+        for (int k = 0; k < rp.n_mut; k++)
+            ar_mover_f(&c, rp.reg_of[rp.mut_idx[k]], rp.reg_of[pl->out_reg[rp.mut_idx[k]]]);
+    }
+
+    // iter++ ; if (iter >= reps) break;
+    arm(&c, 0x91000400u | ((uint32_t)X_SP << 5) | (uint32_t)X_SP);
+    arm(&c, 0xEB00001Fu | ((uint32_t)X_TMP << 16) | ((uint32_t)X_SP << 5));
+    ar_salto_cond(&c, CC_GE, l_fin);
+
+    if (rp.n_mut > 0) {
+        int l_no_eq = etiqueta_nueva(&c);
+        int l_no_snap = etiqueta_nueva(&c);
+        arm_salto_bruto(&c, 0xB5000000u | (uint32_t)X_TMP2, PARCHE_ARM_CBNZ, l_ini);  // cbnz x22, l_ini
+        for (int k = 0; k < rp.n_mut; k++) {
+            arm_fmov_x_d(&c, X_RASCADOR, rp.reg_of[rp.mut_idx[k]]);
+            arm_ldr_sp(&c, 17, k * 8);  // x17
+            arm(&c, 0xEB11001Fu | ((uint32_t)X_RASCADOR << 5));  // cmp x16, x17
+            ar_salto_cond(&c, CC_NE, l_no_eq);
+        }
+        // periodo = snap_step + 1 (x17); rem = (reps - iter) % periodo; iter = reps - rem
+        arm_ldr_sp(&c, 17, 40);
+        arm(&c, 0x91000631u);  // add x17, x17, #1
+        arm(&c, 0xCB000000u | ((uint32_t)X_SP << 16) | ((uint32_t)X_TMP << 5) | (uint32_t)X_RASCADOR);  // sub x16, x21, x20
+        arm(&c, 0x9AD10A09u);  // udiv x9, x16, x17
+        arm(&c, 0x9B11C130u);  // msub x16, x9, x17, x16 (rem)
+        arm(&c, 0xCB000000u | ((uint32_t)X_RASCADOR << 16) | ((uint32_t)X_TMP << 5) | (uint32_t)X_SP);  // sub x20, x21, x16
+        ar_const_i(&c, I_TMP2, 1);
+        arm(&c, 0xEB00001Fu | ((uint32_t)X_TMP << 16) | ((uint32_t)X_SP << 5));
+        ar_salto_cond(&c, CC_GE, l_fin);
+        ar_salto(&c, l_ini);
+
+        etiqueta_marca(&c, l_no_eq);
+        arm_ldr_sp(&c, X_RASCADOR, 40);
+        arm(&c, 0x91000610u);  // add x16, x16, #1
+        arm_str_sp(&c, X_RASCADOR, 40);
+        arm_ldr_sp(&c, 17, 32);  // snap_len
+        arm(&c, 0xEB11021Fu);    // cmp x16, x17
+        ar_salto_cond(&c, CC_LT, l_no_snap);
+        for (int k = 0; k < rp.n_mut; k++) {
+            arm_fmov_x_d(&c, X_RASCADOR, rp.reg_of[rp.mut_idx[k]]);
+            arm_str_sp(&c, X_RASCADOR, k * 8);
+        }
+        arm_mov_ancho(&c, X_RASCADOR, 0);
+        arm_str_sp(&c, X_RASCADOR, 40);
+        arm_ldr_sp(&c, X_RASCADOR, 32);
+        arm(&c, 0xF110021Fu);  // cmp x16, #1024
+        ar_salto_cond(&c, CC_GE, l_no_snap);
+        arm(&c, 0xD37FFA10u);  // lsl x16, x16, #1 (ubfm x16, x16, #63, #62)
+        arm_str_sp(&c, X_RASCADOR, 32);
+        etiqueta_marca(&c, l_no_snap);
+    }
+    ar_salto(&c, l_ini);
+
+    etiqueta_marca(&c, l_fin);
+    for (int s = 0; s < ns; s++) {
+        if (pl->es_contador[s]) {
+            arm(&c, 0x9E620000u | ((uint32_t)X_SP << 5) | (uint32_t)SCR);  // scvtf d30, x20
+            if (pl->delta_contador[s] != 1.0) {
+                ar_const_f(&c, SCR2, pl->delta_contador[s]);
+                ar_op_f(&c, F_MUL, SCR, SCR, SCR2);
+            }
+            ar_cargar_f(&c, SCR2, DIR_BASE, I_BASE, s * 8);
+            ar_op_f(&c, F_ADD, SCR, SCR, SCR2);
+            ar_guardar_f(&c, DIR_BASE, I_BASE, s * 8, SCR);
+        } else if (!rp.es_invariante[s]) {
+            ar_guardar_f(&c, DIR_BASE, I_BASE, s * 8, rp.reg_of[s]);
+        }
+    }
+    arm_ldr_sp(&c, 0, 48);  // devuelve prof en x0
+    ar_salto(&c, l_ret);
+
+    etiqueta_marca(&c, l_err);
+    ar_retorno_error(&c);
+    etiqueta_marca(&c, l_ret);
+    arm(&c, 0x910183FFu);  // add sp, sp, #96
+    ar_epilogo(&c);
+    parches_resolver(&c);
+    if (c.error || c.n == 0) {
+        codigo_libre(&c);
+        return NULL;
+    }
+    size_t tam = (c.n + 15) & ~(size_t)15;
+    void *mem = memoria_ejecutable(tam);
+    if (!mem) {
+        codigo_libre(&c);
+        return NULL;
+    }
+    escribir_codigo(mem, c.datos, c.n);
+    JitFunc *f = a_calloc(1, sizeof *f);
+    if (!f) {
+        munmap(mem, tam);
+        codigo_libre(&c);
+        return NULL;
+    }
+    f->fn = (FnNativa)mem;
+    f->memoria = mem;
+    f->tam = tam;
+    f->bucles = 1;
+    codigo_libre(&c);
+    return f;
+}
+
+#endif  // JIT_X86_64 / JIT_ARM64
+#endif  // JIT_NATIVO
+
 // ------------------------------------------------------------------ memoria ejecutable
 
 #if defined(JIT_NATIVO)
@@ -3064,7 +3780,8 @@ static int ejecutar_nativa(JitFunc *f, const double *entrada, int nin, double *s
     if (f->tiene_plan) {
         int64_t prof = f->fn_pre ? f->fn_pre(pila, nin) : nin;
         if (prof < 0 || prof > JIT_PILA_MAX) return -1;
-        prof = ejecutar_simb_plan(f->plan, pila, prof, f->plan_reps);
+        prof = f->fn_plan ? f->fn_plan(pila, prof)
+                          : ejecutar_simb_plan(f->plan, pila, prof, f->plan_reps);
         if (prof < 0 || prof > JIT_PILA_MAX) return -1;
         if (f->fn_post) prof = f->fn_post(pila, (int)prof);
         if (prof < 0 || prof > JIT_PILA_MAX) return -1;
@@ -3187,6 +3904,13 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                                 fp->tam_post = fp_post->tam;
                                 free(fp_post);
                             }
+                            JitFunc *fp_plan = generar_simb_plan_nativo(pl, fp->plan_reps);
+                            if (fp_plan) {
+                                fp->fn_plan = fp_plan->fn;
+                                fp->mem_plan = fp_plan->memoria;
+                                fp->tam_plan = fp_plan->tam;
+                                free(fp_plan);
+                            }
                             if (verificar(fp, raiz)) {
                                 bloque_libre_superficial(pre);
                                 bloque_libre_superficial(post);
@@ -3254,6 +3978,10 @@ void jit_libre(JitFunc *f) {
     if (f->mem_pre) {
         munmap(f->mem_pre, f->tam_pre);
         f->mem_pre = NULL;
+    }
+    if (f->mem_plan) {
+        munmap(f->mem_plan, f->tam_plan);
+        f->mem_plan = NULL;
     }
     if (f->mem_post) {
         munmap(f->mem_post, f->tam_post);
