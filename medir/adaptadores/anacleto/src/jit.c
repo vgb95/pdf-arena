@@ -231,7 +231,8 @@ typedef struct Bloque Bloque;
 struct Item {
     uint8_t tipo;
     uint8_t op;
-    uint8_t relleno[2];
+    uint8_t salida_temprana;  // solo en IT_BUCLE: salir si la condición final es falsa
+    uint8_t relleno;
     int repeticiones;  // solo en IT_BUCLE
     double num;        // solo en IT_NUM
     Bloque *a, *b;     // ramas de if/ifelse o cuerpo del bucle
@@ -617,7 +618,405 @@ static void buscar_repeticion(Item *it, int n, int *mejor_l, int *mejor_k, size_
     }
 }
 
+// ------------------------------------------------------------------ equivalencia simbólica de pasos
+//
+// Algunos flujos desenrollados repiten el mismo paso miles de veces escrito de
+// formas equivalentes (exch antes de add/mul, roll con giro opuesto, 0 index en
+// vez de dup, sub como neg add, gt como exch lt, etc.). Una pasada lineal por
+// tramos terminados en IT_IF ejecuta simbólicamente cada tramo sobre una pila
+// virtual de entrada, normaliza las expresiones en un DAG (hash-consing) y
+// fusiona tramos consecutivos con la misma semántica en un único IT_BUCLE.
+// Además, si el prefijo de condición deja intactas todas las ranuras de entrada,
+// el bucle puede salir en cuanto la condición sea falsa (punto fijo).
+
+#define SIMB_PROF_ENT 16
+#define SIMB_PILA_MAX 64
+#define SIMB_NODOS_MAX 512
+#define SIMB_TABLA (1 << 10)  // potencia de 2 >= 2 * SIMB_NODOS_MAX
+
+enum {
+    SN_VAR = 1,
+    SN_CONST,
+    SN_OP1,
+    SN_OP2,
+};
+
+typedef struct {
+    uint8_t tipo;
+    uint8_t op;
+    int32_t a, b;
+    uint64_t val_bits;  // solo SN_CONST
+} SimbNodo;
+
+typedef struct {
+    SimbNodo nodos[SIMB_NODOS_MAX];
+    int n_nodos;
+    int tabla[SIMB_TABLA];  // índice+1, 0 = vacío
+    int error;
+} SimbArena;
+
+typedef struct {
+    int32_t pila[SIMB_PILA_MAX];
+    int d;
+    int base;  // índice en la pila del slot más bajo de entrada
+} SimbEstado;
+
+typedef struct {
+    int valida;
+    int pura_cond;  // 1 si el prefijo antes de IT_IF deja intactas las ranuras
+    int n_in;       // ranuras de entrada tocadas desde el fondo de la muestra
+    int n_out;      // profundidad final
+    int32_t cond;
+    int32_t out[SIMB_PILA_MAX];
+    uint64_t hash;
+} SimbFirma;
+
+static uint64_t simb_mezcla(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 0x100000001b3ull;
+    h ^= h >> 29;
+    return h;
+}
+
+static void simb_arena_init(SimbArena *ar) {
+    ar->n_nodos = 0;
+    memset(ar->tabla, 0, sizeof ar->tabla);
+    ar->error = 0;
+}
+
+static int32_t simb_interna(SimbArena *ar, SimbNodo n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = simb_mezcla(h, n.tipo);
+    h = simb_mezcla(h, n.op);
+    h = simb_mezcla(h, (uint64_t)(uint32_t)n.a);
+    h = simb_mezcla(h, (uint64_t)(uint32_t)n.b);
+    h = simb_mezcla(h, n.val_bits);
+    size_t pos = (size_t)h & (SIMB_TABLA - 1);
+    for (size_t k = 0; k < SIMB_TABLA; k++) {
+        int e = ar->tabla[pos];
+        if (!e) break;
+        const SimbNodo *o = &ar->nodos[e - 1];
+        if (o->tipo == n.tipo && o->op == n.op && o->a == n.a && o->b == n.b &&
+            o->val_bits == n.val_bits)
+            return e - 1;
+        pos = (pos + 1) & (SIMB_TABLA - 1);
+    }
+    if (ar->n_nodos >= SIMB_NODOS_MAX) {
+        ar->error = 1;
+        return -1;
+    }
+    int32_t id = ar->n_nodos++;
+    ar->nodos[id] = n;
+    ar->tabla[pos] = id + 1;
+    return id;
+}
+
+static int32_t simb_const(SimbArena *ar, double v) {
+    if (v == 0.0) v = 0.0;  // normaliza -0.0 -> +0.0
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    return simb_interna(ar, (SimbNodo){SN_CONST, 0, 0, 0, bits});
+}
+
+static int simb_es_const(const SimbArena *ar, int32_t id, double *v) {
+    if (id < 0 || ar->nodos[id].tipo != SN_CONST) return 0;
+    if (v) memcpy(v, &ar->nodos[id].val_bits, sizeof *v);
+    return 1;
+}
+
+static int32_t simb_op1(SimbArena *ar, uint8_t op, int32_t a) {
+    if (ar->error || a < 0) return -1;
+    double ca = 0;
+    if (op == OP_NEG) {
+        if (simb_es_const(ar, a, &ca)) return simb_const(ar, -ca);
+        if (ar->nodos[a].tipo == SN_OP1 && ar->nodos[a].op == OP_NEG) return ar->nodos[a].a;
+    } else if (op == OP_ABS && simb_es_const(ar, a, &ca)) {
+        return simb_const(ar, fabs(ca));
+    } else if (op == OP_NOT && simb_es_const(ar, a, &ca)) {
+        return simb_const(ar, ca == 0.0 ? 1.0 : 0.0);
+    } else if (op == OP_CVR) {
+        return a;
+    }
+    return simb_interna(ar, (SimbNodo){SN_OP1, op, a, 0, 0});
+}
+
+static int32_t simb_op2(SimbArena *ar, uint8_t op, int32_t a, int32_t b) {
+    if (ar->error || a < 0 || b < 0) return -1;
+    // Normaliza sustracción a suma con negado (sub == neg add).
+    if (op == OP_SUB) return simb_op2(ar, OP_ADD, a, simb_op1(ar, OP_NEG, b));
+    // Normaliza gt/ge a lt/le intercambiando operandos.
+    if (op == OP_GT) { op = OP_LT; int32_t t = a; a = b; b = t; }
+    else if (op == OP_GE) { op = OP_LE; int32_t t = a; a = b; b = t; }
+
+    double ca = 0, cb = 0;
+    int ka = simb_es_const(ar, a, &ca);
+    int kb = simb_es_const(ar, b, &cb);
+    if (ka && kb) {
+        switch (op) {
+        case OP_ADD: return simb_const(ar, ca + cb);
+        case OP_MUL: return simb_const(ar, ca * cb);
+        case OP_LT: return simb_const(ar, ca < cb ? 1.0 : 0.0);
+        case OP_LE: return simb_const(ar, ca <= cb ? 1.0 : 0.0);
+        case OP_EQ: return simb_const(ar, ca == cb ? 1.0 : 0.0);
+        case OP_NE: return simb_const(ar, ca != cb ? 1.0 : 0.0);
+        default: break;
+        }
+    }
+    if (op == OP_ADD) {
+        if (ka && ca == 0.0) return b;
+        if (kb && cb == 0.0) return a;
+    } else if (op == OP_MUL) {
+        if (ka && ca == 1.0) return b;
+        if (kb && cb == 1.0) return a;
+    }
+    // Orden canónico para operadores conmutativos.
+    if (op == OP_ADD || op == OP_MUL || op == OP_EQ || op == OP_NE ||
+        op == OP_AND || op == OP_OR || op == OP_XOR) {
+        if (a > b) { int32_t t = a; a = b; b = t; }
+    }
+    return simb_interna(ar, (SimbNodo){SN_OP2, op, a, b, 0});
+}
+
+static int simb_entero(const SimbArena *ar, int32_t id, int64_t *v) {
+    double x;
+    if (!simb_es_const(ar, id, &x)) return 0;
+    if (!(x >= -1e9 && x <= 1e9) || x != floor(x)) return 0;
+    *v = (int64_t)x;
+    return 1;
+}
+
+static int simb_ejecutar_items(SimbArena *ar, const Item *items, int n, SimbEstado *st) {
+    for (int i = 0; i < n; i++) {
+        const Item *it = &items[i];
+        if (it->tipo == IT_NUM) {
+            if (st->d >= SIMB_PILA_MAX) return 0;
+            int32_t c = simb_const(ar, it->num);
+            if (c < 0) return 0;
+            st->pila[st->d++] = c;
+            continue;
+        }
+        if (it->tipo != IT_OP) return 0;
+        switch (it->op) {
+        case OP_TRUE:
+        case OP_FALSE:
+            if (st->d >= SIMB_PILA_MAX) return 0;
+            st->pila[st->d++] = simb_const(ar, it->op == OP_TRUE ? 1.0 : 0.0);
+            break;
+        case OP_DUP:
+            if (st->d < 1 || st->d >= SIMB_PILA_MAX) return 0;
+            st->pila[st->d] = st->pila[st->d - 1];
+            st->d++;
+            break;
+        case OP_POP:
+            if (st->d < 1) return 0;
+            st->d--;
+            break;
+        case OP_EXCH:
+            if (st->d < 2) return 0;
+            { int32_t t = st->pila[st->d - 1]; st->pila[st->d - 1] = st->pila[st->d - 2]; st->pila[st->d - 2] = t; }
+            break;
+        case OP_INDEX: {
+            if (st->d < 1) return 0;
+            int64_t k = 0;
+            if (!simb_entero(ar, st->pila[st->d - 1], &k)) return 0;
+            st->d--;
+            if (k < 0 || k >= st->d || st->d >= SIMB_PILA_MAX) return 0;
+            st->pila[st->d] = st->pila[st->d - 1 - (int)k];
+            st->d++;
+            break;
+        }
+        case OP_COPY: {
+            if (st->d < 1) return 0;
+            int64_t k = 0;
+            if (!simb_entero(ar, st->pila[st->d - 1], &k)) return 0;
+            st->d--;
+            if (k < 0 || k > st->d || st->d + k > SIMB_PILA_MAX) return 0;
+            int base = st->d - (int)k;
+            for (int64_t j = 0; j < k; j++) st->pila[st->d++] = st->pila[base + (int)j];
+            break;
+        }
+        case OP_ROLL: {
+            if (st->d < 2) return 0;
+            int64_t m = 0, j = 0;
+            if (!simb_entero(ar, st->pila[st->d - 2], &m) ||
+                !simb_entero(ar, st->pila[st->d - 1], &j))
+                return 0;
+            st->d -= 2;
+            if (m < 0 || m > st->d) return 0;
+            if (m == 0) break;
+            j %= m;
+            if (j < 0) j += m;
+            if (j == 0) break;
+            int32_t tmp[SIMB_PILA_MAX];
+            int base = st->d - (int)m;
+            for (int64_t q = 0; q < m; q++)
+                tmp[(q + j) % m] = st->pila[base + (int)q];
+            for (int64_t q = 0; q < m; q++) st->pila[base + (int)q] = tmp[q];
+            break;
+        }
+        case OP_NEG: case OP_ABS: case OP_NOT: case OP_CVR: case OP_CVI:
+        case OP_SQRT: case OP_SIN: case OP_COS: case OP_LN: case OP_LOG:
+        case OP_CEILING: case OP_FLOOR: case OP_ROUND: case OP_TRUNCATE:
+            if (st->d < 1) return 0;
+            st->pila[st->d - 1] = simb_op1(ar, it->op, st->pila[st->d - 1]);
+            break;
+        default:
+            if (st->d < 2) return 0;
+            st->pila[st->d - 2] = simb_op2(ar, it->op, st->pila[st->d - 2], st->pila[st->d - 1]);
+            st->d--;
+            break;
+        }
+        if (ar->error) return 0;
+    }
+    return 1;
+}
+
+static void simb_calcular_firma(const Item *items, int n, SimbFirma *f) {
+    memset(f, 0, sizeof *f);
+    if (n < 2 || items[n - 1].tipo != IT_IF || !items[n - 1].a) return;
+    SimbArena ar;
+    simb_arena_init(&ar);
+    SimbEstado st;
+    st.d = SIMB_PROF_ENT;
+    st.base = SIMB_PROF_ENT;
+    int32_t vars[SIMB_PROF_ENT];
+    for (int i = 0; i < SIMB_PROF_ENT; i++) {
+        vars[i] = simb_interna(&ar, (SimbNodo){SN_VAR, 0, i, 0, 0});
+        st.pila[i] = vars[i];
+    }
+    if (!simb_ejecutar_items(&ar, items, n - 1, &st)) return;
+    if (st.d != SIMB_PROF_ENT + 1) return;
+    int pura = 1;
+    for (int i = 0; i < SIMB_PROF_ENT; i++) {
+        if (st.pila[i] != vars[i]) { pura = 0; break; }
+    }
+    if (!pura) return;
+    f->cond = st.pila[--st.d];
+    f->pura_cond = 1;
+    if (!simb_ejecutar_items(&ar, items[n - 1].a->items, items[n - 1].a->n, &st)) return;
+    if (st.d != SIMB_PROF_ENT) return;
+    f->n_in = SIMB_PROF_ENT;
+    f->n_out = st.d;
+    for (int i = 0; i < st.d; i++) f->out[i] = st.pila[i];
+
+    // Serializa el DAG canónico (orden DFS desde cond y out[]) en un hash de
+    // 64 bits robusto. Se usa un mapa de visitados para asignar IDs canónicos.
+    int32_t mapa[SIMB_NODOS_MAX];
+    for (int i = 0; i < ar.n_nodos; i++) mapa[i] = -1;
+    int proximo = 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    int32_t pila_dfs[SIMB_NODOS_MAX * 4];
+    int n_dfs = 0;
+    int32_t raices[SIMB_PILA_MAX + 1];
+    int nr = 0;
+    raices[nr++] = f->cond;
+    for (int i = 0; i < f->n_out; i++) raices[nr++] = f->out[i];
+    for (int r = 0; r < nr; r++) {
+        pila_dfs[n_dfs++] = raices[r];
+        while (n_dfs > 0) {
+            if (n_dfs >= (int)(sizeof pila_dfs / sizeof pila_dfs[0]) - 2) return;
+            int32_t id = pila_dfs[n_dfs - 1];
+            if (mapa[id] >= 0) {
+                n_dfs--;
+                h = simb_mezcla(h, (uint64_t)(uint32_t)mapa[id]);
+                continue;
+            }
+            const SimbNodo *nd = &ar.nodos[id];
+            if (nd->tipo == SN_OP1 && mapa[nd->a] < 0) {
+                pila_dfs[n_dfs++] = nd->a;
+                continue;
+            }
+            if (nd->tipo == SN_OP2) {
+                if (mapa[nd->a] < 0) { pila_dfs[n_dfs++] = nd->a; continue; }
+                if (mapa[nd->b] < 0) { pila_dfs[n_dfs++] = nd->b; continue; }
+            }
+            n_dfs--;
+            mapa[id] = proximo++;
+            h = simb_mezcla(h, nd->tipo);
+            h = simb_mezcla(h, nd->op);
+            if (nd->tipo == SN_VAR) h = simb_mezcla(h, (uint64_t)(uint32_t)nd->a);
+            else if (nd->tipo == SN_CONST) h = simb_mezcla(h, nd->val_bits);
+            else if (nd->tipo == SN_OP1) h = simb_mezcla(h, (uint64_t)(uint32_t)mapa[nd->a]);
+            else if (nd->tipo == SN_OP2) {
+                h = simb_mezcla(h, (uint64_t)(uint32_t)mapa[nd->a]);
+                h = simb_mezcla(h, (uint64_t)(uint32_t)mapa[nd->b]);
+            }
+        }
+        h = simb_mezcla(h, 0xffu);
+    }
+    f->hash = h;
+    f->valida = 1;
+}
+
+static void detectar_bucles_simbolicos(Bloque *b) {
+    if (!b || b->n < JIT_MIN_REPETICIONES) return;
+    int lee = 0, escribe = 0;
+    while (lee < b->n) {
+        // Busca el siguiente IT_IF cercano que cierre un tramo candidato.
+        int fin = lee;
+        while (fin < b->n && fin - lee < JIT_MAX_PERIODO && b->items[fin].tipo != IT_IF)
+            fin++;
+        if (fin >= b->n || b->items[fin].tipo != IT_IF) {
+            b->items[escribe++] = b->items[lee++];
+            continue;
+        }
+        int largo0 = fin - lee + 1;
+        SimbFirma base;
+        simb_calcular_firma(b->items + lee, largo0, &base);
+        if (!base.valida) {
+            for (int i = 0; i < largo0; i++) b->items[escribe++] = b->items[lee++];
+            continue;
+        }
+        int k = 1;
+        int cur = lee + largo0;
+        while (cur < b->n) {
+            int f2 = cur;
+            while (f2 < b->n && f2 - cur < JIT_MAX_PERIODO && b->items[f2].tipo != IT_IF)
+                f2++;
+            if (f2 >= b->n || b->items[f2].tipo != IT_IF) break;
+            int largo = f2 - cur + 1;
+            SimbFirma sig;
+            simb_calcular_firma(b->items + cur, largo, &sig);
+            if (!sig.valida || sig.hash != base.hash) break;
+            k++;
+            cur += largo;
+        }
+        if (k >= JIT_MIN_REPETICIONES) {
+            Bloque *cuerpo = bloque_nuevo();
+            if (cuerpo) {
+                for (int i = 0; i < largo0; i++) {
+                    if (bloque_anade_simple(cuerpo, b->items[lee + i])) {
+                        bloque_libre(cuerpo);
+                        cuerpo = NULL;
+                        break;
+                    }
+                }
+            }
+            if (cuerpo) {
+                for (int i = lee + largo0; i < cur; i++) {
+                    bloque_libre(b->items[i].a);
+                    bloque_libre(b->items[i].b);
+                    b->items[i].a = NULL;
+                    b->items[i].b = NULL;
+                }
+                Item it;
+                memset(&it, 0, sizeof it);
+                it.tipo = IT_BUCLE;
+                it.salida_temprana = base.pura_cond ? 1 : 0;
+                it.a = cuerpo;
+                it.repeticiones = k;
+                b->items[escribe++] = it;
+                lee = cur;
+                continue;
+            }
+        }
+        for (int i = 0; i < largo0; i++) b->items[escribe++] = b->items[lee++];
+    }
+    b->n = escribe;
+}
+
 static void detectar_bucles(Bloque *b) {
+    detectar_bucles_simbolicos(b);
     int lee = 0, escribe = 0;
     size_t presupuesto = JIT_PRESUPUESTO_BUCLE;
     while (lee < b->n) {
@@ -1172,8 +1571,31 @@ static int ejecutar_bloque(const Bloque *b, double *pila, int *prof) {
             break;
         }
         case IT_BUCLE:
-            for (int r = 0; r < it->repeticiones; r++)
-                if (ejecutar_bloque(it->a, pila, prof)) return -1;
+            if (it->salida_temprana && it->a->n >= 2 &&
+                it->a->items[it->a->n - 1].tipo == IT_IF) {
+                int np = it->a->n - 1;
+                const Item *ult = &it->a->items[np];
+                for (int r = 0; r < it->repeticiones; r++) {
+                    for (int k = 0; k < np; k++) {
+                        const Item *pk = &it->a->items[k];
+                        if (pk->tipo == IT_NUM) {
+                            if (*prof >= JIT_PILA_MAX) return -1;
+                            pila[(*prof)++] = pk->num;
+                        } else if (pk->tipo == IT_OP) {
+                            if (ejecutar_op(pk->op, pila, prof)) return -1;
+                        } else {
+                            return -1;
+                        }
+                    }
+                    if (*prof < 1) return -1;
+                    double v = pila[--(*prof)];
+                    if (!verdadero(v)) break;  // punto fijo: resto idéntico
+                    if (ejecutar_bloque(ult->a, pila, prof)) return -1;
+                }
+            } else {
+                for (int r = 0; r < it->repeticiones; r++)
+                    if (ejecutar_bloque(it->a, pila, prof)) return -1;
+            }
             break;
         default:
             return -1;
@@ -1438,6 +1860,8 @@ static void gen_ifelse(Gen *g, const Bloque *si, const Bloque *no) {
     etiqueta_marca(c, fin);
 }
 
+static void gen_op(Gen *g, uint8_t op);
+
 static void gen_bucle(Gen *g, const Item *it) {
     Codigo *c = g->c;
     if (g->nivel_bucle >= JIT_CONTADORES) {
@@ -1452,9 +1876,36 @@ static void gen_bucle(Gen *g, const Item *it) {
     ar_guardar_i(c, I_BASE, desp, I_TMP);
     int ini = etiqueta_nueva(c);
     etiqueta_marca(c, ini);
-    gen_bloque(g, it->a);
-    gen_volcar(g);
-    ar_bucle_fin(c, desp, ini);
+    if (it->salida_temprana && it->a->n >= 2 &&
+        it->a->items[it->a->n - 1].tipo == IT_IF) {
+        // La condición no altera las ranuras de entrada: cuando da falso una
+        // vez, la pila queda igual para todas las iteraciones restantes.
+        int salir = etiqueta_nueva(c);
+        int np = it->a->n - 1;
+        for (int k = 0; k < np; k++) {
+            const Item *pk = &it->a->items[k];
+            if (pk->tipo == IT_NUM) {
+                ar_const_f(c, F4, pk->num);
+                gen_apilar(g, F4);
+            } else if (pk->tipo == IT_OP) {
+                gen_op(g, pk->op);
+            } else {
+                c->error = 1;
+            }
+        }
+        int t = gen_desapilar(g);
+        if (t != F4) ar_mover_f(c, F4, t);
+        gen_volcar(g);
+        ar_salto_si_falso(c, F4, salir);
+        gen_bloque(g, it->a->items[np].a);
+        gen_volcar(g);
+        ar_bucle_fin(c, desp, ini);
+        etiqueta_marca(c, salir);
+    } else {
+        gen_bloque(g, it->a);
+        gen_volcar(g);
+        ar_bucle_fin(c, desp, ini);
+    }
     g->nivel_bucle--;
 }
 

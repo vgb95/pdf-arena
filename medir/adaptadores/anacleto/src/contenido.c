@@ -2059,8 +2059,17 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             gr.knockout = bool_de(dget(it, g, "K"), 0);
             gr.mascara = NULL;  // la máscara suave se entrega como grupo propio
             gr.caja = hay_caja ? rect_transforma(e->ctm, caja) : it->caja_clip;
+            gr.objeto = xo;
+            gr.bbox_local = caja;
+            gr.hay_bbox_local = hay_caja;
+            gr.ctm_local = e->ctm;
             it->disp->grupo_inicio(it->ctx, &gr);
             grupo = 1;
+            // ISO 32000 11.6.4.4: en un grupo de transparencia, /ca, /CA y /BM
+            // se aplican al componer el grupo entero, no se multiplican dentro.
+            it->estado.opacidad_r = 1.0;
+            it->estado.opacidad_t = 1.0;
+            it->estado.fusion = "Normal";
         }
     }
 
