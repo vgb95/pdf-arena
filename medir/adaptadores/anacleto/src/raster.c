@@ -42,6 +42,7 @@
 #define PI 3.14159265358979323846
 #define X_TOPE ((int64_t)1 << 45)  // |x| máximo en 16.16 (±5,5e8 px)
 #define Y_TOPE ((int64_t)1 << 30)  // |y| máximo en 16.16 (16384 px)
+#define ARISTAS_TOPE (1 << 26)     // 67 M de aristas por relleno: tope de seguridad
 
 // ------------------------------------------------------------------ aritmética
 
@@ -91,10 +92,14 @@ static int64_t area_columna(int64_t xa, int64_t xb, int64_t ya, int64_t yb, int6
     return dy * media;
 }
 
-static inline int64_t limita_x(int64_t x) {
-    if (x > X_TOPE) return X_TOPE;
-    if (x < -X_TOPE) return -X_TOPE;
-    return x;
+// Lleva x (en píxeles) a 16.16 acotando ANTES de redondear: x*UNO puede
+// desbordar int64 y llround de un valor fuera de rango es indefinido.
+static inline int64_t x_a_fijo(double x) {
+    const double tope = (double)X_TOPE / (double)UNO;
+    if (x > tope) x = tope;
+    else if (x < -tope) x = -tope;
+    else if (isnan(x)) x = 0;
+    return llround(x * (double)UNO);
 }
 
 // ------------------------------------------------------------------ lienzo
@@ -437,8 +442,30 @@ typedef struct {
     void *u;
 } Receptor;
 
+// Banda de filas que se va a rasterizar y holgura para lo que sobresale del
+// trazo (inglete, remates). Una curva cuya caja no la toca no se subdivide.
+typedef struct {
+    double y0, y1;
+    double margen;
+} Banda;
+
+// La curva cae dentro de la envolvente convexa de sus puntos de control: si esa
+// caja no toca la banda, no hay nada que aplanar.
+static inline int curva_toca_banda(Punto p0, Punto p1, Punto p2, Punto p3, const Banda *b) {
+    double ymin = p0.y, ymax = p0.y;
+    const double ys[3] = {p1.y, p2.y, p3.y};
+    for (int i = 0; i < 3; i++) {
+        if (ys[i] < ymin) ymin = ys[i];
+        if (ys[i] > ymax) ymax = ys[i];
+    }
+    return !(ymax < b->y0 - b->margen || ymin > b->y1 + b->margen);
+}
+
 static void aplanar_curva(const Receptor *rec, Punto p0, Punto p1, Punto p2, Punto p3,
-                          double tol, int nivel) {
+                          double tol, int nivel, const Banda *banda) {
+    // Solo en la curva entera: saltar una subcurva intermedia cambiaría la
+    // dirección de la unión (trazo) o la fase del guion.
+    if (nivel == 0 && banda && !curva_toca_banda(p0, p1, p2, p3, banda)) return;
     double dx = p3.x - p0.x, dy = p3.y - p0.y;
     double d1 = fabs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx);
     double d2 = fabs((p2.x - p0.x) * dy - (p2.y - p0.y) * dx);
@@ -453,12 +480,13 @@ static void aplanar_curva(const Receptor *rec, Punto p0, Punto p1, Punto p2, Pun
     Punto p012 = {(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};
     Punto p123 = {(p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5};
     Punto pm = {(p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5};
-    aplanar_curva(rec, p0, p01, p012, pm, tol, nivel + 1);
-    aplanar_curva(rec, pm, p123, p23, p3, tol, nivel + 1);
+    aplanar_curva(rec, p0, p01, p012, pm, tol, nivel + 1, banda);
+    aplanar_curva(rec, pm, p123, p23, p3, tol, nivel + 1, banda);
 }
 
 // Recorre la ruta transformada por m y avisa al receptor de cada segmento.
-static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *rec) {
+static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *rec,
+                         const Banda *banda) {
     Punto actual = {0, 0}, inicio = {0, 0};
     int hay = 0;
     int k = 0;
@@ -493,7 +521,7 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
                 inicio = actual;
                 hay = 1;
             }
-            aplanar_curva(rec, actual, c1, c2, q, tol, 0);
+            aplanar_curva(rec, actual, c1, c2, q, tol, 0, banda);
             actual = q;
             break;
         }
@@ -511,7 +539,8 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
 // microscópico) siguen con la versión de punteros.
 #define DEFINE_APLANAR(NOMBRE, TIPO, MOVER, LINEA, CERRAR, CURVA)                    \
     static void CURVA(TIPO *u, Punto p0, Punto p1, Punto p2, Punto p3, double tol,   \
-                      int nivel) {                                                   \
+                      int nivel, const Banda *banda) {                               \
+        if (nivel == 0 && banda && !curva_toca_banda(p0, p1, p2, p3, banda)) return;  \
         double dx = p3.x - p0.x, dy = p3.y - p0.y;                                    \
         double d1 = fabs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx);                    \
         double d2 = fabs((p2.x - p0.x) * dy - (p2.y - p0.y) * dx);                    \
@@ -526,10 +555,11 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
         Punto p012 = {(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};                  \
         Punto p123 = {(p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5};                  \
         Punto pm = {(p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5};                \
-        CURVA(u, p0, p01, p012, pm, tol, nivel + 1);                                  \
-        CURVA(u, pm, p123, p23, p3, tol, nivel + 1);                                  \
+        CURVA(u, p0, p01, p012, pm, tol, nivel + 1, banda);                           \
+        CURVA(u, pm, p123, p23, p3, tol, nivel + 1, banda);                           \
     }                                                                                \
-    static void NOMBRE(const Ruta *r, Matriz m, double tol, TIPO *u) {               \
+    static void NOMBRE(const Ruta *r, Matriz m, double tol, TIPO *u,                  \
+                       const Banda *banda) {                                         \
         Punto actual = {0, 0}, inicio = {0, 0};                                       \
         int hay = 0;                                                                 \
         int k = 0;                                                                   \
@@ -564,7 +594,7 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
                     inicio = actual;                                                 \
                     hay = 1;                                                         \
                 }                                                                    \
-                CURVA(u, actual, c1, c2, q, tol, 0);                                  \
+                CURVA(u, actual, c1, c2, q, tol, 0, banda);                           \
                 actual = q;                                                          \
                 break;                                                               \
             }                                                                        \
@@ -754,8 +784,10 @@ typedef struct {
     int cap_activos;
     Cruce *cruces;
     int cap_cruces;
-    int64_t *dif;
+    int64_t *dif;  // área acumulada por columna
     int cap_dif;
+    int64_t *dif_neg;  // área de devanado negativo, separada de la positiva
+    int cap_dif_neg;
 } MemoriaRelleno;
 
 // ------------------------------------------------------------------ pintor
@@ -782,7 +814,8 @@ struct Pintor {
 };
 
 typedef struct {
-    int64_t *dif;
+    int64_t *dif;      // área acumulada (par-impar: solo los tramos de paridad impar)
+    int64_t *dif_neg;  // área de devanado negativo (no nula); NULL si no se usa
     int lim;
     int min, max;
 } Acumulador;
@@ -797,6 +830,7 @@ typedef struct {
     int banda0, banda1;
     MemoriaRelleno *memoria;
     int n_aristas;
+    int truncado;  // se llegó al tope de aristas o falló una reserva
 } Relleno;
 
 // Crece un búfer tipado de la memoria del pintor.
@@ -827,12 +861,12 @@ DEFINE_CRECE(crece_siguiente, siguiente, cap_siguiente, int)
 
 #undef DEFINE_CRECE
 
-// dif guarda diferencias y se lee con suma acumulada: las columnas que nadie
-// escribe entre dos tramos también se leen, así que al crecer la parte nueva
-// tiene que quedar a cero.
-static int crece_dif(MemoriaRelleno *m, int necesario) {
-    if (m->cap_dif >= necesario) return 1;
-    int cap = m->cap_dif ? m->cap_dif : 64;
+// dif (y dif_neg) guardan diferencias y se leen con suma acumulada: las
+// columnas que nadie escribe entre dos tramos también se leen, así que al
+// crecer la parte nueva tiene que quedar a cero.
+static int crece_dif_buf(int64_t **datos, int *capacidad, int necesario) {
+    if (*capacidad >= necesario) return 1;
+    int cap = *capacidad ? *capacidad : 64;
     while (cap < necesario) {
         if (cap > INT_MAX / 2) {
             cap = necesario;
@@ -841,11 +875,17 @@ static int crece_dif(MemoriaRelleno *m, int necesario) {
         cap *= 2;
     }
     if ((size_t)cap > SIZE_MAX / sizeof(int64_t)) return 0;
-    int64_t *q = a_realloc(m->dif, (size_t)cap * sizeof(int64_t));
+    int64_t *q = a_realloc(*datos, (size_t)cap * sizeof(int64_t));
     if (!q) return 0;
-    memset(q + m->cap_dif, 0, (size_t)(cap - m->cap_dif) * sizeof(int64_t));
-    m->dif = q;
-    m->cap_dif = cap;
+    memset(q + *capacidad, 0, (size_t)(cap - *capacidad) * sizeof(int64_t));
+    *datos = q;
+    *capacidad = cap;
+    return 1;
+}
+
+static int crece_dif(MemoriaRelleno *m, int necesario, int con_negativo) {
+    if (!crece_dif_buf(&m->dif, &m->cap_dif, necesario)) return 0;
+    if (con_negativo && !crece_dif_buf(&m->dif_neg, &m->cap_dif_neg, necesario)) return 0;
     return 1;
 }
 
@@ -878,7 +918,10 @@ static void arista_anade(Relleno *rz, double x0, double y0, double x1, double y1
     }
     if (y1 <= y0) return;
     if (y1 <= (double)rz->banda0 || y0 >= (double)rz->banda1) return;
-    if (!crece_aristas(rz->memoria, rz->n_aristas + 1)) return;
+    if (rz->n_aristas >= ARISTAS_TOPE || !crece_aristas(rz->memoria, rz->n_aristas + 1)) {
+        rz->truncado = 1;
+        return;
+    }
     Arista *a = &rz->memoria->aristas[rz->n_aristas++];
     a->x0 = x0;
     a->dxdy = pendiente;
@@ -926,46 +969,54 @@ static void rr_cerrar(void *u) {
 DEFINE_APLANAR(aplanar_ruta_relleno, ReceptorRelleno, rr_mover, rr_linea, rr_cerrar,
                aplanar_curva_relleno)
 
-// Añade al acumulador el área de la arista en todas las columnas.
-static void ac_rango(Acumulador *ac, int a, int b, int64_t v) {
+// Añade al acumulador el área de la arista en todas las columnas. `negativo`
+// elige el acumulador del devanado negativo (solo se usa con la regla no nula).
+static void ac_rango(Acumulador *ac, int a, int b, int64_t v, int negativo) {
     if (v == 0 || a > b) return;
     if (a < 0) a = 0;
     if (b > ac->lim - 1) b = ac->lim - 1;
     if (a > b) return;
-    ac->dif[a] += v;
-    ac->dif[b + 1] -= v;
+    int64_t *dif = negativo ? ac->dif_neg : ac->dif;
+    dif[a] += v;
+    dif[b + 1] -= v;
     if (a < ac->min) ac->min = a;
     if (b > ac->max) ac->max = b;
 }
 
 static void acumular_tramo(Acumulador *ac, int64_t xa, int64_t xb, int64_t ya, int64_t yb,
-                           int signo) {
+                           int signo, int negativo) {
     int64_t dy = yb - ya;
     if (dy <= 0) return;
     int64_t lo = xa < xb ? xa : xb;
     int64_t hi = xa < xb ? xb : xa;
     int c0 = (int)piso_div(lo, UNO);
     int c1 = (int)piso_div(hi, UNO);
-    if (c0 > 0) ac_rango(ac, 0, c0 - 1, (int64_t)signo * dy * UNO);
+    if (c0 > 0) ac_rango(ac, 0, c0 - 1, (int64_t)signo * dy * UNO, negativo);
     int p0 = c0 > 0 ? c0 : 0;
     int p1 = c1 < ac->lim - 1 ? c1 : ac->lim - 1;
     for (int c = p0; c <= p1; c++) {
         int64_t v = area_columna(xa, xb, ya, yb, (int64_t)c * UNO);
-        if (v) ac_rango(ac, c, c, (int64_t)signo * v);
+        if (v) ac_rango(ac, c, c, (int64_t)signo * v, negativo);
     }
 }
 
-static inline int cobertura(int64_t v, ReglaRelleno regla) {
-    if (regla == REGLA_NO_NULA) {
-        if (v < 0) v = -v;
-        if (v > UNO2) v = UNO2;
-    } else {
-        const int64_t m = 2 * UNO2;
-        v %= m;
-        if (v < 0) v += m;
-        if (v > UNO2) v = m - v;
-    }
+// Cobertura (0..255) de un área en 16.16 al cuadrado.
+static inline int cobertura_area(int64_t v) {
+    if (v < 0) v = 0;
+    if (v > UNO2) v = UNO2;
     int a = (int)(v >> 24);
+    return a > 255 ? 255 : a;
+}
+
+// No nula: une las áreas de devanado positivo y negativo como dos manchas,
+// a + b - a*b, cada una acotada a un píxel. (a>>16)*(b>>16) cabe en int64.
+static inline int cobertura_no_nula(int64_t pos, int64_t neg) {
+    if (pos < 0) pos = 0;
+    if (neg < 0) neg = 0;
+    if (pos > UNO2) pos = UNO2;
+    if (neg > UNO2) neg = UNO2;
+    int64_t cruce = (pos >> 16) * (neg >> 16);
+    int a = (int)((pos + neg - cruce) >> 24);
     return a > 255 ? 255 : a;
 }
 
@@ -1001,8 +1052,8 @@ static void prepara_cruces(Relleno *rz, int n_act, int64_t ytop, int64_t ybot) {
         double xa = a->x0 + a->dxdy * ((double)(ya - a->y0) / (double)UNO);
         double xb = a->x0 + a->dxdy * ((double)(yb - a->y0) / (double)UNO);
         Cruce *c = &rz->memoria->cruces[i];
-        c->xa = limita_x(llround(xa * (double)UNO));
-        c->xb = limita_x(llround(xb * (double)UNO));
+        c->xa = x_a_fijo(xa);
+        c->xb = x_a_fijo(xb);
         c->ya = (int32_t)(ya - ytop);
         c->yb = (int32_t)(yb - ytop);
         c->dir = a->dir;
@@ -1025,18 +1076,23 @@ static void mezcla_racha(Lienzo *l, int fila, int x0, const uint8_t *alfas, int 
 
 static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1,
                          Acumulador *ac) {
-    int64_t run = 0;
+    int64_t run = 0, run_neg = 0;
     uint8_t alfas[256];
     int racha0 = 0, nr = 0;
     // El recorrido llega hasta ac->max, no solo hasta la columna recortada, y
-    // deja a cero cada diferencia que lee: el búfer se reutiliza entre rellenos
-    // y así no hace falta un memset aparte.
+    // deja a cero cada diferencia que lee: los búferes se reutilizan entre
+    // rellenos y así no hace falta un memset aparte.
     for (int c = ac->min; c <= ac->max; c++) {
         run += ac->dif[c];
         ac->dif[c] = 0;
+        if (ac->dif_neg) {
+            run_neg += ac->dif_neg[c];
+            ac->dif_neg[c] = 0;
+        }
         int alfa = 0;
         if (c >= c0 && c <= c1) {
-            alfa = cobertura(run, regla);
+            alfa = regla == REGLA_NO_NULA ? cobertura_no_nula(run, run_neg)
+                                          : cobertura_area(run);
             if (alfa) {
                 alfa = (int)((float)alfa * rz->opacidad + 0.5f);
                 if (alfa > 255) alfa = 255;
@@ -1059,12 +1115,17 @@ static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int 
         }
     }
     ac->dif[ac->max + 1] = 0;
+    if (ac->dif_neg) ac->dif_neg[ac->max + 1] = 0;
     if (nr) mezcla_racha(rz->lienzo, fila, racha0, alfas, nr, rz->srgb, rz->color);
 }
 
 static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1, int n_act,
                        int64_t ytop) {
-    Acumulador ac = {rz->memoria->dif, rz->lienzo->ancho, rz->lienzo->ancho, -1};
+    // No nula: se separan los tramos de devanado positivo y negativo. Par-impar:
+    // solo cuentan los tramos de paridad impar, todos con signo positivo.
+    Acumulador ac = {rz->memoria->dif,
+                     regla == REGLA_NO_NULA ? rz->memoria->dif_neg : NULL,
+                     rz->lienzo->ancho, rz->lienzo->ancho, -1};
     int w = 0;
     for (int i = 0; i + 1 < n_act; i++) {
         w += rz->memoria->cruces[i].dir;
@@ -1072,8 +1133,9 @@ static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1
         if (!dentro) continue;
         const Cruce *iz = &rz->memoria->cruces[i];
         const Cruce *de = &rz->memoria->cruces[i + 1];
-        acumular_tramo(&ac, iz->xa, iz->xb, ytop + iz->ya, ytop + iz->yb, -1);
-        acumular_tramo(&ac, de->xa, de->xb, ytop + de->ya, ytop + de->yb, 1);
+        int negativo = regla == REGLA_NO_NULA && w < 0;
+        acumular_tramo(&ac, iz->xa, iz->xb, ytop + iz->ya, ytop + iz->yb, -1, negativo);
+        acumular_tramo(&ac, de->xa, de->xb, ytop + de->ya, ytop + de->yb, 1, negativo);
     }
     if (ac.max < ac.min) return;
     aplicar_fila(rz, regla, fila, c0, c1, &ac);
@@ -1124,16 +1186,25 @@ static int rect_alineado(const Ruta *r, Matriz m, int ancho, int alto, int *rx0,
     Punto q[4];
     for (int i = 0; i < 4; i++) q[i] = matriz_aplica(m, ruta_punto(r, i));
     double x0 = q[0].x, y0 = q[0].y, x1 = q[0].x, y1 = q[0].y;
+    double area2 = 0;  // suma con signo de x_i*y_{i+1} - y_i*x_{i+1}
     for (int i = 0; i < 4; i++) {
         if (q[i].x != floor(q[i].x) || q[i].y != floor(q[i].y)) return 0;
         Punto s = q[(i + 1) & 3];
         if (q[i].x != s.x && q[i].y != s.y) return 0;
+        // Cuatro esquinas distintas: un punto repetido no forma un rectángulo
+        // aunque sus lados sigan siendo horizontales y verticales.
+        for (int j = 0; j < i; j++)
+            if (q[i].x == q[j].x && q[i].y == q[j].y) return 0;
+        area2 += q[i].x * s.y - q[i].y * s.x;
         if (q[i].x < x0) x0 = q[i].x;
         if (q[i].y < y0) y0 = q[i].y;
         if (q[i].x > x1) x1 = q[i].x;
         if (q[i].y > y1) y1 = q[i].y;
     }
     if (x1 <= x0 || y1 <= y0) return 0;
+    // El área con signo tiene que ser la del rectángulo (el doble de su área):
+    // un camino degenerado puede tener la misma caja y no ser el rectángulo.
+    if (fabs(area2) != 2.0 * (x1 - x0) * (y1 - y0)) return 0;
     if (x0 < -2 || y0 < -2 || x1 > ancho + 2 || y1 > alto + 2) return 0;
     *rx0 = (int)x0;
     *ry0 = (int)y0;
@@ -1146,7 +1217,9 @@ static int rect_alineado(const Ruta *r, Matriz m, int ancho, int alto, int *rx0,
 static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0, int y1,
                            Matriz m, Color color, float alfa_extra) {
     Lienzo *l = p->lienzo;
-    if (!l || !r || r->n == 0 || rect_vacio_p(r->caja)) return;
+    // ruta_rota es la marca de truncamiento del camino (tope de puntos o falta
+    // de memoria): no se pinta a medias.
+    if (!l || !r || r->n == 0 || r->rota || rect_vacio_p(r->caja)) return;
     double cx0 = 0, cy0 = 0, cx1 = (double)l->ancho, cy1 = (double)l->alto;
     if (p->hay_clip) {
         if (p->clip.x0 > cx0) cx0 = p->clip.x0;
@@ -1166,18 +1239,24 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
         for (int i = 0; i < 4; i++)
             caja = rect_union(caja, (Rect){e[i].x, e[i].y, e[i].x, e[i].y});
     }
-    if (caja.x1 <= cx0 || caja.x0 >= cx1 || caja.y1 <= cy0 || caja.y0 >= cy1) return;
-    int r0 = (int)floor(caja.y0 > cy0 ? caja.y0 : cy0);
-    int r1 = (int)ceil(caja.y1 < cy1 ? caja.y1 : cy1);
-    if (r0 < y0) r0 = y0;
-    if (r1 > y1) r1 = y1;
-    if (r0 < 0) r0 = 0;
-    if (r1 > l->alto) r1 = l->alto;
-    if (r0 >= r1) return;
-    int c0 = (int)floor(caja.x0 > cx0 ? caja.x0 : cx0);
-    int c1 = (int)ceil(caja.x1 < cx1 ? caja.x1 : cx1) - 1;
-    if (c0 < 0) c0 = 0;
-    if (c1 > l->ancho - 1) c1 = l->ancho - 1;
+    // Se acota en doble antes de convertir a int: la caja puede venir de una
+    // matriz con valores enormes y el cast de un doble fuera de rango es
+    // indefinido.
+    double bx0 = caja.x0 > cx0 ? caja.x0 : cx0;
+    double bx1 = caja.x1 < cx1 ? caja.x1 : cx1;
+    double by0 = caja.y0 > cy0 ? caja.y0 : cy0;
+    double by1 = caja.y1 < cy1 ? caja.y1 : cy1;
+    if (bx0 < 0) bx0 = 0;
+    if (bx1 > (double)l->ancho) bx1 = (double)l->ancho;
+    if (by0 < (double)y0) by0 = (double)y0;
+    if (by1 > (double)y1) by1 = (double)y1;
+    if (by0 < 0) by0 = 0;
+    if (by1 > (double)l->alto) by1 = (double)l->alto;
+    if (!(bx0 < bx1) || !(by0 < by1)) return;  // vacío, NaN o invertido
+    int r0 = (int)floor(by0);
+    int r1 = (int)ceil(by1);
+    int c0 = (int)floor(bx0);
+    int c1 = (int)ceil(bx1) - 1;
     if (c0 > c1) return;
 
     Relleno rz;
@@ -1200,13 +1279,14 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     }
 
     ReceptorRelleno rr = {&rz, {0, 0}, {0, 0}, 0};
-    aplanar_ruta_relleno(r, m, 0.2, &rr);
+    Banda banda = {(double)r0, (double)r1, 0.0};
+    aplanar_ruta_relleno(r, m, 0.2, &rr, &banda);
     if (rr.hay) rr_cerrar(&rr);
-    if (rz.n_aristas == 0) return;
+    if (rz.truncado || rz.n_aristas == 0) return;
 
     int filas = r1 - r0;
     if (!crece_cabeza(rz.memoria, filas) || !crece_siguiente(rz.memoria, rz.n_aristas) ||
-        !crece_dif(rz.memoria, l->ancho + 1))
+        !crece_dif(rz.memoria, l->ancho + 1, regla == REGLA_NO_NULA))
         return;
     for (int i = 0; i < filas; i++) rz.memoria->cabeza[i] = -1;
     for (int i = 0; i < rz.n_aristas; i++) {
@@ -1664,6 +1744,7 @@ void pintor_libre(Pintor *p) {
     free(p->memoria.activos);
     free(p->memoria.cruces);
     free(p->memoria.dif);
+    free(p->memoria.dif_neg);
     free(p);
 }
 
@@ -1728,8 +1809,19 @@ void pintor_opacidad(Pintor *p, float o) {
     p->opacidad = o;
 }
 
+// Escala media que aplica la matriz: raíz del determinante (exacta en las
+// uniformes y razonable en las demás). Es la única composición de escala que
+// hacen el grosor y el guion.
+static double escala_matriz(Matriz m) {
+    double e = sqrt(fabs(m.a * m.d - m.b * m.c));
+    return e > 0 ? e : 1;
+}
+
+// Contrato: g llega en unidades de usuario y se guarda ya en el espacio del
+// lienzo, componiendo la escala de la matriz una sola vez. Los llamadores
+// fijan la matriz antes que el grosor (pincel_preparar, banda_trazar).
 void pintor_grosor(Pintor *p, double g) {
-    if (p) p->grosor = g;
+    if (p) p->grosor = g * escala_matriz(p->m);
 }
 
 void pintor_union(Pintor *p, TipoUnion u) {
@@ -1753,16 +1845,20 @@ void pintor_guion(Pintor *p, const double *patron, int n, double fase) {
     p->n_guion = 0;
     p->fase = 0;
     if (!patron || n <= 0) return;
+    // Contrato: el patrón y la fase llegan en unidades de usuario; se copian
+    // ya escalados (una sola vez) y así el resto del trazo no vuelve a
+    // multiplicarlos.
+    double escala = escala_matriz(p->m);
     int m = n + (n & 1);  // el patrón impar se repite
     double *copia = a_malloc((size_t)m * sizeof(double));
     if (!copia) return;
     for (int i = 0; i < m; i++) {
-        double v = patron[i % n];
+        double v = patron[i % n] * escala;
         copia[i] = v > 1e-9 ? v : 1e-9;
     }
     p->guion = copia;
     p->n_guion = m;
-    p->fase = fase;
+    p->fase = fase * escala;
 }
 
 void pintor_sin_guion(Pintor *p) {
@@ -1796,17 +1892,20 @@ void pintor_trazar(Pintor *p, const Ruta *r) {
 
 void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
     if (!p || !p->lienzo || !r || r->n == 0) return;
-    double escala = sqrt(fabs(p->m.a * p->m.d - p->m.b * p->m.c));
-    if (!(escala > 0)) escala = 1;
-    double ancho = p->grosor * escala;
+    if (r->rota) return;  // camino truncado: no se pinta a medias
+    // El grosor y el guion ya vienen escalados de pintor_grosor/pintor_guion.
+    double ancho = p->grosor;
     if (p->grosor <= 0) ancho = 1.0;
     double mitad = ancho / 2;
     if (mitad <= 0) return;
+    // Holgura de la banda: el contorno del trazo sobresale como mucho el
+    // inglete (mitad * límite) o el remate (mitad).
+    Banda banda = {(double)y0, (double)y1, mitad * p->limite + 1.0};
 
     Ruta *contorno = ruta_nueva();
     if (!contorno) return;
 
-    double periodo = p->n_guion > 0 ? guion_total(p) * escala : 0;
+    double periodo = p->n_guion > 0 ? guion_total(p) : 0;
     int con_guion = p->n_guion > 0 && periodo > 0;
 
     if (!con_guion) {
@@ -1817,7 +1916,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         rt.tz.limite = p->limite;
         rt.tz.union_ = p->union_;
         rt.tz.extremo = p->extremo;
-        aplanar_ruta_trazo(r, p->m, 0.2, &rt);
+        aplanar_ruta_trazo(r, p->m, 0.2, &rt, &banda);
         if (rt.tz.en_curso) tz_termina(&rt.tz);
         rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f);
     } else if (periodo < 0.5) {
@@ -1850,7 +1949,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         rc.tz.union_ = p->union_;
         rc.tz.extremo = p->extremo;
         Receptor rec = {rc_mover, rc_linea, rc_cerrar, &rc};
-        aplanar_ruta(r, p->m, 0.2, &rec);
+        aplanar_ruta(r, p->m, 0.2, &rec, &banda);
         rc_fin(&rc);
     } else {
         ReceptorGuion g;
@@ -1865,8 +1964,9 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         g.total = guion_total(p);
         g.fase = fmod(p->fase, g.total);
         if (g.fase < 0) g.fase += g.total;
+        // Sin descarte por banda: saltar una curva cambiaría la fase del guion.
         Receptor rec = {rg_mover, rg_linea, rg_cerrar, &g};
-        aplanar_ruta(r, p->m, 0.2, &rec);
+        aplanar_ruta(r, p->m, 0.2, &rec, NULL);
         rg_fin(&g);
         free(g.puntos);
         rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f);

@@ -2157,8 +2157,6 @@ static void escribir_codigo(void *dst, const uint8_t *src, size_t n) {
 #endif
 }
 
-#endif  // JIT_NATIVO
-
 // ------------------------------------------------------------------ API pública
 
 int jit_disponible(void) {

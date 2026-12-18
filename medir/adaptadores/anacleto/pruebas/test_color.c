@@ -282,9 +282,10 @@ static void prueba_tabla_calgray(void) {
     ColorEspacio *cs = color_calgray(d65, negro, 2.2f);
     int k;
     comprueba(cs != NULL, "CalGray con tabla se crea");
-    // k = 256 queda fuera de 0..1: comprueba también el camino directo.
-    for (k = 0; k <= 256; k++) {
-        float x = (float)k / 255.0f;
+    // Entre nodos (k - 0.5)/255 se prueba la interpolación, y los extremos
+    // cubren valores negativos y mayores que 1.
+    for (k = 0; k <= 257; k++) {
+        float x = ((float)k - 0.5f) / 255.0f;
         int esperado[3];
         char que[64];
         calgray_directo(d65, negro, 2.2f, x, esperado);
@@ -310,9 +311,11 @@ static void prueba_tabla_calrgb(void) {
                 float entrada[3];
                 int esperado[3];
                 char que[64];
-                entrada[0] = (float)r / 255.0f;
-                entrada[1] = (float)g / 255.0f;
-                entrada[2] = (float)b / 255.0f;
+                // Desplazados media entrada: se prueba la interpolación
+                // entre nodos, no solo los nodos de la tabla.
+                entrada[0] = ((float)r + 0.5f) / 255.0f;
+                entrada[1] = ((float)g + 0.5f) / 255.0f;
+                entrada[2] = ((float)b + 0.5f) / 255.0f;
                 calrgb_directo(d65, negro, gamma, matriz, entrada, esperado);
                 snprintf(que, sizeof que, "tabla CalRGB %d,%d,%d", r, g, b);
                 espera_tabla(que, cs, entrada, 3, esperado);

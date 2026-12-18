@@ -265,6 +265,17 @@ static void construye_huff(TablaHuff *t, const uint8_t *cuentas, const uint8_t *
     for (i = 0; i < total; i++) t->valores[i] = valores[i];
     t->valida = total > 0;
 
+    // Una tabla sobrecargada (más códigos que espacio) desbordaría las
+    // tablas rápidas: se rechaza.
+    {
+        uint64_t suma = 0;
+        for (l = 0; l < 16; l++) suma += (uint64_t)cuentas[l] << (15 - l);
+        if (suma > ((uint64_t)1 << 16)) {
+            t->valida = 0;
+            return;
+        }
+    }
+
     // Primera pasada: códigos cortos en la tabla rápida y tamaño de la
     // subtabla de cada prefijo largo.
     for (l = 1; l <= 16; l++) {
@@ -934,8 +945,8 @@ static void fila_vertical_neon(uint8_t *dst, const uint8_t *f0, const uint8_t *f
     }
 }
 
-// Ratio horizontal 2:1 (hmax == 2h): cada par de salida sale de una muestra y
-// su vecina, con las mismas ponderaciones que el bucle general.
+// Ratio horizontal 2:1 (hmax == 2 y h == 1): cada par de salida sale de una
+// muestra y su vecina, con las mismas ponderaciones que el bucle general.
 static void fila_h2_neon(uint8_t *dst, const uint8_t *f0, const uint8_t *f1,
                          int ancho, int am, int wv, int fy, int mitad,
                          int desplaza) {
@@ -1025,7 +1036,7 @@ static void fila_componente(Jpeg *j, int c, int y) {
                                    desplaza);
                 return;
             }
-            if (j->hmax == 2 * co->h) {
+            if (j->hmax == 2 && co->h == 1) {
                 fila_h2_neon(dst, f0, f1, j->ancho, co->ancho_muestras, wv, fy,
                              mitad, desplaza);
                 return;

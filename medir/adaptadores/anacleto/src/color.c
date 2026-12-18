@@ -809,6 +809,7 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o) {
         f->m = n0 > n1 ? n0 : n1;
         if (nr / 2 > f->m) f->m = nr / 2;  // el tipo 1 saca m de /Range
         if (f->m < 1) f->m = 1;
+        if (f->m > COLOR_MAX) f->m = COLOR_MAX;
         free(r);
         f->c0 = malloc((size_t)f->m * sizeof(float));
         f->c1 = malloc((size_t)f->m * sizeof(float));

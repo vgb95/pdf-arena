@@ -205,6 +205,21 @@ static void prueba_rect_parcial(void) {
     escena_libre(e);
 }
 
+// Un camino que parece un rectángulo pero repite una esquina no lo es: antes el
+// atajo lo pintaba como el cuadrado entero.
+static void prueba_rect_degenerado(void) {
+    Escena e = escena_u8(16, 16);
+    ruta_mover(e.r, 0, 0);
+    ruta_linea(e.r, 10, 0);
+    ruta_linea(e.r, 10, 10);
+    ruta_linea(e.r, 10, 0);
+    ruta_cerrar(e.r);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 0,
+              "rect degenerado: una esquina repetida no se pinta como el cuadrado");
+    escena_libre(e);
+}
+
 static void prueba_recorte(void) {
     Escena e = escena_u8(16, 16);
     ruta_rect(e.r, 0, 0, 16, 16);
@@ -366,6 +381,30 @@ static void prueba_reglas_anidadas(void) {
     lienzo_libre(b);
 }
 
+// Dos regiones solapadas de signo opuesto: el devanado positivo y el negativo
+// se guardan por separado y se combinan, no se restan a secas. En la columna 6
+// cada uno cubre 0,4 del píxel: antes se anulaban y ahora queda tono.
+static void prueba_devanados_opuestos(void) {
+    for (int regla = 0; regla < 2; regla++) {
+        Escena e = escena_u8(24, 24);
+        // Cuadrado positivo: x 2..6.6, y 2..12.
+        ruta_rect(e.r, 2, 2, 4.6, 10);
+        // Cuadrado negativo (sentido contrario): x 6.4..16, y 5..15.
+        ruta_mover(e.r, 6.4, 5);
+        ruta_linea(e.r, 6.4, 15);
+        ruta_linea(e.r, 16, 15);
+        ruta_linea(e.r, 16, 5);
+        ruta_cerrar(e.r);
+        pintor_rellenar(e.p, e.r, regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA);
+        espera_alfa(e.l, 4, 6, 255, 0, "devanados: solo el positivo");
+        espera_alfa(e.l, 10, 6, 255, 0, "devanados: solo el negativo");
+        int mezcla = pixel(e.l, 6, 6)[3];
+        comprueba(mezcla > 0 && mezcla < 255,
+                  "devanados: el píxel con las dos orillas no se anula");
+        escena_libre(e);
+    }
+}
+
 // Círculo por curvas: no hay valores exactos, pero sí simetría y área.
 static void prueba_circulo(void) {
     Escena e = escena_u8(20, 20);
@@ -519,6 +558,49 @@ static void prueba_trazo_cerrado(void) {
     escena_libre(e);
 }
 
+// El grosor llega en unidades de usuario y la matriz se compone una sola vez:
+// con escala 2 y grosor 1 el resultado es el mismo que sin escala y grosor 2.
+static void prueba_escala_grosor(void) {
+    Ruta *r = ruta_nueva();
+
+    Lienzo *uno = lienzo_nuevo(80, 24);
+    Pintor *p1 = pintor_nuevo(uno);
+    pintor_grosor(p1, 2);
+    ruta_mover(r, 4, 8);
+    ruta_linea(r, 64, 8);
+    pintor_trazar(p1, r);
+
+    Lienzo *dos = lienzo_nuevo(80, 24);
+    Pintor *p2 = pintor_nuevo(dos);
+    pintor_matriz(p2, (Matriz){2, 0, 0, 2, 0, 0});
+    pintor_grosor(p2, 1);
+    ruta_reiniciar(r);
+    ruta_mover(r, 2, 4);
+    ruta_linea(r, 32, 4);
+    pintor_trazar(p2, r);
+
+    Lienzo *medio = lienzo_nuevo(80, 24);
+    Pintor *p3 = pintor_nuevo(medio);
+    pintor_matriz(p3, (Matriz){0.5, 0, 0, 0.5, 0, 0});
+    pintor_grosor(p3, 4);
+    ruta_reiniciar(r);
+    ruta_mover(r, 8, 16);
+    ruta_linea(r, 128, 16);
+    pintor_trazar(p3, r);
+
+    comprueba(lienzos_iguales(uno, dos), "escala: grosor 1 con matriz 2 es igual que grosor 2");
+    comprueba(lienzos_iguales(uno, medio), "escala: grosor 4 con matriz 0,5 es igual que grosor 2");
+    comprueba(suma_alfa(uno) == 60 * 2 * 255, "escala: el segmento mide 60x2");
+
+    ruta_libre(r);
+    pintor_libre(p1);
+    pintor_libre(p2);
+    pintor_libre(p3);
+    lienzo_libre(uno);
+    lienzo_libre(dos);
+    lienzo_libre(medio);
+}
+
 // ------------------------------------------------------------------ guiones
 
 static void prueba_guiones(void) {
@@ -602,6 +684,49 @@ static void prueba_guiones(void) {
     pintor_libre(pb);
     lienzo_libre(a);
     lienzo_libre(b);
+}
+
+// Traza una línea con guion de dos tramos y devuelve el lienzo.
+static Lienzo *guion_con(Matriz m, double grosor, const double *patron, double fase, double x0,
+                         double y0, double x1, double y1) {
+    Lienzo *l = lienzo_nuevo(80, 24);
+    if (!l) return NULL;
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    pintor_matriz(p, m);
+    pintor_grosor(p, grosor);
+    pintor_guion(p, patron, 2, fase);
+    ruta_mover(r, x0, y0);
+    ruta_linea(r, x1, y1);
+    pintor_trazar(p, r);
+    ruta_libre(r);
+    pintor_libre(p);
+    return l;
+}
+
+// El guion y la fase también llegan en unidades de usuario: la matriz se
+// compone una sola vez al copiarlos.
+static void prueba_escala_guion(void) {
+    const double p44[2] = {4, 4}, p22[2] = {2, 2}, p88[2] = {8, 8};
+    Matriz id = matriz_identidad();
+    Matriz x2 = {2, 0, 0, 2, 0, 0};
+    Matriz x05 = {0.5, 0, 0, 0.5, 0, 0};
+
+    Lienzo *a = guion_con(id, 2, p44, 0, 4, 8, 64, 8);
+    Lienzo *b = guion_con(x2, 1, p22, 0, 2, 4, 32, 4);
+    Lienzo *c = guion_con(x05, 4, p88, 0, 8, 16, 128, 16);
+    comprueba(lienzos_iguales(a, b), "escala: guion {2,2} con matriz 2 es {4,4}");
+    comprueba(lienzos_iguales(a, c), "escala: guion {8,8} con matriz 0,5 es {4,4}");
+
+    Lienzo *f1 = guion_con(id, 2, p44, 2, 4, 8, 64, 8);
+    Lienzo *f2 = guion_con(x2, 1, p22, 1, 2, 4, 32, 4);
+    comprueba(lienzos_iguales(f1, f2), "escala: la fase también se compone una vez");
+
+    lienzo_libre(a);
+    lienzo_libre(b);
+    lienzo_libre(c);
+    lienzo_libre(f1);
+    lienzo_libre(f2);
 }
 
 // Periodo subpíxel: el trazo se pinta continuo con la opacidad media del
@@ -688,6 +813,20 @@ static void prueba_matrices(void) {
     lienzo_libre(giro90);
     lienzo_libre(giro180);
     lienzo_libre(giro45);
+}
+
+// Coordenadas enormes: el paso a punto fijo se acota antes de redondear (el
+// redondeo de un doble fuera de rango sería indefinido) y el triángulo, que
+// cubre el lienzo, se pinta entero.
+static void prueba_coordenadas_enormes(void) {
+    Escena e = escena_u8(8, 8);
+    ruta_mover(e.r, -1e15, 0);
+    ruta_linea(e.r, 1e15, 0);
+    ruta_linea(e.r, 0, 1e15);
+    ruta_cerrar(e.r);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 8 * 8 * 255, "enorme: cubre el lienzo sin desbordar");
+    escena_libre(e);
 }
 
 // ------------------------------------------------------------------ color
@@ -1121,20 +1260,25 @@ int main(void) {
     prueba_nulos();
     prueba_rect_exacto();
     prueba_rect_parcial();
+    prueba_rect_degenerado();
     prueba_recorte();
     prueba_pila_recorte();
     prueba_mascara_recorte();
     prueba_mascara_exacta();
     prueba_triangulo();
     prueba_reglas_anidadas();
+    prueba_devanados_opuestos();
     prueba_circulo();
     prueba_uniones();
     prueba_extremos();
     prueba_extremo_punto();
     prueba_trazo_cerrado();
+    prueba_escala_grosor();
     prueba_guiones();
+    prueba_escala_guion();
     prueba_guion_subpixel();
     prueba_matrices();
+    prueba_coordenadas_enormes();
     prueba_color_y_opacidad();
     prueba_opaco();
     prueba_opaco_igual_que_mezcla();

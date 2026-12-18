@@ -76,19 +76,6 @@ static void bits_rellena(BitEsc *e) {
     while (e->nbits) bits_escribe(e, 1, 1);  // relleno de 1s
 }
 
-// Escribe un AC no nulo con la tabla del test: símbolo (0,s) en s+1 bits (s
-// unos y un 0) y después el valor. Solo hasta categoría 6, lo que da la tabla.
-static void bits_ac(BitEsc *e, int v) {
-    int s = categoria(v);
-    if (s == 0) return;
-    if (s > 6) {
-        v = v < 0 ? -63 : 63;
-        s = 6;
-    }
-    bits_escribe(e, (1 << (s + 1)) - 2, s + 1);
-    bits_escribe(e, bits_valor(v, s), s);
-}
-
 // ------------------------------------------------------------------ caso de prueba
 
 typedef struct {
@@ -169,11 +156,27 @@ static int bits_valor(int v, int s) {
     return v < 0 ? v + (1 << s) - 1 : v;
 }
 
+// Escribe un AC no nulo con la tabla del test. (0,s) para s < 6 tiene código de
+// s+1 bits (s unos y un 0); (0,6) es el código largo de 12 bits. Después va el
+// valor. Solo hasta categoría 6, lo que da la tabla.
+static void bits_ac(BitEsc *e, int v) {
+    int s = categoria(v);
+    if (s == 0) return;
+    if (s > 6) {
+        v = v < 0 ? -63 : 63;
+        s = 6;
+    }
+    if (s == 6)
+        bits_escribe(e, 4032, 12);  // (0,6): 111111000000
+    else
+        bits_escribe(e, (1 << (s + 1)) - 2, s + 1);
+    bits_escribe(e, bits_valor(v, s), s);
+}
+
 // Tablas Huffman del test:
 //   DC: 12 símbolos (categorías 0..11) de longitud 4 -> código = categoría.
-//   AC: un símbolo por longitud: EOB (1), (0,1) (2), ..., (0,6) (7). Así el
-//   código de (0,s) es s unos y un 0, y cualquier AC de hasta categoría 6 se
-//   escribe sin rachas.
+//   AC: (0,0)..(0,5) con longitudes 1..6 y (0,6) con longitud 12: así se
+//   ejercita también la subtabla de los códigos largos.
 static void escribe_cabecera(Buf *b, const Caso *c) {
     int i,k;
     pone_byte(b, 0xFF);
@@ -209,7 +212,7 @@ static void escribe_cabecera(Buf *b, const Caso *c) {
     pone_byte(b, 0xC4);  // DHT AC
     pone_be16(b, 2 + 1 + 16 + 7);
     pone_byte(b, 0x10);
-    for (i = 0; i < 16; i++) pone_byte(b, i < 7 ? 1 : 0);
+    for (i = 0; i < 16; i++) pone_byte(b, i < 6 || i == 11 ? 1 : 0);
     for (i = 0; i < 7; i++) pone_byte(b, i);
 
     if (c->dri > 0) {
@@ -837,6 +840,7 @@ static void prueba_neon_escalar(void) {
     compara_neon(21, 13, 3, 2, 2, 0, 1);  // 4:2:0 impar, AC en el croma
     compara_neon(23, 17, 3, 2, 2, 0, 0);  // 4:2:0 impar, AC en la luminancia
     compara_neon(16, 8, 3, 2, 1, 0, 1);   // 4:2:2
+    compara_neon(16, 16, 3, 1, 2, 0, 1);  // 4:4:0: mezcla solo vertical
     compara_neon(15, 9, 1, 1, 1, 0, 0);   // gris
     compara_neon(16, 16, 3, 1, 1, 1, 0);  // progresivo
     compara_neon(8, 8, 4, 1, 1, 0, 0);    // CMYK

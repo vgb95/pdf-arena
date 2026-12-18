@@ -192,11 +192,12 @@ static void prueba_cache_orden(void) {
             k++;
         }
 
-    // El mismo conjunto en orden inverso: todas son aciertos de caché.
-    k = N;
-    for (int t = 0; t < NT; t++)
-        for (int c = 0; c < NC; c++) {
-            k--;
+    // El mismo conjunto en orden inverso: todas son aciertos de caché. Se
+    // recorre la secuencia al revés de verdad, para que cada consulta se
+    // compare con su propia referencia.
+    for (int t = NT - 1; t >= 0; t--)
+        for (int c = NC - 1; c >= 0; c--) {
+            int k = t * NC + c;
             RutaGlifo r;
             Rect caja;
             int res = fuente_glifo_tam(a, codigos[c], tamanos[t], &r, &caja);
@@ -208,10 +209,9 @@ static void prueba_cache_orden(void) {
         }
 
     // Y una fuente nueva, sin caché, calcula lo mismo en cualquier orden.
-    k = N;
-    for (int t = 0; t < NT; t++)
-        for (int c = 0; c < NC; c++) {
-            k--;
+    for (int t = NT - 1; t >= 0; t--)
+        for (int c = NC - 1; c >= 0; c--) {
+            int k = t * NC + c;
             RutaGlifo r;
             Rect caja;
             int res = fuente_glifo_tam(b, codigos[c], tamanos[t], &r, &caja);

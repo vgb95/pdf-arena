@@ -118,8 +118,7 @@ const PdfObj *pdf_resolver(const PdfDoc *d, const PdfObj *o) {
     return o;
 }
 
-const PdfObj *pdf_dict_get(const PdfDoc *d, const PdfObj *o, const char *clave) {
-    (void)d;
+const PdfObj *pdf_dict_get(const PdfObj *o, const char *clave) {
     if (!o) return NULL;
     FNodo *n = f_nodo(o);
     if (n->tipo != FDICT) return NULL;
@@ -129,8 +128,7 @@ const PdfObj *pdf_dict_get(const PdfDoc *d, const PdfObj *o, const char *clave) 
     return NULL;
 }
 
-const PdfObj *pdf_array_get(const PdfDoc *d, const PdfObj *o, int i) {
-    (void)d;
+const PdfObj *pdf_array_get(const PdfObj *o, int i) {
     if (!o) return NULL;
     FNodo *n = f_nodo(o);
     if (n->tipo != FARRAY || i < 0 || i >= n->n) return NULL;

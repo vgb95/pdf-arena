@@ -804,8 +804,8 @@ static AEstado pintar_tipo4(Malla *m, const SombraDef *def) {
             en_curso = 1;
             continue;
         }
-        malla_triangulo(m, (Punto){tri[0][0], tri[0][1]}, (Punto){tri[1][0], tri[1][1]},
-                        (Punto){tri[2][0], tri[2][1]}, tri[0] + 2, tri[1] + 2, tri[2] + 2);
+        Punto pa = {tri[0][0], tri[0][1]}, pb = {tri[1][0], tri[1][1]}, pc = {tri[2][0], tri[2][1]};
+        malla_triangulo(m, &pa, &pb, &pc, tri[0] + 2, tri[1] + 2, tri[2] + 2);
         memcpy(ult, tri, sizeof ult);
         hay = 1;
         en_curso = 0;

@@ -328,7 +328,8 @@ static EntradaCache *cache_busca(Fuente *f, uint64_t clave) {
     for (int paso = 0; paso < CACHE_HUECOS; paso++) {
         int v = f->indice[i];
         if (v == 0) return NULL;
-        if (f->cache[v - 1].clave == clave) return &f->cache[v - 1];
+        EntradaCache *e = &f->cache[v - 1];
+        if (e->usada && e->clave == clave) return e;
         i = (i + 1) & (CACHE_HUECOS - 1);
     }
     return NULL;
