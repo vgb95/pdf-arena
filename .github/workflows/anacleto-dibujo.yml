@@ -1,8 +1,9 @@
 # Dibujo de Anacleto contra MuPDF en variantes pequeñas de los monstruos.
 #
 # Compila MuPDF 1.28.7 y los adaptadores, genera cada monstruo en pequeño con
-# generar.py y compara los PPM de Anacleto con los de MuPDF
-# (medir/test_anacleto.py --generar). Todo pasa en el runner de GitHub Actions,
+# generar.py (semilla nueva al azar en cada corrida, nunca fijada) y compara
+# los PPM de Anacleto con los de MuPDF (medir/test_anacleto.py --generar).
+# Se mide en macOS y en Linux x86_64, siempre en runners de GitHub Actions,
 # nunca en la máquina del usuario.
 name: Anacleto · dibujo
 
@@ -34,11 +35,20 @@ concurrency:
 
 jobs:
   dibujo:
-    name: Dibujo contra MuPDF (macOS)
-    runs-on: macos-latest
+    name: Dibujo contra MuPDF (${{ matrix.os }})
+    strategy:
+      # Que un sistema que falle no cancele la medición del otro.
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            cc: clang
+          - os: ubuntu-latest   # Linux x86_64
+            cc: gcc
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
-      CC: clang
+      CC: ${{ matrix.cc }}
       PYTHON: python   # el que instala setup-python
     steps:
       - name: Descargar el repositorio
@@ -55,26 +65,28 @@ jobs:
       - name: Compilar MuPDF 1.28.7 y lectores/bin/mupdf
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh mupdf
 
-      # TODO: quitar continue-on-error cuando Anacleto enlace (faltan el
-      # dispositivo de dibujo y algún módulo, como src/pdf.c).
+      # TODO: quitar continue-on-error cuando Anacleto compile sin más y
+      # dibuje de verdad (falta conectar el dispositivo de dibujo: ver
+      # anacleto.c).
       - name: Compilar lectores/bin/anacleto
         continue-on-error: true
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh anacleto
 
       # TODO: quitar continue-on-error cuando el adaptador dibuje de verdad
-      # (ahora escribe un PPM blanco y el arnés lo marcará como fallo).
+      # (ahora escribe un PPM blanco y el arnés lo marcará como fallo). La
+      # semilla de cada variante se ve en el resumen del job.
       - name: Comparar el dibujo de Anacleto con el de MuPDF
         continue-on-error: true
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh probar
 
       # always(): los pasos con continue-on-error no marcan el job como
-      # fallido, y aun así interesan las variantes, el resumen y los PPM
-      # cuando algo falla.
+      # fallido, así que failure() no se dispararía; interesan las variantes,
+      # el resumen y los PPM se haya fallado algo o no.
       - name: Subir out/ (variantes, resumen y PPM)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: anacleto-dibujo
+          name: anacleto-dibujo-${{ matrix.os }}
           path: out/
           if-no-files-found: ignore
           retention-days: 14

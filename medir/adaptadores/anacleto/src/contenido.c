@@ -6,11 +6,13 @@
 // una pila explícita, sin recursión: el fractal llega a doce niveles y abre
 // grupos de transparencia en cada uno.
 //
-// La memoria se reparte en dos arenas de bloques: una persistente (valores,
-// nombres, cadenas y el camino en curso) y otra de recortes que se rebobina en
-// cada Q. Así un fractal que encadena millones de recortes idénticos no crece:
-// el recorte de un Form se libera al salir de él. Los nombres cortos se
-// interman para que repetirlos no gaste memoria.
+// La memoria se reparte en tres arenas de bloques: una persistente (valores,
+// nombres, cadenas y la pila de recortes), otra para el camino en curso que se
+// rebobina en cada pintado (un abismo con millones de caminos no crece) y otra
+// de recortes que se rebobina en cada Q. Así un fractal que encadena millones de
+// recortes idénticos no crece: el recorte de un Form se libera al salir de él.
+// Los nombres cortos se interman para que repetirlos no gaste memoria, y los
+// flujos de Form ya decodificados se cachean por objeto.
 
 #include "contenido.h"
 
@@ -81,6 +83,88 @@ static void arena_rebobina(Arena *a, MarcaArena m) {
         free(b);
     }
     if (a->primero) a->primero->usado = m.usado;
+}
+
+// ------------------------------------------------------------------ caché de flujos
+//
+// El mismo Form XObject se ejecuta millones de veces (el fractal): decodificar
+// su flujo en cada Do sería repetir el mismo trabajo. La caché guarda lo ya
+// decodificado por PdfObj y es dueña de esos datos hasta termina.
+
+typedef struct {
+    PdfObj *objeto;
+    uint8_t *datos;
+    size_t n;
+} FlujoCacheado;
+
+typedef struct {
+    FlujoCacheado *tabla;
+    size_t capacidad, usadas, bytes;
+} CacheFlujos;
+
+// Tope de la caché: un Form enorme o muchísimos Forms distintos no deben
+// convertir la caché en una fuga. Al llegar al tope se deja de cachear y el
+// flujo lo libera el marco al cerrarse.
+#define CACHE_BYTES_MAX ((size_t)256 << 20)
+
+static size_t hash_objeto(const PdfObj *o) {
+    uintptr_t x = (uintptr_t)o;
+    x >>= 3;  // los punteros vienen alineados: los bits bajos no distinguen
+    x *= (uintptr_t)2654435761u;
+    x ^= x >> 16;
+    return (size_t)x;
+}
+
+static int cache_busca(const CacheFlujos *c, PdfObj *o, const uint8_t **datos, size_t *n) {
+    if (!c->capacidad) return 0;
+    size_t i = hash_objeto(o) & (c->capacidad - 1);
+    while (c->tabla[i].objeto) {
+        if (c->tabla[i].objeto == o) {
+            *datos = c->tabla[i].datos;
+            *n = c->tabla[i].n;
+            return 1;
+        }
+        i = (i + 1) & (c->capacidad - 1);
+    }
+    return 0;
+}
+
+// Devuelve 1 si la caché se queda con `datos`; 0 si quien llama sigue siendo su
+// dueño (falló el crecimiento o ya había una entrada para ese objeto).
+static int cache_guarda(CacheFlujos *c, PdfObj *o, uint8_t *datos, size_t n) {
+    if (n > CACHE_BYTES_MAX - c->bytes) return 0;
+    if (c->usadas * 4 >= c->capacidad * 3) {
+        size_t ncap = c->capacidad ? c->capacidad * 2 : 64;
+        FlujoCacheado *nt = (FlujoCacheado *)calloc(ncap, sizeof *nt);
+        if (!nt) return 0;
+        for (size_t i = 0; i < c->capacidad; i++) {
+            if (!c->tabla[i].objeto) continue;
+            size_t j = hash_objeto(c->tabla[i].objeto) & (ncap - 1);
+            while (nt[j].objeto) j = (j + 1) & (ncap - 1);
+            nt[j] = c->tabla[i];
+        }
+        free(c->tabla);
+        c->tabla = nt;
+        c->capacidad = ncap;
+    }
+    size_t i = hash_objeto(o) & (c->capacidad - 1);
+    while (c->tabla[i].objeto) {
+        if (c->tabla[i].objeto == o) return 0;
+        i = (i + 1) & (c->capacidad - 1);
+    }
+    c->tabla[i].objeto = o;
+    c->tabla[i].datos = datos;
+    c->tabla[i].n = n;
+    c->usadas++;
+    c->bytes += n;
+    return 1;
+}
+
+static void cache_suelta(CacheFlujos *c) {
+    for (size_t i = 0; i < c->capacidad; i++) free(c->tabla[i].datos);
+    free(c->tabla);
+    c->tabla = NULL;
+    c->capacidad = c->usadas = c->bytes = 0;
 }
 
 // ------------------------------------------------------------------ valores
@@ -523,8 +607,9 @@ static Color color_de(const Espacio *e, const double *comp, int n) {
     }
     case ESP_INDEXADO: {
         int idx = (int)v[0];
-        if (idx < 0) idx = 0;
-        if (idx > e->hival) idx = e->hival;
+        // hival se acota a [0,255] al leerlo; aun así un índice fuera de rango
+        // no puede tocar la paleta (con hival negativo el offset desbordaba).
+        if (idx < 0 || idx > e->hival) break;
         if (e->paleta && e->comp_base > 0 &&
             (size_t)(idx + 1) * (size_t)e->comp_base <= e->n_paleta) {
             double pc[4] = {0, 0, 0, 0};
@@ -576,6 +661,9 @@ typedef struct {
     size_t n_recortes;
     Rect caja_clip;
     MarcaArena marca_clip;
+    // W pendiente de aplicar al próximo pintado; es estado gráfico, así que
+    // q/Q lo guardan y lo restauran como el resto.
+    int hay_w, regla_w;
 } Estado;
 
 typedef struct {
@@ -586,6 +674,7 @@ typedef struct {
     int n_estado_base;
     int n_pila_base;
     int profundo;
+    int datos_libres;  // el flujo de este marco lo libera cierra_marco
 } Marco;
 
 typedef struct {
@@ -593,7 +682,9 @@ typedef struct {
     const Dispositivo *disp;
     void *ctx;
     Arena arena;
+    Arena arena_camino;
     Arena arena_clip;
+    CacheFlujos cache;
     TablaNombres nombres;
 
     Estado estado;
@@ -605,7 +696,6 @@ typedef struct {
 
     Ruta camino;
     Punto actual, inicio;
-    int hay_w, regla_w;
 
     Recorte *recortes;
     size_t n_recortes, cap_recortes;
@@ -896,7 +986,14 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
         e->hival = 255;
         if (n > 2) {
             PdfObj *h = resuelve(it, pdf_array_get(cs, 2));
-            if (h && pdf_tipo(h) == PDF_NUM) e->hival = (int)pdf_num(h, 0);
+            if (h && pdf_tipo(h) == PDF_NUM) {
+                // hival es un índice de paleta: se acota en double antes de
+                // convertirlo (un valor enorme no debe desbordar el int).
+                double hv = pdf_num(h, 255);
+                if (!(hv >= 0)) hv = 0;
+                else if (hv > 255) hv = 255;
+                e->hival = (int)hv;
+            }
         }
         if (n > 3) {
             PdfObj *p = resuelve(it, pdf_array_get(cs, 3));
@@ -907,9 +1004,20 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
                 e->n_paleta = np;
             } else if (p && pdf_tipo(p) == PDF_STREAM) {
                 size_t np = 0;
-                const uint8_t *q = pdf_stream(p, &np);
-                e->paleta = q;
-                e->n_paleta = np;
+                uint8_t *q = pdf_stream(p, &np);
+                if (q) {
+                    // La paleta debe sobrevivir a Q: se copia a la arena
+                    // persistente y se suelta ya el flujo decodificado.
+                    unsigned char *copia = (unsigned char *)arena_toma(&it->arena, np);
+                    if (copia) {
+                        memcpy(copia, q, np);
+                        e->paleta = copia;
+                        e->n_paleta = np;
+                    } else {
+                        it->error = A_ERR_MEMORIA;
+                    }
+                    free(q);
+                }
             }
         }
         return;
@@ -975,8 +1083,14 @@ static void analiza_espacio_valor(Interprete *it, const Valor *v, Espacio *e, in
         e->tipo_base = base.tipo;
         e->comp_base = base.componentes > 0 ? base.componentes : 1;
         e->hival = 255;
-        if (v->u.lista.n > 2 && v->u.lista.v[2].tipo == V_NUM)
-            e->hival = (int)v->u.lista.v[2].u.num;
+        if (v->u.lista.n > 2 && v->u.lista.v[2].tipo == V_NUM) {
+            // hival es un índice de paleta: se acota en double antes de
+            // convertirlo (un valor enorme no debe desbordar el int).
+            double hv = v->u.lista.v[2].u.num;
+            if (!(hv >= 0)) hv = 0;
+            else if (hv > 255) hv = 255;
+            e->hival = (int)hv;
+        }
         if (v->u.lista.n > 3 && v->u.lista.v[3].tipo == V_CADENA) {
             e->paleta = v->u.lista.v[3].u.texto.p;
             e->n_paleta = v->u.lista.v[3].u.texto.n;
@@ -1067,7 +1181,8 @@ static Clip clip_actual(const Interprete *it) {
 static Segmento *camino_reserva(Interprete *it) {
     if (it->camino.n == it->camino.cap) {
         size_t ncap = it->camino.cap ? it->camino.cap * 2 : 32;
-        Segmento *nuevo = (Segmento *)arena_toma(&it->arena, ncap * sizeof(Segmento));
+        // Arena propia del camino: se rebobina en cada pintado.
+        Segmento *nuevo = (Segmento *)arena_toma(&it->arena_camino, ncap * sizeof(Segmento));
         if (!nuevo) {
             it->error = A_ERR_MEMORIA;
             return NULL;
@@ -1158,10 +1273,6 @@ static void camino_rect(Interprete *it, double x, double y, double w, double h) 
     camino_cerrar(it);
 }
 
-static double escala_media(Matriz m) {
-    return sqrt(fabs(m.a * m.d - m.b * m.c));
-}
-
 // ------------------------------------------------------------------ pintado
 
 static void pinta(Interprete *it, int rellena, int traza, int cierra, int regla) {
@@ -1172,26 +1283,28 @@ static void pinta(Interprete *it, int rellena, int traza, int cierra, int regla)
         if (rellena && it->disp->rellenar)
             it->disp->rellenar(it->ctx, &it->camino, regla, e->relleno, e->opacidad_r,
                                &clip);
-        if (traza && it->disp->trazar) {
-            double esc = escala_media(e->ctm);
-            double guion[16] = {0};
-            for (int i = 0; i < e->n_guion; i++) guion[i] = e->guion[i] * esc;
-            it->disp->trazar(it->ctx, &it->camino, e->trazo, e->opacidad_t, e->grosor * esc,
+        if (traza && it->disp->trazar)
+            it->disp->trazar(it->ctx, &it->camino, e->trazo, e->opacidad_t, e->grosor,
                              e->extremo, e->union_, e->inglete,
-                             e->n_guion ? guion : NULL, e->n_guion, e->fase * esc, &clip);
-        }
+                             e->n_guion ? e->guion : NULL, e->n_guion, e->fase, &clip);
     }
-    if (it->hay_w) {
-        it->hay_w = 0;
+    if (e->hay_w) {
+        e->hay_w = 0;
         if (it->camino.n > 0) {
-            clip_apunta(it, &it->camino, it->regla_w);
+            clip_apunta(it, &it->camino, e->regla_w);
             if (it->disp->recortar)
-                it->disp->recortar(it->ctx, &it->camino, it->regla_w);
+                it->disp->recortar(it->ctx, &it->camino, e->regla_w);
         }
     }
     it->camino.n = 0;
+    it->camino.seg = NULL;
+    it->camino.cap = 0;
     it->camino.caja = rect_vacio();
     it->actual = it->inicio = (Punto){0, 0};
+    // El camino ya no se necesita: se sueltan sus bloques. El clip, si lo hubo,
+    // guardó su propia copia en la arena de recortes.
+    MarcaArena vacia = {NULL, 0};
+    arena_rebobina(&it->arena_camino, vacia);
 }
 
 // ------------------------------------------------------------------ texto
@@ -1335,6 +1448,10 @@ static void mostrar_tj(Interprete *it, const Valor *arr) {
 // ------------------------------------------------------------------ estado gráfico
 
 static int empuja_estado(Interprete *it) {
+    // El clip también es estado gráfico: se guarda aquí para que Q y el cierre
+    // de un Form lo restauren junto con la matriz y los colores.
+    it->estado.n_recortes = it->n_recortes;
+    it->estado.caja_clip = it->caja_clip;
     it->estado.marca_clip = arena_marca(&it->arena_clip);
     if (it->n_estado == it->cap_estado) {
         int ncap = it->cap_estado ? it->cap_estado * 2 : 16;
@@ -1466,7 +1583,7 @@ static void op_color(Interprete *it, int trazo) {
 
 static int empuja_marco(Interprete *it, const uint8_t *datos, size_t n, PdfObj *recursos,
                         int cierra_q, int cierra_grupo, int n_estado_base,
-                        int n_pila_base, int profundo) {
+                        int n_pila_base, int profundo, int datos_libres) {
     if (it->n_marcos == it->cap_marcos) {
         int ncap = it->cap_marcos ? it->cap_marcos * 2 : 8;
         Marco *nm = (Marco *)a_realloc(it->marcos, (size_t)ncap * sizeof(Marco));
@@ -1490,6 +1607,7 @@ static int empuja_marco(Interprete *it, const uint8_t *datos, size_t n, PdfObj *
     m->n_estado_base = n_estado_base;
     m->n_pila_base = n_pila_base;
     m->profundo = profundo;
+    m->datos_libres = datos_libres;
     return 1;
 }
 
@@ -1499,6 +1617,7 @@ static void cierra_marco(Interprete *it) {
     int cierra_grupo = m->cierra_grupo;
     int base = m->n_estado_base;
     int pila = m->n_pila_base;
+    if (m->datos_libres) free((void *)m->lex.datos);
     it->n_marcos--;
     if (cierra_q) {
         if (it->n_estado > base) {
@@ -1506,6 +1625,9 @@ static void cierra_marco(Interprete *it) {
             it->n_estado = base;
         }
         if (it->n_pila > pila) it->n_pila = pila;
+        // Restaura el clip que había al entrar (lo mismo que hace Q).
+        it->n_recortes = it->estado.n_recortes;
+        it->caja_clip = it->estado.caja_clip;
         arena_rebobina(&it->arena_clip, it->estado.marca_clip);
         reconciliar_mascara(it);
     }
@@ -1536,12 +1658,23 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
         return;
     }
     size_t n = 0;
-    const uint8_t *datos = pdf_stream(xo, &n);
-    if (!datos) return;
+    const uint8_t *datos = NULL;
+    int datos_libres = 0;
+    if (!cache_busca(&it->cache, xo, &datos, &n)) {
+        uint8_t *d = pdf_stream(xo, &n);
+        if (!d) return;
+        datos = d;
+        // Si la caché lo admite, es dueña del flujo y el marco no lo libera;
+        // si no, lo libera cierra_marco al salir del Form.
+        datos_libres = !cache_guarda(&it->cache, xo, d, n);
+    }
 
     int n_estado_base = it->n_estado;
     int n_pila_base = it->n_pila;
-    if (!empuja_estado(it)) return;
+    if (!empuja_estado(it)) {
+        if (datos_libres) free((void *)datos);
+        return;
+    }
     Estado *e = &it->estado;
     e->ctm = matriz_mul(matriz_de(dget(it, xo, "Matrix")), e->ctm);
 
@@ -1592,7 +1725,10 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
 
     PdfObj *rec = dget(it, xo, "Resources");
     if (!rec) rec = it->marcos[it->n_marcos - 1].recursos;
-    empuja_marco(it, datos, n, rec, 1, grupo, n_estado_base, n_pila_base, prof);
+    if (!empuja_marco(it, datos, n, rec, 1, grupo, n_estado_base, n_pila_base, prof,
+                      datos_libres) &&
+        datos_libres)
+        free((void *)datos);
 }
 
 // ------------------------------------------------------------------ imágenes inline
@@ -1711,14 +1847,20 @@ static void ejecuta(Interprete *it, const Token *t) {
     case CLAVE1('q'):
         empuja_estado(it);
         break;
-    case CLAVE1('Q'):
-        if (it->n_estado > 0) {
+    case CLAVE1('Q'): {
+        // Suelo: el estado que guardó el Form al entrar. Un Q de más no puede
+        // sacar del estado del Form que lo contiene.
+        int suelo = it->n_marcos > 0 ? it->marcos[it->n_marcos - 1].n_estado_base : 0;
+        if (it->n_estado > suelo) {
             it->n_estado--;
             it->estado = it->pila_estado[it->n_estado];
+            it->n_recortes = it->estado.n_recortes;
+            it->caja_clip = it->estado.caja_clip;
             arena_rebobina(&it->arena_clip, it->estado.marca_clip);
             reconciliar_mascara(it);
         }
         break;
+    }
     case CLAVE2('c', 'm'):
         if (it->n_pila >= 6) {
             Matriz m = {num_op(it, 6), num_op(it, 5), num_op(it, 4),
@@ -2023,12 +2165,12 @@ static void ejecuta(Interprete *it, const Token *t) {
         pinta(it, 0, 0, 0, REGLA_NO_CERO);
         break;
     case CLAVE1('W'):
-        it->hay_w = 1;
-        it->regla_w = REGLA_NO_CERO;
+        e->hay_w = 1;
+        e->regla_w = REGLA_NO_CERO;
         break;
     case CLAVE2('W', '*'):
-        it->hay_w = 1;
-        it->regla_w = REGLA_PAR;
+        e->hay_w = 1;
+        e->regla_w = REGLA_PAR;
         break;
 
     // ------------------------------------------------------------ objetos
@@ -2094,7 +2236,13 @@ static void bucle(Interprete *it) {
     while (it->n_marcos > 0 && it->error == A_OK) {
         Marco *m = &it->marcos[it->n_marcos - 1];
         Token t;
-        if (lexico_siguiente(&m->lex, &t) != 1) {
+        int r = lexico_siguiente(&m->lex, &t);
+        if (r < 0) {
+            // -1 es falta de memoria; 0 es fin del flujo, que cierra el marco.
+            it->error = A_ERR_MEMORIA;
+            break;
+        }
+        if (r == 0) {
             cierra_marco(it);
             continue;
         }
@@ -2186,7 +2334,9 @@ static void termina(Interprete *it) {
     free(it->nombres.tabla);
     it->nombres.tabla = NULL;
     arena_suelta(&it->arena_clip);
+    arena_suelta(&it->arena_camino);
     arena_suelta(&it->arena);
+    cache_suelta(&it->cache);
     free(it->marcos);
     free(it->pila_estado);
     it->marcos = NULL;
@@ -2205,23 +2355,13 @@ AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
     Rect caja = pdf_pagina_caja(pagina);
     if (!rect_vacio_p(caja)) it.caja_clip = caja;
     PdfObj *recursos = resuelve(&it, pdf_pagina_recursos(pagina));
-    PdfObj *contenido = resuelve(&it, pdf_pagina_contenido(pagina));
-    if (contenido) {
-        if (pdf_tipo(contenido) == PDF_ARRAY) {
-            int n = pdf_array_len(contenido);
-            for (int i = n - 1; i >= 0; i--) {
-                PdfObj *s = resuelve(&it, pdf_array_get(contenido, i));
-                size_t m = 0;
-                const uint8_t *datos = s ? pdf_stream(s, &m) : NULL;
-                if (datos) empuja_marco(&it, datos, m, recursos, 0, 0, 0, 0, 0);
-            }
-        } else {
-            size_t m = 0;
-            const uint8_t *datos = pdf_stream(contenido, &m);
-            if (datos) empuja_marco(&it, datos, m, recursos, 0, 0, 0, 0, 0);
-        }
-    }
+    size_t n_contenido = 0;
+    uint8_t *contenido = pdf_pagina_contenido(pagina, &n_contenido);
+    if (contenido && n_contenido)
+        empuja_marco(&it, contenido, n_contenido, recursos, 0, 0, 0, 0, 0, 0);
     bucle(&it);
+    // El contenido de página lo libera quien lo pidió, haya acabado bien o mal.
+    free(contenido);
     AEstado resultado = it.error;
     termina(&it);
     return resultado;
@@ -2233,7 +2373,7 @@ AEstado contenido_ejecutar_bytes(PdfDoc *documento, const uint8_t *datos, size_t
     if (!datos || !dispositivo) return A_ERR_FORMATO;
     Interprete it;
     inicia(&it, documento, dispositivo, ctx, ajustes);
-    empuja_marco(&it, datos, n, recursos, 0, 0, 0, 0, 0);
+    empuja_marco(&it, datos, n, recursos, 0, 0, 0, 0, 0, 0);
     bucle(&it);
     AEstado resultado = it.error;
     termina(&it);

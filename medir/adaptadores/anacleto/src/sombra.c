@@ -3,7 +3,9 @@
 // Ataca a tres monstruos de la arena:
 //   - la malla (tipo 5): retícula de 3000x3000 vértices con coordenadas de 16
 //     bits, /Decode y pliegues. Se lee en flujo, fila a fila, y se rasteriza con
-//     cobertura y un búfer de peso que resuelve el orden de los pliegues.
+//     cobertura y un búfer de peso que resuelve el orden de los pliegues. Los
+//     triángulos grandes se recorren con una máscara de bloques: los que cubre
+//     enteros se pintan de una vez y los que no toca se saltan.
 //   - el oráculo (tipo 1): una función carísima por píxel. Se evalúa por celdas
 //     con tolerancia y solo se baja a píxel donde la función deja de ser suave.
 //   - el fractal (tipo 1): la misma vía con funciones suaves y recortes pequeños.
@@ -17,6 +19,7 @@
 #define CELDA 16        // lado de la celda adaptativa del tipo 1
 #define TOL_CELDA (0.25 / 255.0)  // variación de color tolerada dentro de una celda
 #define PARCHE_PASOS 8  // teselado de los parches Coons y tensor
+#define BLOQUE 8        // lado de los bloques de la máscara jerárquica de mallas
 
 // ---------------------------------------------------------------- lienzo
 
@@ -219,6 +222,7 @@ static int leer_vertice(LectorBits *lb, const SombraDef *def, float *dst) {
 typedef struct {
     LienzoSombra *l;
     const SombraDef *def;
+    Matriz m;     // del espacio del sombreado al lienzo
     float *acum;  // 4 floats por píxel: r, g, b premultiplicados y peso
     int x0, y0, ancho, alto;
     int muestras;    // 2x2 por píxel en lienzos pequeños; 1 (centro) en los grandes
@@ -226,10 +230,11 @@ typedef struct {
     int puede_pesar; // cabe en memoria si llega a hacer falta
 } Malla;
 
-static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def,
+static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def, Matriz mat,
                           int x0, int y0, int x1, int y1) {
     m->l = l;
     m->def = def;
+    m->m = mat;
     m->x0 = x0;
     m->y0 = y0;
     m->ancho = x1 - x0 + 1;
@@ -243,6 +248,17 @@ static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def,
     // con muestreo en el centro no hace falta y ahorra cientos de MB.
     // Hasta 512 MB: más allá se pinta directamente.
     m->puede_pesar = n <= (size_t)32 * 1024 * 1024;
+}
+
+// Lleva al espacio del lienzo n vértices consecutivos del flujo (x, y y los
+// componentes de color). La matriz del sombreado compuesta con la CTM es la
+// que relaciona el espacio del sombreado con los píxeles.
+static void malla_transforma(const Malla *m, float *v, int n, int paso) {
+    for (int i = 0; i < n; i++, v += paso) {
+        Punto p = matriz_aplica(m->m, (Punto){v[0], v[1]});
+        v[0] = (float)p.x;
+        v[1] = (float)p.y;
+    }
 }
 
 static void malla_terminar(Malla *m) {
@@ -296,7 +312,69 @@ static void malla_frag(Malla *m, int x, int y, float cob, const float rgb[3]) {
     }
 }
 
+// Constantes de un triángulo Gouraud que no cambian de un píxel a otro.
+typedef struct {
+    double d0x, d1x, d2x;  // avance de las funciones de arista por píxel en x
+    double d0y, d1y, d2y;  // y por fila
+    double u0, u1, u2;     // holgura de una muestra respecto al centro del píxel
+    double inv_area;
+    int n;                    // muestras por lado: 1 (centro), 2 o 4
+    double paso_m;            // 1/n
+    const float *ca, *cb, *cc; // color en los vértices
+} Gouraud;
+
+// Pinta un píxel: prueba exacta de aristas, cobertura y color interpolado.
+static void malla_pixel(Malla *m, const Gouraud *g, int x, int y, double r0, double r1,
+                        double r2, double *comp, float rgb[3]) {
+    if (!(r0 >= -g->u0 && r1 >= -g->u1 && r2 >= -g->u2)) return;
+    float cob;
+    if (r0 >= g->u0 && r1 >= g->u1 && r2 >= g->u2) {
+        cob = 1.0f;
+    } else if (g->n == 1) {
+        cob = (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) ? 1.0f : 0.0f;
+    } else {
+        int dentro = 0;
+        for (int sy = 0; sy < g->n; sy++) {
+            double oy = (sy + 0.5) * g->paso_m - 0.5;
+            double e0 = r0 + oy * g->d0y, e1 = r1 + oy * g->d1y, e2 = r2 + oy * g->d2y;
+            for (int sx = 0; sx < g->n; sx++) {
+                double ox = (sx + 0.5) * g->paso_m - 0.5;
+                if (e0 + ox * g->d0x > 0.0 && e1 + ox * g->d1x > 0.0 &&
+                    e2 + ox * g->d2x > 0.0)
+                    dentro++;
+            }
+        }
+        cob = (float)dentro / (float)(g->n * g->n);
+    }
+    if (!(cob > 0.0f)) return;
+    double l0 = r0 * g->inv_area, l1 = r1 * g->inv_area, l2 = r2 * g->inv_area;
+    if (l0 < 0.0) l0 = 0.0;
+    if (l1 < 0.0) l1 = 0.0;
+    if (l2 < 0.0) l2 = 0.0;
+    double suma = l0 + l1 + l2;
+    if (suma > 0.0) {
+        l0 /= suma;
+        l1 /= suma;
+        l2 /= suma;
+    } else {
+        l0 = l1 = l2 = 1.0 / 3.0;
+    }
+    int ncomp = m->def->ncomp;
+    for (int k = 0; k < ncomp; k++)
+        comp[k] = l0 * g->ca[k] + l1 * g->cb[k] + l2 * g->cc[k];
+    aplicar_color(m->def, comp, rgb);
+    malla_frag(m, x, y, cob, rgb);
+}
+
 // Rasteriza un triángulo con colores por vértice (Gouraud).
+//
+// La caja se recorre en bloques de BLOQUE x BLOQUE. Las funciones de arista son
+// afines, así que sus extremos en un bloque están en las esquinas: si el
+// triángulo no toca el bloque se salta; si lo cubre entero se pinta sin más
+// pruebas, interpolando los incrementos por fila (una división por fila, no por
+// píxel); solo los bloques de borde se resuelven píxel a píxel con la prueba
+// exacta. La máscara solo descarta trabajo: el orden de pintado y la cobertura
+// no cambian.
 static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Punto *pc,
                            const float *ca, const float *cb, const float *cc) {
     const SombraDef *def = m->def;
@@ -305,7 +383,8 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
     double bx = pb->x, by = pb->y;
     double cx = pc->x, cy = pc->y;
     if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by) ||
-        !isfinite(cx) || !isfinite(cy)) return;
+        !isfinite(cx) || !isfinite(cy))
+        return;
     double area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
     if (!(fabs(area) > 1e-12)) return;
     if (area < 0.0) {
@@ -319,12 +398,12 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
     double xmin = fmin(ax, fmin(bx, cx)), xmax = fmax(ax, fmax(bx, cx));
     double ymin = fmin(ay, fmin(by, cy)), ymax = fmax(ay, fmax(by, cy));
     if (!(xmin <= xmax) || !(ymin <= ymax)) return;
-    double bx0 = (double)m->x0, by0 = (double)m->y0;
-    double bx1 = (double)(m->x0 + m->ancho), by1 = (double)(m->y0 + m->alto);
-    if (xmin < bx0 - 1.0) xmin = bx0 - 1.0;
-    if (xmax > bx1 + 1.0) xmax = bx1 + 1.0;
-    if (ymin < by0 - 1.0) ymin = by0 - 1.0;
-    if (ymax > by1 + 1.0) ymax = by1 + 1.0;
+    double wx0 = (double)m->x0, wy0 = (double)m->y0;
+    double wx1 = (double)(m->x0 + m->ancho), wy1 = (double)(m->y0 + m->alto);
+    if (xmin < wx0 - 1.0) xmin = wx0 - 1.0;
+    if (xmax > wx1 + 1.0) xmax = wx1 + 1.0;
+    if (ymin < wy0 - 1.0) ymin = wy0 - 1.0;
+    if (ymax > wy1 + 1.0) ymax = wy1 + 1.0;
     int ix0 = (int)ceil(xmin) - 1, ix1 = (int)ceil(xmax) - 1;
     int iy0 = (int)ceil(ymin) - 1, iy1 = (int)ceil(ymax) - 1;
     if (ix0 < m->x0) ix0 = m->x0;
@@ -334,66 +413,101 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
     if (ix0 > ix1 || iy0 > iy1) return;
 
     // Aristas orientadas en sentido positivo: dentro si las tres son >= 0.
-    double d0x = -(cy - by), d0y = cx - bx;
-    double d1x = -(ay - cy), d1y = ax - cx;
-    double d2x = -(by - ay), d2y = bx - ax;
-    double u0 = 0.5 * (fabs(d0x) + fabs(d0y));
-    double u1 = 0.5 * (fabs(d1x) + fabs(d1y));
-    double u2 = 0.5 * (fabs(d2x) + fabs(d2y));
+    Gouraud g;
+    g.d0x = -(cy - by); g.d0y = cx - bx;
+    g.d1x = -(ay - cy); g.d1y = ax - cx;
+    g.d2x = -(by - ay); g.d2y = bx - ax;
+    g.u0 = 0.5 * (fabs(g.d0x) + fabs(g.d0y));
+    g.u1 = 0.5 * (fabs(g.d1x) + fabs(g.d1y));
+    g.u2 = 0.5 * (fabs(g.d2x) + fabs(g.d2y));
+    g.inv_area = 1.0 / area;
+    // Muestras por píxel: las del lienzo y, si el triángulo es grande, más.
+    g.n = m->muestras;
+    if (area >= 16.0 && g.n < 2) g.n = 2;
+    if (area >= 256.0 && g.n < 4) g.n = 4;
+    g.paso_m = 1.0 / g.n;
+    g.ca = ca; g.cb = cb; g.cc = cc;
     double px = ix0 + 0.5, py = iy0 + 0.5;
     double f0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
     double f1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
     double f2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-    double inv_area = 1.0 / area;
-    // Muestras por píxel: las del lienzo y, si el triángulo es grande, más.
-    int n = m->muestras;
-    if (area >= 16.0 && n < 2) n = 2;
-    if (area >= 256.0 && n < 4) n = 4;
-    double paso_m = 1.0 / n;
     double comp[SOMBRA_MAX_COMP];
     float rgb[3];
-    for (int y = iy0; y <= iy1; y++) {
-        double r0 = f0, r1 = f1, r2 = f2;
-        for (int x = ix0; x <= ix1; x++) {
-            if (r0 >= -u0 && r1 >= -u1 && r2 >= -u2) {
-                float cob;
-                if (r0 >= u0 && r1 >= u1 && r2 >= u2) {
-                    cob = 1.0f;
-                } else if (n == 1) {
-                    cob = (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) ? 1.0f : 0.0f;
-                } else {
-                    int dentro = 0;
-                    for (int sy = 0; sy < n; sy++) {
-                        double oy = (sy + 0.5) * paso_m - 0.5;
-                        double e0 = r0 + oy * d0y, e1 = r1 + oy * d1y, e2 = r2 + oy * d2y;
-                        for (int sx = 0; sx < n; sx++) {
-                            double ox = (sx + 0.5) * paso_m - 0.5;
-                            if (e0 + ox * d0x > 0.0 && e1 + ox * d1x > 0.0 &&
-                                e2 + ox * d2x > 0.0) dentro++;
-                        }
-                    }
-                    cob = (float)dentro / (float)(n * n);
-                }
-                if (cob > 0.0f) {
-                    double l0 = r0 * inv_area, l1 = r1 * inv_area, l2 = r2 * inv_area;
-                    if (l0 < 0.0) l0 = 0.0;
-                    if (l1 < 0.0) l1 = 0.0;
-                    if (l2 < 0.0) l2 = 0.0;
+
+    // Cajas diminutas (la mayoría de una malla densa): píxel a píxel. La
+    // máscara no compensaría su clasificación.
+    if ((long long)(ix1 - ix0 + 1) * (iy1 - iy0 + 1) < 64) {
+        for (int y = iy0; y <= iy1; y++) {
+            double r0 = f0, r1 = f1, r2 = f2;
+            for (int x = ix0; x <= ix1; x++) {
+                malla_pixel(m, &g, x, y, r0, r1, r2, comp, rgb);
+                r0 += g.d0x; r1 += g.d1x; r2 += g.d2x;
+            }
+            f0 += g.d0y; f1 += g.d1y; f2 += g.d2y;
+        }
+        return;
+    }
+
+    for (int y = iy0; y <= iy1; y += BLOQUE) {
+        int y1 = y + BLOQUE - 1;
+        if (y1 > iy1) y1 = iy1;
+        int alto = y1 - y + 1;
+        for (int x = ix0; x <= ix1; x += BLOQUE) {
+            int x1 = x + BLOQUE - 1;
+            if (x1 > ix1) x1 = ix1;
+            int ancho = x1 - x + 1;
+            // Extremos de las tres funciones en el bloque: son afines, así que
+            // el mínimo y el máximo caen en las esquinas.
+            double ox = (double)(x - ix0), oy = (double)(y - iy0);
+            double r0 = f0 + ox * g.d0x + oy * g.d0y;
+            double r1 = f1 + ox * g.d1x + oy * g.d1y;
+            double r2 = f2 + ox * g.d2x + oy * g.d2y;
+            double ex0 = (ancho - 1) * g.d0x, ey0 = (alto - 1) * g.d0y;
+            double ex1 = (ancho - 1) * g.d1x, ey1 = (alto - 1) * g.d1y;
+            double ex2 = (ancho - 1) * g.d2x, ey2 = (alto - 1) * g.d2y;
+            double min0 = r0 + fmin(0.0, ex0) + fmin(0.0, ey0);
+            double max0 = r0 + fmax(0.0, ex0) + fmax(0.0, ey0);
+            double min1 = r1 + fmin(0.0, ex1) + fmin(0.0, ey1);
+            double max1 = r1 + fmax(0.0, ex1) + fmax(0.0, ey1);
+            double min2 = r2 + fmin(0.0, ex2) + fmin(0.0, ey2);
+            double max2 = r2 + fmax(0.0, ex2) + fmax(0.0, ey2);
+            if (max0 < -g.u0 || max1 < -g.u1 || max2 < -g.u2) continue;  // no lo toca
+            if (min0 >= g.u0 && min1 >= g.u1 && min2 >= g.u2) {
+                // Bloque cubierto entero: cobertura 1 y color por incrementos.
+                double rr0 = r0, rr1 = r1, rr2 = r2;
+                for (int j = 0; j < alto; j++) {
+                    double l0 = rr0 * g.inv_area;
+                    double l1 = rr1 * g.inv_area;
+                    double l2 = rr2 * g.inv_area;
                     double suma = l0 + l1 + l2;
-                    if (suma > 0.0) {
-                        l0 /= suma; l1 /= suma; l2 /= suma;
-                    } else {
-                        l0 = l1 = l2 = 1.0 / 3.0;
-                    }
-                    for (int k = 0; k < ncomp; k++)
+                    double isuma = suma > 0.0 ? 1.0 / suma : 1.0;
+                    l0 *= isuma; l1 *= isuma; l2 *= isuma;
+                    double dc[SOMBRA_MAX_COMP];
+                    for (int k = 0; k < ncomp; k++) {
                         comp[k] = l0 * ca[k] + l1 * cb[k] + l2 * cc[k];
-                    aplicar_color(def, comp, rgb);
-                    malla_frag(m, x, y, cob, rgb);
+                        dc[k] = (g.d0x * ca[k] + g.d1x * cb[k] + g.d2x * cc[k]) *
+                                g.inv_area * isuma;
+                    }
+                    for (int i = 0; i < ancho; i++) {
+                        aplicar_color(def, comp, rgb);
+                        malla_frag(m, x + i, y + j, 1.0f, rgb);
+                        for (int k = 0; k < ncomp; k++) comp[k] += dc[k];
+                    }
+                    rr0 += g.d0y; rr1 += g.d1y; rr2 += g.d2y;
+                }
+            } else {
+                // Bloque de borde: la prueba exacta, píxel a píxel.
+                for (int j = 0; j < alto; j++) {
+                    double rr0 = r0 + j * g.d0y;
+                    double rr1 = r1 + j * g.d1y;
+                    double rr2 = r2 + j * g.d2y;
+                    for (int i = 0; i < ancho; i++) {
+                        malla_pixel(m, &g, x + i, y + j, rr0, rr1, rr2, comp, rgb);
+                        rr0 += g.d0x; rr1 += g.d1x; rr2 += g.d2x;
+                    }
                 }
             }
-            r0 += d0x; r1 += d1x; r2 += d2x;
         }
-        f0 += d0y; f1 += d1y; f2 += d2y;
     }
 }
 
@@ -620,9 +734,11 @@ static AEstado pintar_tipo5(Malla *m, const SombraDef *def) {
     }
     LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
     int na = leer_fila(&lb, def, fila_a);
+    if (na > 0) malla_transforma(m, fila_a, na, paso);
     AEstado est = na >= 2 ? A_OK : A_ERR_FORMATO;
     while (est == A_OK) {
         int nb = leer_fila(&lb, def, fila_b);
+        if (nb > 0) malla_transforma(m, fila_b, nb, paso);
         int n = na < nb ? na : nb;
         for (int i = 0; i + 1 < n; i++) {
             const float *a0 = fila_a + (size_t)i * (size_t)paso;
@@ -656,34 +772,43 @@ static AEstado pintar_tipo4(Malla *m, const SombraDef *def) {
     if (ncomp < 1 || ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
     int paso = 2 + ncomp;
     size_t bytes = (size_t)paso * sizeof(float);
-    float base[SOMBRA_MAX_COMP + 2], ult[SOMBRA_MAX_COMP + 2];
-    float pen[SOMBRA_MAX_COMP + 2], nuevo[SOMBRA_MAX_COMP + 2];
+    float ult[3][SOMBRA_MAX_COMP + 2];   // último triángulo completo
+    float tri[3][SOMBRA_MAX_COMP + 2];   // triángulo en curso
+    float nuevo[SOMBRA_MAX_COMP + 2];
+    int hay = 0;       // hay un triángulo anterior con el que compartir
+    int en_curso = 0;  // vértices guardados del triángulo en curso (0 a 3)
     LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
-    int64_t n = 0;
     while (!lb.fin) {
         int flag = (int)lb_leer(&lb, def->bits_flag);
         if (!leer_vertice(&lb, def, nuevo)) break;
-        if (flag == 0 && n >= 3) n = 0;  // empieza otra figura
-        if (n == 0) memcpy(base, nuevo, bytes);
-        if (n >= 2) {
-            Punto p0, p1, p2;
-            const float *c0, *c1, *c2;
-            if (flag == 2) {
-                p0 = (Punto){pen[0], pen[1]};
-                p1 = (Punto){ult[0], ult[1]};
-                c0 = pen; c1 = ult;
-            } else {
-                p0 = (Punto){base[0], base[1]};
-                p1 = (Punto){ult[0], ult[1]};
-                c0 = base; c1 = ult;
-            }
-            p2 = (Punto){nuevo[0], nuevo[1]};
-            c2 = nuevo;
-            malla_triangulo(m, &p0, &p1, &p2, c0, c1, c2);
+        malla_transforma(m, nuevo, 1, paso);
+        if (flag < 0 || flag > 2) flag = 0;
+        if (en_curso > 0) {
+            memcpy(tri[en_curso], nuevo, bytes);
+            if (++en_curso < 3) continue;
+        } else if (flag == 1 && hay) {
+            // Continúa la última arista: los vértices 2.º y 3.º del triángulo
+            // anterior y el nuevo.
+            memcpy(tri[0], ult[1], bytes);
+            memcpy(tri[1], ult[2], bytes);
+            memcpy(tri[2], nuevo, bytes);
+        } else if (flag == 2 && hay) {
+            // Abanico en torno al primer vértice: el 1.º y el 3.º del anterior.
+            memcpy(tri[0], ult[0], bytes);
+            memcpy(tri[1], ult[2], bytes);
+            memcpy(tri[2], nuevo, bytes);
+        } else {
+            // Bandera 0 (o la primera): empieza un triángulo nuevo; los dos
+            // vértices siguientes lo completan sin mirar sus banderas.
+            memcpy(tri[0], nuevo, bytes);
+            en_curso = 1;
+            continue;
         }
-        memcpy(pen, ult, bytes);
-        memcpy(ult, nuevo, bytes);
-        n++;
+        malla_triangulo(m, (Punto){tri[0][0], tri[0][1]}, (Punto){tri[1][0], tri[1][1]},
+                        (Punto){tri[2][0], tri[2][1]}, tri[0] + 2, tri[1] + 2, tri[2] + 2);
+        memcpy(ult, tri, sizeof ult);
+        hay = 1;
+        en_curso = 0;
     }
     return A_OK;
 }
@@ -791,14 +916,12 @@ static AEstado pintar_parches(Malla *m, const SombraDef *def, int tensor) {
                         (size_t)compartidos * (size_t)paso * sizeof(float));
             }
         }
-        int completo = 1;
-        for (int i = compartidos; i < nvert; i++) {
-            if (!leer_vertice(&lb, def, ctrl + (size_t)i * (size_t)paso)) {
-                completo = 0;
-                break;
-            }
-        }
-        if (!completo) break;
+        int leidos = compartidos;
+        while (leidos < nvert && leer_vertice(&lb, def, ctrl + (size_t)leidos * (size_t)paso))
+            leidos++;
+        malla_transforma(m, ctrl + (size_t)compartidos * (size_t)paso,
+                         leidos - compartidos, paso);
+        if (leidos < nvert) break;
         parche_emitir(m, tensor, ctrl, nvert, ncomp);
         anterior_valido = 1;
     }
@@ -837,7 +960,7 @@ static AEstado pintar_def(LienzoSombra *l, const SombraDef *def, Matriz m, Rect 
     default: {
         if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
         Malla malla;
-        malla_iniciar(&malla, l, def, ix0, iy0, ix1, iy1);
+        malla_iniciar(&malla, l, def, m, ix0, iy0, ix1, iy1);
         AEstado est;
         if (def->tipo == SOMBRA_MALLA_RETICULA) est = pintar_tipo5(&malla, def);
         else if (def->tipo == SOMBRA_MALLA_LIBRE) est = pintar_tipo4(&malla, def);

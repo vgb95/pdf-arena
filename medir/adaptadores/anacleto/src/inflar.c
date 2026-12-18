@@ -17,10 +17,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+// NEON en ARM (obligatorio en aarch64); fuera de ARM no se compila nada de esto.
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define ANACLETO_NEON 1
+#endif
+
 // ------------------------------------------------------------------ adler32
 
 #define ADLER_BASE 65521u
 #define ADLER_NMAX 5552u
+
+#ifdef ANACLETO_NEON
+// Suma horizontal de los cuatro lanes de 32 bits.
+static inline uint32_t suma_u32x4(uint32x4_t v) {
+    return vgetq_lane_u32(v, 0) + vgetq_lane_u32(v, 1) + vgetq_lane_u32(v, 2) +
+           vgetq_lane_u32(v, 3);
+}
+#endif
 
 // Actualiza la suma de Adler con 'n' bytes.
 static uint32_t adler32_bloque(uint32_t adler, const uint8_t *p, size_t n) {
@@ -29,6 +43,40 @@ static uint32_t adler32_bloque(uint32_t adler, const uint8_t *p, size_t n) {
     while (n) {
         size_t m = n < ADLER_NMAX ? n : ADLER_NMAX;
         n -= m;
+#ifdef ANACLETO_NEON
+        {
+            // 16 bytes por vuelta con cuatro acumuladores de 32 bits:
+            // s1a/s1b suman los bytes, s2 acumula las 'a' parciales (para la
+            // 'b') y w acumula los pesos 16..1 de dentro de cada vuelta.
+            // Al final: a = a0 + Σbytes y
+            // b = b0 + 16·vueltas·a0 + 16·Σ(a_parcial - a0) + Σpeso·byte.
+            static const uint8_t pesos[16] = {16, 15, 14, 13, 12, 11, 10, 9,
+                                             8, 7, 6, 5, 4, 3, 2, 1};
+            const uint8x16_t vpesos = vld1q_u8(pesos);
+            uint32x4_t s1a = vdupq_n_u32(0), s1b = vdupq_n_u32(0);
+            uint32x4_t s2 = vdupq_n_u32(0), w = vdupq_n_u32(0);
+            size_t vueltas = m >> 4;
+            size_t k;
+            for (k = 0; k < vueltas; k++) {
+                uint8x16_t v = vld1q_u8(p + 16 * k);
+                s2 = vaddq_u32(s2, s1a);
+                s2 = vaddq_u32(s2, s1b);
+                w = vpadalq_u16(w, vmull_u8(vget_low_u8(v), vget_low_u8(vpesos)));
+                w = vpadalq_u16(w, vmull_u8(vget_high_u8(v), vget_high_u8(vpesos)));
+                s1a = vpadalq_u16(s1a, vmovl_u8(vget_low_u8(v)));
+                s1b = vpadalq_u16(s1b, vmovl_u8(vget_high_u8(v)));
+            }
+            if (vueltas) {
+                uint64_t bb = (uint64_t)b + 16u * (uint64_t)vueltas * a +
+                              16u * (uint64_t)suma_u32x4(s2) + suma_u32x4(w);
+                a += suma_u32x4(s1a) + suma_u32x4(s1b);
+                b = (uint32_t)(bb % ADLER_BASE);
+                a %= ADLER_BASE;
+                p += vueltas * 16;
+                m &= 15;
+            }
+        }
+#endif
         while (m >= 16) {
             a += p[0]; b += a; a += p[1]; b += a;
             a += p[2]; b += a; a += p[3]; b += a;
@@ -85,8 +133,31 @@ static inline void lector_init(Lector *l, const uint8_t *p, size_t n) {
     l->bit_base = 0;
 }
 
+// Carga 8 bytes como entero little-endian, el orden de los bits del stream.
+static inline uint64_t cargar64_le(const uint8_t *p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t w;
+    memcpy(&w, p, 8);
+    return w;
+#else
+    return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+#endif
+}
+
 // Carga bytes hasta tener al menos 'n' bits; 0 si no quedan más.
 static inline int lector_asegurar(Lector *l, int n) {
+    if (l->nbits >= n) return 1;
+    if (l->nbits <= 56 && (size_t)(l->fin - l->p) >= 8) {
+        // Camino rápido: 8 bytes de golpe. Solo caben (64 - nbits) / 8 bytes
+        // enteros; los bits que no caben se descartan y se releerán después
+        // (valen lo mismo que lo que se va a releer, así que el OR es exacto).
+        unsigned k = (unsigned)(64 - l->nbits) >> 3;
+        l->bits |= cargar64_le(l->p) << l->nbits;
+        l->p += k;
+        l->nbits += (int)(k * 8);
+        if (l->nbits >= n) return 1;
+    }
     while (l->nbits < n) {
         if (l->p >= l->fin) return 0;
         l->bits |= (uint64_t)(*l->p++) << l->nbits;
@@ -294,15 +365,35 @@ static inline void confirmar(Salida *s, size_t n) {
 
 // Copia una repetición LZ77: 'largo' bytes tomados de 'dist' posiciones atrás.
 // 'd' es el destino y ya tiene 'dist' bytes válidos delante (en el propio
-// buffer o en la ventana 'previa').
-static inline void copiar_match(Salida *s, uint8_t *d, unsigned dist, unsigned largo) {
-    if (s->anillo || dist <= s->pos) {
+// buffer o en la ventana 'previa'); 'pos' es la posición de 'd' en el tramo.
+static inline void copiar_match(Salida *s, uint8_t *d, unsigned dist, unsigned largo, uint64_t pos) {
+    if (s->anillo || dist <= pos) {
         // fuente contigua en el mismo buffer
         if (dist >= largo) {
             memcpy(d, d - dist, largo);
         } else if (dist == 1) {
             memset(d, d[-1], largo);
+        } else if (dist == 2 || dist == 4 || dist == 8) {
+            // duplicación geométrica: dist, 2·dist, 4·dist... sin escribir de más
+            unsigned hecho = dist;
+            memcpy(d, d - dist, hecho);
+            while (hecho < largo) {
+                unsigned m = hecho < largo - hecho ? hecho : largo - hecho;
+                memcpy(d + hecho, d, m);
+                hecho += m;
+            }
+        } else if (dist > 8) {
+            // de 8 en 8: dos accesos por vuelta (una carga y un almacén)
+            while (largo >= 8) {
+                uint64_t w;
+                memcpy(&w, d - dist, 8);
+                memcpy(d, &w, 8);
+                d += 8;
+                largo -= 8;
+            }
+            if (largo) memcpy(d, d - dist, largo);
         } else {
+            // dist 3, 5, 6 y 7
             unsigned hecho = 0;
             while (hecho < largo) {
                 unsigned m = largo - hecho;
@@ -317,7 +408,7 @@ static inline void copiar_match(Salida *s, uint8_t *d, unsigned dist, unsigned l
     {
         unsigned i;
         for (i = 0; i < largo; i++) {
-            int64_t f = (int64_t)s->pos + (int64_t)i - (int64_t)dist;
+            int64_t f = (int64_t)pos + (int64_t)i - (int64_t)dist;
             if (f < 0) d[i] = s->previa[32768 + f];
             else d[i] = d[(ptrdiff_t)i - (ptrdiff_t)dist];
         }
@@ -327,7 +418,7 @@ static inline void copiar_match(Salida *s, uint8_t *d, unsigned dist, unsigned l
 // ------------------------------------------------------------------ decodificador
 
 typedef struct {
-    uint32_t pos;    // posición del byte de salida afectado
+    uint64_t pos;    // posición del byte de salida afectado (un tramo puede pasar de 4 GB)
     uint16_t dist;
     uint16_t largo;
 } Marcador;
@@ -457,53 +548,106 @@ static int bloque_almacenado(Decod *d, Lector *l) {
     return emitir(l, &d->s, (size_t)len);
 }
 
+// Estado de la salida durante un bloque: copia local de Salida para no tocar
+// memoria en cada símbolo (pos, hueco y anillo viven en registros). Se vuelca
+// al terminar el bloque.
+typedef struct {
+    Salida *s;
+    uint8_t *out;   // siguiente byte libre
+    uint8_t *fin;   // fin del hueco contiguo
+    uint64_t pos;   // bytes producidos en el tramo
+} Emisor;
+
+static inline void emisor_inicia(Emisor *e, Salida *s) {
+    e->s = s;
+    e->pos = s->pos;
+    if (s->anillo) {
+        e->out = s->anillo + 32768 + s->anillo_usado;
+        e->fin = s->anillo + 32768 + s->anillo_cap;
+    } else {
+        e->out = s->dst + s->base + s->pos;
+        e->fin = s->dst + s->limite;
+    }
+}
+
+static inline void emisor_vuelca(Emisor *e) {
+    e->s->pos = e->pos;
+    if (e->s->anillo) e->s->anillo_usado = (size_t)(e->out - (e->s->anillo + 32768));
+}
+
+// Reserva 'n' bytes contiguos; NULL si no caben.
+static inline uint8_t *emisor_reserva(Emisor *e, size_t n) {
+    Salida *s = e->s;
+    if (s->anillo) {
+        if (n > s->anillo_cap || n > s->limite - e->pos) return NULL;
+        if (n > (size_t)(e->fin - e->out)) {
+            // conservar los últimos 32 KB delante del área de trabajo
+            memmove(s->anillo, e->out - 32768, 32768);
+            e->out = s->anillo + 32768;
+        }
+        return e->out;
+    }
+    if (n > (size_t)(e->fin - e->out)) return NULL;
+    return e->out;
+}
+
+static inline void emisor_confirma(Emisor *e, size_t n) {
+    e->out += n;
+    e->pos += n;
+}
+
 // Símbolos de un bloque (literales y repeticiones) hasta el fin de bloque.
 static int bloque_datos(Decod *d, Lector *l) {
     Salida *s = &d->s;
+    Emisor e;
+    int r = 0;
+    emisor_inicia(&e, s);
     for (;;) {
         int sim;
-        if (huff_simbolo(&d->lit, l, &sim)) return -1;
+        if (huff_simbolo(&d->lit, l, &sim)) { r = -1; break; }
         if (sim < 256) {
-            uint8_t *p = reservar(s, 1);
-            if (!p) return -1;
+            uint8_t *p = emisor_reserva(&e, 1);
+            if (!p) { r = -1; break; }
             *p = (uint8_t)sim;
-            confirmar(s, 1);
+            emisor_confirma(&e, 1);
         } else if (sim == 256) {
-            return 0;
+            break;
         } else {
             unsigned largo, dist;
             int ex, ds, v;
             uint8_t *p;
-            if (sim > 285) return -1;
+            if (sim > 285) { r = -1; break; }
             largo = LARGO_BASE[sim - 257];
             ex = LARGO_EXTRA[sim - 257];
             if (ex) {
                 v = leer_bits(l, ex);
-                if (v < 0) return -1;
+                if (v < 0) { r = -1; break; }
                 largo += (unsigned)v;
             }
-            if (huff_simbolo(&d->dist, l, &ds)) return -1;
-            if (ds > 29) return -1;
+            if (huff_simbolo(&d->dist, l, &ds)) { r = -1; break; }
+            if (ds > 29) { r = -1; break; }
             dist = DIST_BASE[ds];
             ex = DIST_EXTRA[ds];
             if (ex) {
                 v = leer_bits(l, ex);
-                if (v < 0) return -1;
+                if (v < 0) { r = -1; break; }
                 dist += (unsigned)v;
             }
-            if ((uint64_t)dist > s->pos + (s->ventana ? 32768u : 0u)) return -1;
-            p = reservar(s, largo);
-            if (!p) return -1;
-            if (d->marcas && (uint64_t)dist > s->pos) {
+            if ((uint64_t)dist > e.pos + (s->ventana ? 32768u : 0u)) { r = -1; break; }
+            p = emisor_reserva(&e, largo);
+            if (!p) { r = -1; break; }
+            if (d->marcas && (uint64_t)dist > e.pos) {
                 if (d->nmarcas < d->capmarcas)
-                    d->marcas[d->nmarcas++] = (Marcador){(uint32_t)s->pos, (uint16_t)dist, (uint16_t)largo};
+                    d->marcas[d->nmarcas++] = (Marcador){e.pos, (uint16_t)dist, (uint16_t)largo};
                 else
                     d->marcas_llenas = 1;
             }
-            copiar_match(s, p, dist, largo);
-            confirmar(s, largo);
+            copiar_match(s, p, dist, largo, e.pos);
+            emisor_confirma(&e, largo);
         }
     }
+    emisor_vuelca(&e);
+    return r;
 }
 
 // Decodifica bloques desde la posición actual.
@@ -952,3 +1096,18 @@ salir:
     if (r < 0) return inflar(src, n, dst, cap, crudo);
     return r;
 }
+
+#ifdef ANACLETO_PRUEBAS
+// Solo para las pruebas: copia una repetición LZ77 con el camino rápido del
+// inflador. 'd' ya tiene 'dist' bytes válidos delante; 'pos' es la posición de
+// 'd' dentro del tramo y 'previa' la ventana de 32 KB (solo se usa si la copia
+// cruza el inicio del tramo).
+void anacleto_copiar(uint8_t *d, unsigned dist, unsigned largo, uint64_t pos, const uint8_t *previa) {
+    Salida s;
+    memset(&s, 0, sizeof s);
+    s.pos = pos;
+    s.previa = previa;
+    s.ventana = previa != NULL;
+    copiar_match(&s, d, dist, largo, pos);
+}
+#endif

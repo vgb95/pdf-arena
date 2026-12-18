@@ -9,11 +9,16 @@
 // - Pool perezoso: los trabajadores nacen en la primera tarea, no en
 //   pool_nuevo, y se reutilizan en todas las siguientes.
 // - Cola sin cerrojos: un índice atómico que cada trabajador reserva con
-//   fetch-add; las bandas caras no bloquean a nadie.
+//   fetch-add, de uno en uno o por lotes cuando hay muchos elementos; las
+//   bandas caras no bloquean a nadie. El índice va solo en su línea de caché
+//   para que el fetch-add no falsee con el cerrojo ni con la barrera.
 // - Barrera de fin de tarea: mutex, dos condiciones y una generación (macOS no
 //   tiene pthread_barrier).
 // - Al crear los hilos, el que llama espera a que todos estén esperando tarea
 //   antes de repartir la primera: si no, uno podría perder el aviso.
+// - Anidamiento seguro: pool_paralelo desde dentro de una tarea se ejecuta en
+//   serie en ese hilo; si no, usaría la barrera del mismo pool (y se esperaría
+//   a sí mismo) y cambiaría la ranura del acumulador del trabajador.
 #if defined(__APPLE__)
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
@@ -30,6 +35,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -70,10 +76,17 @@ int hilos_nucleos_entorno(int pedidos) {
 
 // ---------------------------------------------------------------------- pool
 
+// Línea de caché de las arquitecturas que se usan (64 bytes).
+#define LINEA_CACHE 64
+
+// Tope de elementos que se reservan de una vez y reservas por hilo a partir de
+// las cuales conviene un lote mayor.
+#define LOTE_MAX 8
+#define LOTES_POR_HILO 8
+
 struct Pool {
-    int nucleos;             // hilos por tarea, incluido el que llama
-    int trabajadores;        // hilos creados (nucleos - 1) tras el primer uso
-    pthread_t *hilos;
+    // Cerrojo y barrera de fin de tarea: los tocan todos los hilos al empezar
+    // y al acabar cada tarea.
     pthread_mutex_t cerrojo;
     pthread_cond_t aviso;    // despierta a los trabajadores al empezar tarea
     pthread_cond_t fin;      // avisa de cada trabajador que acaba
@@ -81,26 +94,65 @@ struct Pool {
     int terminados;
     int listos;
     int cerrado;
-    AtomicoLargo siguiente;  // próximo elemento de la tarea en curso
-    AtomicoLargo reparto;    // identidades de los trabajadores
+    int nucleos;             // hilos por tarea, incluido el que llama
+    int trabajadores;        // hilos creados (nucleos - 1) tras el primer uso
+    pthread_t *hilos;
     void (*tarea)(void *, int, int);
     void *ctx;
     int n;
+    AtomicoLargo reparto;    // identidades de los trabajadores
+
+    // Próximo elemento de la tarea en curso: todos los hilos lo incrementan
+    // con fetch-add, así que va solo en su línea de caché.
+    _Alignas(LINEA_CACHE) AtomicoLargo siguiente;
 };
 
-static _Thread_local int hilo_actual;
+static _Thread_local int hilo_actual;  // ranura del hilo en la tarea (0: el que llama)
+static _Thread_local int en_tarea;     // elementos de una tarea en ejecución en este hilo
+
+// calloc con la base alineada a una línea de caché: lo necesitan el campo
+// atómico del pool y las ranuras del acumulador. free() la libera.
+static void *reserva_alineada(size_t n, size_t tam) {
+    if (n == 0 || tam == 0) {
+        n = 1;
+        tam = 1;
+    }
+    if (n > (size_t)-1 / tam) return NULL;  // como calloc: el producto no cabe
+    void *mem = NULL;
+    if (posix_memalign(&mem, LINEA_CACHE, n * tam) != 0) return NULL;
+    memset(mem, 0, n * tam);
+    return mem;
+}
 
 int pool_hilo(void) {
     return hilo_actual;
 }
 
-// Reparte los elementos de la tarea en curso hasta agotarlos.
+// Elementos que se reservan de una vez: 1, 4 u 8. Desde aquí no se sabe el
+// coste de cada elemento; con muchos elementos por hilo el fetch-add de cada
+// uno pesa más que el trabajo y el desequilibrio del final queda acotado por
+// LOTE_MAX.
+static int lote_para(const Pool *p, int n) {
+    int hilos = p->nucleos > 0 ? p->nucleos : 1;
+    long lote = (long)n / ((long)hilos * LOTES_POR_HILO);
+    if (lote >= LOTE_MAX) return LOTE_MAX;
+    if (lote >= 4) return 4;
+    return 1;
+}
+
+// Reparte los elementos de la tarea en curso hasta agotarlos, reservando lotes
+// contiguos para no hacer un fetch-add por elemento.
 static void ejecutar(Pool *p, void (*f)(void *, int, int), void *ctx, int n) {
+    int lote = lote_para(p, n);
+    en_tarea++;
     for (;;) {
-        long i = atomico_largo_siguiente(&p->siguiente);
+        long i = atomico_largo_suma(&p->siguiente, lote);
         if (i >= n) break;
-        f(ctx, (int)i, n);
+        long fin = i + lote;
+        if (fin > n) fin = n;
+        for (long k = i; k < fin; k++) f(ctx, (int)k, n);
     }
+    en_tarea--;
 }
 
 // Cuerpo de cada trabajador: espera una generación nueva, reparte elementos y
@@ -156,7 +208,7 @@ static void asegura_trabajadores(Pool *p) {
 }
 
 Pool *pool_nuevo(int n) {
-    Pool *p = a_calloc(1, sizeof *p);
+    Pool *p = reserva_alineada(1, sizeof *p);
     if (!p) return NULL;
     if (pthread_mutex_init(&p->cerrojo, NULL) != 0) {
         free(p);
@@ -185,7 +237,14 @@ int pool_nucleos(const Pool *p) {
 
 void pool_paralelo(Pool *p, void (*f)(void *ctx, int i, int n), void *ctx, int n) {
     if (!f || n <= 0) return;
-    hilo_actual = 0;
+    // Anidada dentro de una tarea: en serie. Desde un trabajador (hilo_actual
+    // != 0) usaría la barrera del mismo pool y se esperaría a sí mismo; desde
+    // el que llama (ranura 0) también rompería la barrera. Además, cambiar
+    // hilo_actual corrompería la ranura del acumulador de ese hilo.
+    if (hilo_actual != 0 || en_tarea > 0) {
+        for (int i = 0; i < n; i++) f(ctx, i, n);
+        return;
+    }
     if (!p) {
         for (int i = 0; i < n; i++) f(ctx, i, n);
         return;
@@ -233,8 +292,8 @@ void pool_libre(Pool *p) {
 
 // ----------------------------------------------------------------- acumulador
 
-// Dobles entre ranuras: 16 * 8 = 128 bytes, más que una línea de caché, para
-// que dos hilos nunca escriban en la misma.
+// Dobles entre ranuras: 16 * 8 = 128 bytes, dos líneas de caché, para que dos
+// hilos nunca escriban en la misma (la base también va alineada).
 #define ACUMULADOR_PASO 16
 
 struct Acumulador {
@@ -246,7 +305,7 @@ Acumulador *acumulador_nuevo(int hilos) {
     if (hilos < 1) hilos = 1;
     Acumulador *a = a_calloc(1, sizeof *a);
     if (!a) return NULL;
-    a->valores = a_calloc((size_t)hilos * ACUMULADOR_PASO, sizeof *a->valores);
+    a->valores = reserva_alineada((size_t)hilos * ACUMULADOR_PASO, sizeof *a->valores);
     if (!a->valores) {
         free(a);
         return NULL;
@@ -255,11 +314,16 @@ Acumulador *acumulador_nuevo(int hilos) {
     return a;
 }
 
-void acumulador_suma(Acumulador *a, int hilo, double v) {
-    if (!a) return;
+double *acumulador_ranura(Acumulador *a, int hilo) {
+    if (!a) return NULL;
     if (hilo < 0) hilo = 0;
     if (hilo >= a->hilos) hilo = a->hilos - 1;
-    a->valores[(size_t)hilo * ACUMULADOR_PASO] += v;
+    return &a->valores[(size_t)hilo * ACUMULADOR_PASO];
+}
+
+void acumulador_suma(Acumulador *a, int hilo, double v) {
+    double *ranura = acumulador_ranura(a, hilo);
+    if (ranura) *ranura += v;
 }
 
 double acumulador_total(const Acumulador *a) {

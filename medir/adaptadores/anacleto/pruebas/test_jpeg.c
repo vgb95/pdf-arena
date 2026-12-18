@@ -1,9 +1,13 @@
 // Pruebas del decodificador JPEG de Anacleto.
 //
 // No dependen de herramientas externas: el propio test construye JPEGs
-// válidos en memoria (bloques 8x8 constantes y algún coeficiente AC conocido)
+// válidos en memoria (bloques 8x8 constantes y coeficientes AC conocidos)
 // para cubrir cabecera, Huffman, predicción DC, reinicios, submuestreo de
 // croma, progresivo, RGB directo, CMYK/YCCK y el API de filas.
+//
+// Con ANACLETO_PRUEBAS (lo que define ejecutar.sh) se compara además la ruta
+// NEON del decodificador con la escalar, byte a byte, y se contrastan bloques
+// aleatorios de IDCT.
 
 #include "jpeg.h"
 
@@ -72,6 +76,19 @@ static void bits_rellena(BitEsc *e) {
     while (e->nbits) bits_escribe(e, 1, 1);  // relleno de 1s
 }
 
+// Escribe un AC no nulo con la tabla del test: símbolo (0,s) en s+1 bits (s
+// unos y un 0) y después el valor. Solo hasta categoría 6, lo que da la tabla.
+static void bits_ac(BitEsc *e, int v) {
+    int s = categoria(v);
+    if (s == 0) return;
+    if (s > 6) {
+        v = v < 0 ? -63 : 63;
+        s = 6;
+    }
+    bits_escribe(e, (1 << (s + 1)) - 2, s + 1);
+    bits_escribe(e, bits_valor(v, s), s);
+}
+
 // ------------------------------------------------------------------ caso de prueba
 
 typedef struct {
@@ -82,9 +99,10 @@ typedef struct {
     int progresivo;
     int dri;
     int adobe;         // -1 sin APP14; si no, transformación de Adobe
-    int ac_comp;       // componente con un AC no nulo (-1 ninguno)
+    int ac_comp;       // componente con AC no nulos (-1 ninguno)
     int ac_bloque;     // índice de bloque dentro del componente
-    int ac_valor;      // valor del AC en la posición espectral 1
+    int ac_n;          // AC en las posiciones espectrales 1..ac_n (racha 0)
+    int ac_val[8];     // valor de cada uno
 } Caso;
 
 static Caso caso_nuevo(int ancho, int alto, int ncomp) {
@@ -153,7 +171,9 @@ static int bits_valor(int v, int s) {
 
 // Tablas Huffman del test:
 //   DC: 12 símbolos (categorías 0..11) de longitud 4 -> código = categoría.
-//   AC: EOB longitud 1 (código 0), (0,1) longitud 2 (10) y (0,6) longitud 3 (110).
+//   AC: un símbolo por longitud: EOB (1), (0,1) (2), ..., (0,6) (7). Así el
+//   código de (0,s) es s unos y un 0, y cualquier AC de hasta categoría 6 se
+//   escribe sin rachas.
 static void escribe_cabecera(Buf *b, const Caso *c) {
     int i,k;
     pone_byte(b, 0xFF);
@@ -187,12 +207,10 @@ static void escribe_cabecera(Buf *b, const Caso *c) {
 
     pone_byte(b, 0xFF);
     pone_byte(b, 0xC4);  // DHT AC
-    pone_be16(b, 2 + 1 + 16 + 3);
+    pone_be16(b, 2 + 1 + 16 + 7);
     pone_byte(b, 0x10);
-    for (i = 0; i < 16; i++) pone_byte(b, i < 3 ? 1 : 0);
-    pone_byte(b, 0x00);
-    pone_byte(b, 0x01);
-    pone_byte(b, 0x06);
+    for (i = 0; i < 16; i++) pone_byte(b, i < 7 ? 1 : 0);
+    for (i = 0; i < 7; i++) pone_byte(b, i);
 
     if (c->dri > 0) {
         pone_byte(b, 0xFF);
@@ -235,7 +253,7 @@ static void entropia_dc(Buf *b, const Caso *c, int con_ac) {
     int pred[4];
     int mcu_x = mcu_x_de(c), mcu_y = mcu_y_de(c);
     int mcu = 0;
-    int my, mx, i, by, bx;
+    int my, mx, i, by, bx, a;
 
     e.b = b;
     e.acc = 0;
@@ -264,8 +282,8 @@ static void entropia_dc(Buf *b, const Caso *c, int con_ac) {
                         if (s) bits_escribe(&e, bits_valor(diff, s), s);
                         if (con_ac) {
                             if (i == c->ac_comp && bloque == c->ac_bloque) {
-                                bits_escribe(&e, 6, 3);  // símbolo (0,6)
-                                bits_escribe(&e, bits_valor(c->ac_valor, 6), 6);
+                                for (a = 0; a < c->ac_n && a < 8; a++)
+                                    bits_ac(&e, c->ac_val[a]);
                             }
                             bits_escribe(&e, 0, 1);  // EOB
                         }
@@ -463,6 +481,32 @@ static void prueba_submuestreo(void) {
     }
 }
 
+static void prueba_submuestreo_impar(void) {
+    uint8_t datos[CAP_MAX];
+    Caso c = caso_nuevo(21, 13, 3);
+    Salida s;
+    int r, g, b;
+    size_t n;
+
+    // 4:2:0 con dimensiones impares: los MCU del borde se acolchan y el
+    // submuestreo de croma tiene que sujetarse a la fila y columna límite.
+    c.h[0] = 2;
+    c.v[0] = 2;
+    c.valor[0] = 130;
+    c.valor[1] = 80;
+    c.valor[2] = 180;
+    n = construye_jpeg(datos, CAP_MAX, &c);
+    COMPRUEBA(n < CAP_MAX, "no cabe");
+    COMPRUEBA(decodifica(datos, n, &s) == 0, "4:2:0 impar no decodifica");
+    if (s.rgb) {
+        COMPRUEBA(s.ancho == 21 && s.alto == 13, "tamaño 4:2:0 impar %dx%d", s.ancho,
+                  s.alto);
+        ycbcr_a_rgb(130, 80, 180, &r, &g, &b);
+        comprueba_color_uniforme(&s, r, g, b, 2);
+        free(s.rgb);
+    }
+}
+
 static void prueba_reinicios(void) {
     uint8_t datos[CAP_MAX];
     Caso c = caso_nuevo(32, 16, 3);
@@ -621,7 +665,8 @@ static void prueba_ac(void) {
     c.valor[0] = 90;
     c.ac_comp = 0;
     c.ac_bloque = 1;
-    c.ac_valor = 40;
+    c.ac_n = 1;
+    c.ac_val[0] = 40;
     n = construye_jpeg(datos, CAP_MAX, &c);
     COMPRUEBA(decodifica(datos, n, &s) == 0, "AC no decodifica");
     if (s.rgb) {
@@ -739,11 +784,105 @@ static void prueba_truncado(void) {
     }
 }
 
+// ------------------------------------------------------------------ NEON
+
+#ifdef ANACLETO_PRUEBAS
+
+// Decodifica la misma imagen por la ruta escalar y por la NEON y exige el
+// mismo resultado byte a byte.
+static void compara_neon(int ancho, int alto, int comps, int h0, int v0,
+                         int progresivo, int ac_comp) {
+    uint8_t datos[CAP_MAX];
+    Caso c = caso_nuevo(ancho, alto, comps);
+    Salida se, sn;
+    size_t n;
+
+    c.h[0] = h0;
+    c.v[0] = v0;
+    c.valor[0] = 120;
+    c.valor[1] = 90;
+    c.valor[2] = 170;
+    c.valor[3] = 210;
+    c.progresivo = progresivo;
+    if (ac_comp >= 0) {
+        c.ac_comp = ac_comp;
+        // El bloque 1 solo existe si la componente tiene más de uno.
+        c.ac_bloque = bloques_x_de(&c, ac_comp) * bloques_y_de(&c, ac_comp) > 1 ? 1 : 0;
+        c.ac_n = 3;
+        c.ac_val[0] = 40;
+        c.ac_val[1] = -3;
+        c.ac_val[2] = 1;
+    }
+    n = construye_jpeg(datos, CAP_MAX, &c);
+    COMPRUEBA(n < CAP_MAX, "%dx%d: no cabe", ancho, alto);
+
+    jpeg_ruta_neon(0);
+    COMPRUEBA(decodifica(datos, n, &se) == 0, "%dx%d: ruta escalar", ancho, alto);
+    jpeg_ruta_neon(1);
+    COMPRUEBA(decodifica(datos, n, &sn) == 0, "%dx%d: ruta NEON", ancho, alto);
+
+    if (se.rgb && sn.rgb) {
+        COMPRUEBA(se.ancho == sn.ancho && se.alto == sn.alto, "%dx%d: tamaño", ancho,
+                  alto);
+        COMPRUEBA(memcmp(se.rgb, sn.rgb, (size_t)se.ancho * (size_t)se.alto * 3) == 0,
+                  "%dx%d: NEON distinto de escalar", ancho, alto);
+    }
+    free(se.rgb);
+    free(sn.rgb);
+}
+
+static void prueba_neon_escalar(void) {
+    compara_neon(16, 16, 3, 1, 1, 0, 0);  // 4:4:4
+    compara_neon(16, 16, 3, 2, 2, 0, 0);  // 4:2:0
+    compara_neon(21, 13, 3, 2, 2, 0, 1);  // 4:2:0 impar, AC en el croma
+    compara_neon(23, 17, 3, 2, 2, 0, 0);  // 4:2:0 impar, AC en la luminancia
+    compara_neon(16, 8, 3, 2, 1, 0, 1);   // 4:2:2
+    compara_neon(15, 9, 1, 1, 1, 0, 0);   // gris
+    compara_neon(16, 16, 3, 1, 1, 1, 0);  // progresivo
+    compara_neon(8, 8, 4, 1, 1, 0, 0);    // CMYK
+}
+
+// Bloques aleatorios con cuantización aleatoria: la IDCT NEON tiene que dar
+// exactamente lo mismo que la escalar, atajo de solo DC incluido.
+static void prueba_idct_neon(void) {
+    int16_t coef[64];
+    uint16_t cuant[64];
+    uint8_t escalar[64], neon[64];
+    uint32_t azar = 12345;
+    int caso, i;
+
+    for (caso = 0; caso < 200; caso++) {
+        for (i = 0; i < 64; i++) {
+            azar = azar * 1664525u + 1013904223u;
+            coef[i] = (int16_t)((int)(azar >> 16) - 32768);
+            azar = azar * 1664525u + 1013904223u;
+            cuant[i] = (uint16_t)(1u + ((azar >> 16) % 255u));
+        }
+        // De vez en cuando, solo DC: así se cubre también el atajo.
+        if (caso % 10 == 0)
+            for (i = 1; i < 64; i++) coef[i] = 0;
+
+        jpeg_ruta_neon(0);
+        jpeg_prueba_idct(coef, cuant, escalar, 8);
+        jpeg_ruta_neon(1);
+        jpeg_prueba_idct(coef, cuant, neon, 8);
+        if (memcmp(escalar, neon, sizeof escalar) != 0) {
+            COMPRUEBA(0, "IDCT NEON distinta de escalar (caso %d)", caso);
+            break;
+        }
+    }
+    COMPRUEBA(caso == 200, "IDCT: solo %d casos comparados", caso);
+    jpeg_ruta_neon(1);
+}
+
+#endif  // ANACLETO_PRUEBAS
+
 int main(void) {
     prueba_basura();
     prueba_gris();
     prueba_ycbcr444();
     prueba_submuestreo();
+    prueba_submuestreo_impar();
     prueba_reinicios();
     prueba_progresivo();
     prueba_rgb_directo();
@@ -753,6 +892,10 @@ int main(void) {
     prueba_filas();
     prueba_consumir();
     prueba_truncado();
+#ifdef ANACLETO_PRUEBAS
+    prueba_neon_escalar();
+    prueba_idct_neon();
+#endif
 
     // TODO(CI): cuando jpeg_real esté relleno, abrirlo aquí y comparar contra
     // una referencia conocida.

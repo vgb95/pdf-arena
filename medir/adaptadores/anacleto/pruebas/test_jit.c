@@ -3,7 +3,8 @@
 // Un main sin frameworks: devuelve 0 si todo pasa y 1 si algo falla.
 //
 // Cubre la aritmética y los operadores de pila (dup, exch, pop, copy, index y
-// roll), las comparaciones, if/ifelse, las funciones matemáticas, el paso de
+// roll, con j arriba y vueltas negativas), las comparaciones, if/ifelse (también
+// con la caché de registros llena), las funciones matemáticas, el paso de
 // Mandelbrot (un tramo repetido que debe compilarse como bucle) contra una
 // referencia en C con entradas deterministas y aleatorias de semilla fija,
 // programas aleatorios comparando el JIT con el intérprete, funciones inválidas
@@ -146,6 +147,14 @@ static void prueba_aritmetica(void) {
     una("{ 8 -1 bitshift }", 4.0);
     una("{ true }", 1.0);
     una("{ false }", 0.0);
+    // Cadenas que llenan la caché de registros: la operación se hace en su sitio.
+    una("{ 1 2 3 add add }", 6.0);
+    una("{ 1 2 3 4 5 add add add add }", 15.0);
+    una("{ 6 2 3 div div }", 9.0);
+    una("{ 7 2 5 sub sub }", 10.0);
+    una("{ 1 2 neg add }", -1.0);
+    una("{ 2 dup mul dup mul }", 16.0);
+    una("{ 2 dup mul neg }", -4.0);
 }
 
 // ------------------------------------------------------------------ comparaciones
@@ -177,6 +186,12 @@ static void prueba_pila(void) {
     varios("{ 1 2 3 3 1 roll }", 3, (const double[]){3, 1, 2});
     varios("{ 1 2 3 3 -1 roll }", 3, (const double[]){2, 3, 1});
     varios("{ 1 2 3 4 4 2 roll }", 4, (const double[]){3, 4, 1, 2});
+    // j arriba (n j roll), con ventana menor que la pila y j fuera de [0, n).
+    varios("{ 1 2 3 4 3 1 roll }", 4, (const double[]){1, 4, 2, 3});
+    varios("{ 1 2 3 4 4 -2 roll }", 4, (const double[]){3, 4, 1, 2});
+    varios("{ 1 2 3 3 0 roll }", 3, (const double[]){1, 2, 3});
+    varios("{ 1 2 3 3 3 roll }", 3, (const double[]){1, 2, 3});
+    varios("{ 1 2 3 3 5 roll }", 3, (const double[]){2, 3, 1});  // 5 % 3 = 2
 }
 
 // ------------------------------------------------------------------ if/ifelse
@@ -191,6 +206,49 @@ static void prueba_control(void) {
     con_entrada("{ 0 gt { 1 } { -1 } ifelse }", (const double[]){-3}, 1, -1.0);
     una("{ 1 { 2 { 10 } { 20 } ifelse } { 30 } ifelse }", 10.0);
     una("{ 0 { 2 { 10 } { 20 } ifelse } { 30 } ifelse }", 30.0);
+}
+
+// ------------------------------------------------------------------ if/ifelse con caché
+//
+// Ramas que empiezan o acaban con la caché de registros llena, anidamientos y
+// roll dentro de una rama. Se compara con el intérprete (que es la definición
+// del dibujo) y con el valor esperado.
+
+static void control(const char *programa, int nout, const double *esperado) {
+    size_t n = strlen(programa);
+    double a[8] = {0}, b[8] = {0};
+    int ra = jit_interpretar((const uint8_t *)programa, n, NULL, 0, a, nout);
+    int bien = ra == 0 && nout <= 8;
+    for (int i = 0; i < nout && bien; i++) bien = igual(a[i], esperado[i]);
+    EXIGIR(bien, programa);
+    if (!jit_disponible()) return;
+    JitFunc *f = jit_compilar((const uint8_t *)programa, n);
+    EXIGIR(f != NULL, programa);
+    if (!f) return;
+    int rb = jit_eval(f, NULL, 0, b, nout);
+    jit_libre(f);
+    EXIGIR(rb == 0, programa);
+    if (rb == 0)
+        for (int i = 0; i < nout; i++) EXIGIR(igual(a[i], b[i]), programa);
+}
+
+static void prueba_if_cache(void) {
+    // La rama empieza con dos valores en la caché y deja otro encima.
+    control("{ 10 20 1 { 3 add } if }", 2, (const double[]){10, 23});
+    control("{ 10 20 0 { 3 add } if }", 2, (const double[]){10, 20});
+    control("{ 10 20 1 { 2 mul 5 sub } { 7 add } ifelse }", 2, (const double[]){10, 35});
+    control("{ 10 20 0 { 2 mul 5 sub } { 7 add } ifelse }", 2, (const double[]){10, 27});
+    // La pila ya está cargada al entrar en el if.
+    control("{ 1 2 3 1 { 4 add } if }", 2, (const double[]){2, 7});
+    control("{ 1 2 3 0 { 4 add } if }", 3, (const double[]){1, 2, 3});
+    control("{ 1 2 3 1 { 5 6 add pop } if }", 3, (const double[]){1, 2, 3});
+    // Anidados.
+    control("{ 5 1 { 2 { 10 add } { 100 add } ifelse } if }", 1, (const double[]){15});
+    control("{ 5 0 { 2 { 10 add } { 100 add } ifelse } if }", 1, (const double[]){5});
+    control("{ 1 2 1 { 0 { 7 mul } { 9 mul } ifelse } { 3 add } ifelse }", 2, (const double[]){1, 18});
+    // roll dentro de una rama.
+    control("{ 1 2 3 4 1 { 3 1 roll } if }", 4, (const double[]){1, 4, 2, 3});
+    control("{ 1 2 3 4 0 { 3 1 roll } { 4 2 roll } ifelse }", 4, (const double[]){3, 4, 1, 2});
 }
 
 // ------------------------------------------------------------------ Mandelbrot
@@ -329,6 +387,39 @@ static const char *const UNARIAS[] = {"neg",   "abs",  "sqrt",  "sin",     "cos"
 static const char *const CONSTANTES[] = {"0", "1", "2", "-1", "0.5", "-0.25",
                                          "3", "45", "100", "-2.5", "0.125"};
 
+// Cuerpo de una rama de if/ifelse con efecto neto 0: así las dos ramas dejan la
+// misma profundidad y la sombra las puede mezclar.
+static void generar_cuerpo(Programa *p, uint32_t *estado, int pasos) {
+    int prof = 0;
+    for (int i = 0; i < pasos; i++) {
+        unsigned r = azar(estado) % 100;
+        if (prof >= 2 && r < 35) {
+            prog(p, BINARIAS[azar(estado) % (sizeof BINARIAS / sizeof *BINARIAS)]);
+            prog(p, " ");
+            prof--;
+        } else if (prof >= 1 && r < 60) {
+            prog(p, UNARIAS[azar(estado) % (sizeof UNARIAS / sizeof *UNARIAS)]);
+            prog(p, " ");
+        } else if (prof >= 1 && r < 70) {
+            prog(p, "dup ");
+            prof++;
+        } else if (prof >= 2 && r < 80) {
+            prog(p, "exch ");
+        } else if (prof >= 1 && r < 90) {
+            prog(p, "pop ");
+            prof--;
+        } else {
+            prog(p, CONSTANTES[azar(estado) % (sizeof CONSTANTES / sizeof *CONSTANTES)]);
+            prog(p, " ");
+            prof++;
+        }
+    }
+    while (prof > 0) {
+        prog(p, "pop ");
+        prof--;
+    }
+}
+
 // Genera un programa con efecto de pila acotado: nunca saca de la pila vacía.
 static void generar_programa(Programa *p, uint32_t *estado, int pasos) {
     prog(p, "{ ");
@@ -358,6 +449,18 @@ static void generar_programa(Programa *p, uint32_t *estado, int pasos) {
         } else if (prof >= 4 && r < 66) {
             prog(p, "2 1 roll ");
             prof -= 2;
+        } else if (prof >= 1 && r < 72) {
+            // if/ifelse con ramas de efecto neto 0.
+            prog(p, "dup 0 gt { ");
+            generar_cuerpo(p, estado, 2 + (int)(azar(estado) % 4));
+            prog(p, "} ");
+            if (azar(estado) & 1) {
+                prog(p, "{ ");
+                generar_cuerpo(p, estado, 2 + (int)(azar(estado) % 4));
+                prog(p, "} ifelse ");
+            } else {
+                prog(p, "if ");
+            }
         } else {
             prog(p, CONSTANTES[azar(estado) % (sizeof CONSTANTES / sizeof *CONSTANTES)]);
             prog(p, " ");
@@ -430,10 +533,17 @@ static void prueba_errores_pila(void) {
     double entrada[10] = {0}, salida[1] = {0};
     EXIGIR(jit_interpretar((const uint8_t *)programa, largo, entrada, 10, salida, 1) == -1,
            "el intérprete desborda la pila");
+    // Con 6 entradas la profundidad llega justo a JIT_PILA_MAX (250 + 6): cabe.
+    double seis[6] = {0};
+    EXIGIR(jit_interpretar((const uint8_t *)programa, largo, seis, 6, salida, 1) == 0 &&
+               salida[0] == 1.0,
+           "el intérprete llega justo al límite");
     if (jit_disponible()) {
         JitFunc *f = jit_compilar((const uint8_t *)programa, largo);
         EXIGIR(f != NULL, "250 empujes compilan: la sombra no cuenta las entradas");
         if (f) {
+            EXIGIR(jit_eval(f, seis, 6, salida, 1) == 0 && salida[0] == 1.0,
+                   "el JIT llega justo al límite");
             EXIGIR(jit_eval(f, entrada, 10, salida, 1) == -1, "el JIT desborda la pila");
             jit_libre(f);
         }
@@ -471,6 +581,7 @@ int main(void) {
     prueba_comparaciones();
     prueba_pila();
     prueba_control();
+    prueba_if_cache();
     prueba_mandelbrot();
     prueba_bloque_repetido();
     prueba_invalidas();

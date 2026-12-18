@@ -29,6 +29,14 @@
 #define RASTER_NEON 0
 #endif
 
+// Algunos intrínsecos (vld4q_*, vst3q_*) solo existen en AArch64; en un ARM
+// NEON de 32 bits se usa el respaldo escalar.
+#if RASTER_NEON && defined(__aarch64__)
+#define RASTER_NEON64 1
+#else
+#define RASTER_NEON64 0
+#endif
+
 #define UNO 65536
 #define UNO2 ((int64_t)UNO * (int64_t)UNO)
 #define PI 3.14159265358979323846
@@ -163,64 +171,97 @@ void lienzo_limpiar_zona(Lienzo *l, Rect r) {
                (size_t)(x1 - x0) * bytes);
 }
 
+// Compone una fila RGBA U8 premultiplicada sobre blanco: canal + (255 - alfa),
+// saturando en 255.
+static void fila_a_rgb_u8(const uint8_t *f, uint8_t *destino, int ancho) {
+    int x = 0;
+#if RASTER_NEON64
+    const uint8x16_t c255 = vdupq_n_u8(255);
+    for (; x + 16 <= ancho; x += 16) {
+        uint8x16x4_t px = vld4q_u8(f + 4 * x);
+        uint8x16_t inv = vsubq_u8(c255, px.val[3]);
+        uint8x16x3_t rgb;
+        rgb.val[0] = vqaddq_u8(px.val[0], inv);
+        rgb.val[1] = vqaddq_u8(px.val[1], inv);
+        rgb.val[2] = vqaddq_u8(px.val[2], inv);
+        vst3q_u8(destino, rgb);
+        destino += 48;
+    }
+#endif
+    for (; x < ancho; x++) {
+        int a = f[4 * x + 3];
+        int r = f[4 * x] + 255 - a;
+        int g = f[4 * x + 1] + 255 - a;
+        int b = f[4 * x + 2] + 255 - a;
+        destino[0] = (uint8_t)(r > 255 ? 255 : r);
+        destino[1] = (uint8_t)(g > 255 ? 255 : g);
+        destino[2] = (uint8_t)(b > 255 ? 255 : b);
+        destino += 3;
+    }
+}
+
+// Lo mismo para RGBA en coma flotante: (canal + 1 - alfa) * 255, recortado y
+// redondeado. La versión vectorizada hace la cuenta en el mismo orden que la
+// escalar para que el redondeo coincida bit a bit.
+static void fila_a_rgb_f32(const float *f, uint8_t *destino, int ancho) {
+    int x = 0;
+#if RASTER_NEON64
+    const float32x4_t cero = vdupq_n_f32(0.0f);
+    const float32x4_t tope = vdupq_n_f32(255.0f);
+    const float32x4_t uno = vdupq_n_f32(1.0f);
+    const float32x4_t escala = vdupq_n_f32(255.0f);
+    const float32x4_t medio = vdupq_n_f32(0.5f);
+    for (; x + 4 <= ancho; x += 4) {
+        float32x4x4_t px = vld4q_f32(f + 4 * x);
+        float32x4_t r = vmulq_f32(vsubq_f32(vaddq_f32(px.val[0], uno), px.val[3]), escala);
+        float32x4_t g = vmulq_f32(vsubq_f32(vaddq_f32(px.val[1], uno), px.val[3]), escala);
+        float32x4_t b = vmulq_f32(vsubq_f32(vaddq_f32(px.val[2], uno), px.val[3]), escala);
+        r = vaddq_f32(vminq_f32(tope, vmaxq_f32(cero, r)), medio);
+        g = vaddq_f32(vminq_f32(tope, vmaxq_f32(cero, g)), medio);
+        b = vaddq_f32(vminq_f32(tope, vmaxq_f32(cero, b)), medio);
+        uint32_t rr[4], gg[4], bb[4];
+        vst1q_u32(rr, vcvtq_u32_f32(r));
+        vst1q_u32(gg, vcvtq_u32_f32(g));
+        vst1q_u32(bb, vcvtq_u32_f32(b));
+        for (int k = 0; k < 4; k++) {
+            destino[0] = (uint8_t)rr[k];
+            destino[1] = (uint8_t)gg[k];
+            destino[2] = (uint8_t)bb[k];
+            destino += 3;
+        }
+    }
+#endif
+    for (; x < ancho; x++) {
+        float a = f[4 * x + 3];
+        float r = (f[4 * x] + 1.0f - a) * 255.0f;
+        float g = (f[4 * x + 1] + 1.0f - a) * 255.0f;
+        float b = (f[4 * x + 2] + 1.0f - a) * 255.0f;
+        if (r < 0) r = 0;
+        if (r > 255) r = 255;
+        if (g < 0) g = 0;
+        if (g > 255) g = 255;
+        if (b < 0) b = 0;
+        if (b > 255) b = 255;
+        destino[0] = (uint8_t)(r + 0.5f);
+        destino[1] = (uint8_t)(g + 0.5f);
+        destino[2] = (uint8_t)(b + 0.5f);
+        destino += 3;
+    }
+}
+
 void lienzo_a_rgb(const Lienzo *l, uint8_t *destino) {
     if (!l || !destino) return;
     for (int y = 0; y < l->alto; y++) {
         if (l->formato == LIENZO_U8) {
             const uint8_t *f = (const uint8_t *)l->datos + (size_t)y * (size_t)l->paso;
-            for (int x = 0; x < l->ancho; x++) {
-                int a = f[4 * x + 3];
-                int r = f[4 * x] + 255 - a;
-                int g = f[4 * x + 1] + 255 - a;
-                int b = f[4 * x + 2] + 255 - a;
-                destino[0] = (uint8_t)(r > 255 ? 255 : r);
-                destino[1] = (uint8_t)(g > 255 ? 255 : g);
-                destino[2] = (uint8_t)(b > 255 ? 255 : b);
-                destino += 3;
-            }
+            fila_a_rgb_u8(f, destino, l->ancho);
         } else {
             const float *f = (const float *)l->datos + (size_t)y * (size_t)(l->paso / 4);
-            for (int x = 0; x < l->ancho; x++) {
-                float a = f[4 * x + 3];
-                float r = (f[4 * x] + 1.0f - a) * 255.0f;
-                float g = (f[4 * x + 1] + 1.0f - a) * 255.0f;
-                float b = (f[4 * x + 2] + 1.0f - a) * 255.0f;
-                if (r < 0) r = 0;
-                if (r > 255) r = 255;
-                if (g < 0) g = 0;
-                if (g > 255) g = 255;
-                if (b < 0) b = 0;
-                if (b > 255) b = 255;
-                destino[0] = (uint8_t)(r + 0.5f);
-                destino[1] = (uint8_t)(g + 0.5f);
-                destino[2] = (uint8_t)(b + 0.5f);
-                destino += 3;
-            }
+            fila_a_rgb_f32(f, destino, l->ancho);
         }
+        destino += (size_t)l->ancho * 3;
     }
 }
-
-// ------------------------------------------------------------------ pintor
-
-struct Pintor {
-    Lienzo *lienzo;
-    Matriz m;
-    Rect clip;
-    int hay_clip;
-    struct { Rect r; int hay; } *pila_clip;
-    int n_clip, cap_clip;
-    const uint8_t *mascara;
-    int paso_mascara;
-    Color relleno, trazo;
-    float opacidad;
-    double grosor;
-    TipoUnion union_;
-    double limite;
-    TipoExtremo extremo;
-    double *guion;
-    int n_guion;
-    double fase;
-};
 
 // ------------------------------------------------------------------ ruta
 
@@ -464,6 +505,77 @@ static void aplanar_ruta(const Ruta *r, Matriz m, double tol, const Receptor *re
     }
 }
 
+// El mismo recorrido, pero con el receptor concreto: cada segmento llama
+// directamente a su función y el compilador puede alinearla. Se instancia para
+// los dos receptores calientes (relleno y trazo); los fríos (guion y guion
+// microscópico) siguen con la versión de punteros.
+#define DEFINE_APLANAR(NOMBRE, TIPO, MOVER, LINEA, CERRAR, CURVA)                    \
+    static void CURVA(TIPO *u, Punto p0, Punto p1, Punto p2, Punto p3, double tol,   \
+                      int nivel) {                                                   \
+        double dx = p3.x - p0.x, dy = p3.y - p0.y;                                    \
+        double d1 = fabs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx);                    \
+        double d2 = fabs((p2.x - p0.x) * dy - (p2.y - p0.y) * dx);                    \
+        double dd = d1 + d2;                                                         \
+        if (nivel >= 24 || dd * dd <= tol * tol * (dx * dx + dy * dy)) {              \
+            LINEA(u, p3);                                                            \
+            return;                                                                  \
+        }                                                                            \
+        Punto p01 = {(p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5};                       \
+        Punto p12 = {(p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5};                       \
+        Punto p23 = {(p2.x + p3.x) * 0.5, (p2.y + p3.y) * 0.5};                       \
+        Punto p012 = {(p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5};                  \
+        Punto p123 = {(p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5};                  \
+        Punto pm = {(p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5};                \
+        CURVA(u, p0, p01, p012, pm, tol, nivel + 1);                                  \
+        CURVA(u, pm, p123, p23, p3, tol, nivel + 1);                                  \
+    }                                                                                \
+    static void NOMBRE(const Ruta *r, Matriz m, double tol, TIPO *u) {               \
+        Punto actual = {0, 0}, inicio = {0, 0};                                       \
+        int hay = 0;                                                                 \
+        int k = 0;                                                                   \
+        for (int i = 0; i < r->n; i++) {                                              \
+            switch (r->cmd[i]) {                                                     \
+            case CMD_MOVER: {                                                        \
+                Punto q = matriz_aplica(m, ruta_punto(r, k++));                       \
+                MOVER(u, q);                                                         \
+                actual = q;                                                          \
+                inicio = q;                                                          \
+                hay = 1;                                                             \
+                break;                                                               \
+            }                                                                        \
+            case CMD_LINEA: {                                                        \
+                Punto q = matriz_aplica(m, ruta_punto(r, k++));                       \
+                if (!hay) {                                                          \
+                    MOVER(u, actual);                                                \
+                    inicio = actual;                                                 \
+                    hay = 1;                                                         \
+                }                                                                    \
+                LINEA(u, q);                                                         \
+                actual = q;                                                          \
+                break;                                                               \
+            }                                                                        \
+            case CMD_CURVA: {                                                        \
+                Punto c1 = matriz_aplica(m, ruta_punto(r, k));                        \
+                Punto c2 = matriz_aplica(m, ruta_punto(r, k + 1));                    \
+                Punto q = matriz_aplica(m, ruta_punto(r, k + 2));                     \
+                k += 3;                                                              \
+                if (!hay) {                                                          \
+                    MOVER(u, actual);                                                \
+                    inicio = actual;                                                 \
+                    hay = 1;                                                         \
+                }                                                                    \
+                CURVA(u, actual, c1, c2, q, tol, 0);                                  \
+                actual = q;                                                          \
+                break;                                                               \
+            }                                                                        \
+            case CMD_CERRAR:                                                         \
+                if (hay) CERRAR(u);                                                  \
+                actual = inicio;                                                     \
+                break;                                                               \
+            }                                                                        \
+        }                                                                            \
+    }
+
 // ------------------------------------------------------------------ mezcla
 
 static inline uint32_t color_a_8(Color c) {
@@ -531,11 +643,71 @@ static void mezclar_u8_neon(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
 }
 #endif
 
+// Color opaco: con cobertura plena no hay nada que mezclar (255*aa + d*(255-aa)
+// con aa = 255 es el color), así que se escribe tal cual.
+static void mezclar_u8_opaco_escalar(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
+    int sr = (int)(s & 255), sg = (int)((s >> 8) & 255), sb = (int)((s >> 16) & 255);
+    for (int i = 0; i < n; i++) {
+        int aa = a[i];
+        if (aa == 255) {
+            d[0] = (uint8_t)sr;
+            d[1] = (uint8_t)sg;
+            d[2] = (uint8_t)sb;
+            d[3] = 255;
+        } else {
+            int inv = 255 - aa;
+            d[0] = (uint8_t)div255(sr * aa + d[0] * inv);
+            d[1] = (uint8_t)div255(sg * aa + d[1] * inv);
+            d[2] = (uint8_t)div255(sb * aa + d[2] * inv);
+            d[3] = (uint8_t)div255(255 * aa + d[3] * inv);
+        }
+        d += 4;
+    }
+}
+
+#if RASTER_NEON
+// Cuatro píxeles: si los cuatro son plenos, un almacén vectorial escribe el
+// color; si no, se mezcla como siempre.
+static void mezclar_u8_opaco_neon(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
+    const uint32x4_t col = vdupq_n_u32(s);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        if (a[i] == 255 && a[i + 1] == 255 && a[i + 2] == 255 && a[i + 3] == 255)
+            vst1q_u8(d, vreinterpretq_u8_u32(col));
+        else
+            mezclar_u8_neon(d, a, 4, s);
+        d += 16;
+        a += 4;
+    }
+    if (i < n) mezclar_u8_escalar(d, a, n - i, s);
+}
+#endif
+
 static void mezclar_u8(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
+    if ((s >> 24) == 255) {
+#if RASTER_NEON
+        mezclar_u8_opaco_neon(d, a, n, s);
+#else
+        mezclar_u8_opaco_escalar(d, a, n, s);
+#endif
+        return;
+    }
 #if RASTER_NEON
     mezclar_u8_neon(d, a, n, s);
 #else
     mezclar_u8_escalar(d, a, n, s);
+#endif
+}
+
+// Escribe el mismo color RGBA en n píxeles seguidos.
+static void llenar_u8(uint8_t *d, int n, uint32_t s) {
+#if RASTER_NEON
+    uint32x4_t col = vdupq_n_u32(s);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) vst1q_u8(d + 4 * i, vreinterpretq_u8_u32(col));
+    for (; i < n; i++) memcpy(d + 4 * i, &s, 4);
+#else
+    for (int i = 0; i < n; i++) memcpy(d + 4 * i, &s, 4);
 #endif
 }
 
@@ -567,6 +739,48 @@ typedef struct {
     int8_t dir;
 } Cruce;
 
+// Búferes de trabajo del relleno que se conservan entre rellenos: un fractal o
+// una malla hacen millones de rellenos diminutos y no deben reservar y liberar
+// cada vez. Vive en el pintor, que no se comparte entre hilos (cada banda usa
+// el suyo), así que no hace falta ningún candado.
+typedef struct {
+    Arista *aristas;
+    int cap_aristas;
+    int *cabeza;
+    int cap_cabeza;
+    int *siguiente;
+    int cap_siguiente;
+    int *activos;
+    int cap_activos;
+    Cruce *cruces;
+    int cap_cruces;
+    int64_t *dif;
+    int cap_dif;
+} MemoriaRelleno;
+
+// ------------------------------------------------------------------ pintor
+
+struct Pintor {
+    Lienzo *lienzo;
+    Matriz m;
+    Rect clip;
+    int hay_clip;
+    struct { Rect r; int hay; } *pila_clip;
+    int n_clip, cap_clip;
+    const uint8_t *mascara;
+    int paso_mascara;
+    Color relleno, trazo;
+    float opacidad;
+    double grosor;
+    TipoUnion union_;
+    double limite;
+    TipoExtremo extremo;
+    double *guion;
+    int n_guion;
+    double fase;
+    MemoriaRelleno memoria;  // búferes reutilizables del relleno
+};
+
 typedef struct {
     int64_t *dif;
     int lim;
@@ -581,19 +795,44 @@ typedef struct {
     const uint8_t *mascara;
     int paso_mascara;
     int banda0, banda1;
-    Arista *aristas;
-    int n_aristas, cap_aristas;
-    int *cabeza;
-    int *siguiente;
-    int *activos;
-    Cruce *cruces;
-    int cap_activos;
-    int64_t *dif;
+    MemoriaRelleno *memoria;
+    int n_aristas;
 } Relleno;
 
-static int crece_aristas(Relleno *rz, int necesario) {
-    if (rz->cap_aristas >= necesario) return 1;
-    int cap = rz->cap_aristas ? rz->cap_aristas : 64;
+// Crece un búfer tipado de la memoria del pintor.
+#define DEFINE_CRECE(NOMBRE, CAMPO, CAPACIDAD, TIPO)                              \
+    static int NOMBRE(MemoriaRelleno *m, int necesario) {                         \
+        if (m->CAPACIDAD >= necesario) return 1;                                  \
+        int cap = m->CAPACIDAD ? m->CAPACIDAD : 64;                               \
+        while (cap < necesario) {                                                \
+            if (cap > INT_MAX / 2) {                                              \
+                cap = necesario;                                                 \
+                break;                                                           \
+            }                                                                    \
+            cap *= 2;                                                            \
+        }                                                                        \
+        if ((size_t)cap > SIZE_MAX / sizeof(TIPO)) return 0;                      \
+        TIPO *q = a_realloc(m->CAMPO, (size_t)cap * sizeof(TIPO));                \
+        if (!q) return 0;                                                        \
+        m->CAMPO = q;                                                            \
+        m->CAPACIDAD = cap;                                                      \
+        return 1;                                                                \
+    }
+
+DEFINE_CRECE(crece_aristas, aristas, cap_aristas, Arista)
+DEFINE_CRECE(crece_activos, activos, cap_activos, int)
+DEFINE_CRECE(crece_cruces, cruces, cap_cruces, Cruce)
+DEFINE_CRECE(crece_cabeza, cabeza, cap_cabeza, int)
+DEFINE_CRECE(crece_siguiente, siguiente, cap_siguiente, int)
+
+#undef DEFINE_CRECE
+
+// dif guarda diferencias y se lee con suma acumulada: las columnas que nadie
+// escribe entre dos tramos también se leen, así que al crecer la parte nueva
+// tiene que quedar a cero.
+static int crece_dif(MemoriaRelleno *m, int necesario) {
+    if (m->cap_dif >= necesario) return 1;
+    int cap = m->cap_dif ? m->cap_dif : 64;
     while (cap < necesario) {
         if (cap > INT_MAX / 2) {
             cap = necesario;
@@ -601,40 +840,13 @@ static int crece_aristas(Relleno *rz, int necesario) {
         }
         cap *= 2;
     }
-    Arista *q = a_realloc(rz->aristas, (size_t)cap * sizeof(Arista));
+    if ((size_t)cap > SIZE_MAX / sizeof(int64_t)) return 0;
+    int64_t *q = a_realloc(m->dif, (size_t)cap * sizeof(int64_t));
     if (!q) return 0;
-    rz->aristas = q;
-    rz->cap_aristas = cap;
+    memset(q + m->cap_dif, 0, (size_t)(cap - m->cap_dif) * sizeof(int64_t));
+    m->dif = q;
+    m->cap_dif = cap;
     return 1;
-}
-
-static int crece_activos(Relleno *rz, int necesario) {
-    if (rz->cap_activos >= necesario) return 1;
-    int cap = rz->cap_activos ? rz->cap_activos : 64;
-    while (cap < necesario) {
-        if (cap > INT_MAX / 2) {
-            cap = necesario;
-            break;
-        }
-        cap *= 2;
-    }
-    int *a = a_realloc(rz->activos, (size_t)cap * sizeof(int));
-    Cruce *c = a_realloc(rz->cruces, (size_t)cap * sizeof(Cruce));
-    if (a) rz->activos = a;
-    if (c) rz->cruces = c;
-    if (!a || !c) return 0;
-    rz->cap_activos = cap;
-    return 1;
-}
-
-static void relleno_libre(Relleno *rz) {
-    free(rz->aristas);
-    free(rz->cabeza);
-    free(rz->siguiente);
-    free(rz->activos);
-    free(rz->cruces);
-    free(rz->dif);
-    memset(rz, 0, sizeof *rz);
 }
 
 // Añade una arista en espacio de dispositivo. El recorte de y no depende de la
@@ -666,8 +878,8 @@ static void arista_anade(Relleno *rz, double x0, double y0, double x1, double y1
     }
     if (y1 <= y0) return;
     if (y1 <= (double)rz->banda0 || y0 >= (double)rz->banda1) return;
-    if (!crece_aristas(rz, rz->n_aristas + 1)) return;
-    Arista *a = &rz->aristas[rz->n_aristas++];
+    if (!crece_aristas(rz->memoria, rz->n_aristas + 1)) return;
+    Arista *a = &rz->memoria->aristas[rz->n_aristas++];
     a->x0 = x0;
     a->dxdy = pendiente;
     a->y0 = (int32_t)llround(y0 * (double)UNO);
@@ -710,6 +922,9 @@ static void rr_cerrar(void *u) {
     if (x->hay) arista_anade(x->rz, x->actual.x, x->actual.y, x->inicio.x, x->inicio.y);
     x->actual = x->inicio;
 }
+
+DEFINE_APLANAR(aplanar_ruta_relleno, ReceptorRelleno, rr_mover, rr_linea, rr_cerrar,
+               aplanar_curva_relleno)
 
 // Añade al acumulador el área de la arista en todas las columnas.
 static void ac_rango(Acumulador *ac, int a, int b, int64_t v) {
@@ -780,20 +995,20 @@ static void ordena_cruces(Cruce *c, int n) {
 // Prepara los cruces de la fila y los ordena por x.
 static void prepara_cruces(Relleno *rz, int n_act, int64_t ytop, int64_t ybot) {
     for (int i = 0; i < n_act; i++) {
-        const Arista *a = &rz->aristas[rz->activos[i]];
+        const Arista *a = &rz->memoria->aristas[rz->memoria->activos[i]];
         int64_t ya = a->y0 > ytop ? a->y0 : ytop;
         int64_t yb = a->y1 < ybot ? a->y1 : ybot;
         double xa = a->x0 + a->dxdy * ((double)(ya - a->y0) / (double)UNO);
         double xb = a->x0 + a->dxdy * ((double)(yb - a->y0) / (double)UNO);
-        Cruce *c = &rz->cruces[i];
+        Cruce *c = &rz->memoria->cruces[i];
         c->xa = limita_x(llround(xa * (double)UNO));
         c->xb = limita_x(llround(xb * (double)UNO));
         c->ya = (int32_t)(ya - ytop);
         c->yb = (int32_t)(yb - ytop);
         c->dir = a->dir;
     }
-    if (n_act > 512) qsort(rz->cruces, (size_t)n_act, sizeof(Cruce), cmp_cruce);
-    else ordena_cruces(rz->cruces, n_act);
+    if (n_act > 512) qsort(rz->memoria->cruces, (size_t)n_act, sizeof(Cruce), cmp_cruce);
+    else ordena_cruces(rz->memoria->cruces, n_act);
 }
 
 // Mezcla una racha de coberturas consecutivas en el lienzo.
@@ -811,19 +1026,22 @@ static void mezcla_racha(Lienzo *l, int fila, int x0, const uint8_t *alfas, int 
 static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1,
                          Acumulador *ac) {
     int64_t run = 0;
-    int fin = ac->max < c1 ? ac->max : c1;
     uint8_t alfas[256];
     int racha0 = 0, nr = 0;
-    for (int c = ac->min; c <= fin; c++) {
+    // El recorrido llega hasta ac->max, no solo hasta la columna recortada, y
+    // deja a cero cada diferencia que lee: el búfer se reutiliza entre rellenos
+    // y así no hace falta un memset aparte.
+    for (int c = ac->min; c <= ac->max; c++) {
         run += ac->dif[c];
+        ac->dif[c] = 0;
         int alfa = 0;
-        if (c >= c0) {
+        if (c >= c0 && c <= c1) {
             alfa = cobertura(run, regla);
             if (alfa) {
                 alfa = (int)((float)alfa * rz->opacidad + 0.5f);
                 if (alfa > 255) alfa = 255;
                 if (alfa && rz->mascara)
-                    alfa = alfa * rz->mascara[(size_t)fila * (size_t)rz->paso_mascara + c] / 255;
+                    alfa = div255(alfa * rz->mascara[(size_t)fila * (size_t)rz->paso_mascara + c]);
             }
         }
         if (alfa == 0) {
@@ -840,25 +1058,25 @@ static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int 
             nr = 0;
         }
     }
+    ac->dif[ac->max + 1] = 0;
     if (nr) mezcla_racha(rz->lienzo, fila, racha0, alfas, nr, rz->srgb, rz->color);
 }
 
 static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1, int n_act,
                        int64_t ytop) {
-    Acumulador ac = {rz->dif, rz->lienzo->ancho, rz->lienzo->ancho, -1};
+    Acumulador ac = {rz->memoria->dif, rz->lienzo->ancho, rz->lienzo->ancho, -1};
     int w = 0;
     for (int i = 0; i + 1 < n_act; i++) {
-        w += rz->cruces[i].dir;
+        w += rz->memoria->cruces[i].dir;
         int dentro = regla == REGLA_NO_NULA ? (w != 0) : ((w & 1) != 0);
         if (!dentro) continue;
-        const Cruce *iz = &rz->cruces[i];
-        const Cruce *de = &rz->cruces[i + 1];
+        const Cruce *iz = &rz->memoria->cruces[i];
+        const Cruce *de = &rz->memoria->cruces[i + 1];
         acumular_tramo(&ac, iz->xa, iz->xb, ytop + iz->ya, ytop + iz->yb, -1);
         acumular_tramo(&ac, de->xa, de->xb, ytop + de->ya, ytop + de->yb, 1);
     }
     if (ac.max < ac.min) return;
     aplicar_fila(rz, regla, fila, c0, c1, &ac);
-    memset(rz->dif + ac.min, 0, (size_t)(ac.max - ac.min + 2) * sizeof(int64_t));
 }
 
 // Rellena una caja entera de un color (atajo para rectángulos alineados).
@@ -872,6 +1090,9 @@ static void pinta_caja(Relleno *rz, int rx0, int ry0, int rx1, int ry1, int c0, 
     int cov = (int)(255.0f * rz->opacidad + 0.5f);
     if (cov <= 0) return;
     if (cov > 255) cov = 255;
+    // Cobertura plena y color opaco: no hay nada que mezclar, se escribe el
+    // color directamente.
+    int opaco = cov == 255 && (rz->srgb >> 24) == 255;
     uint8_t alfas[64];
     for (int i = 0; i < 64; i++) alfas[i] = (uint8_t)cov;
     for (int y = yy0; y < yy1; y++) {
@@ -881,7 +1102,8 @@ static void pinta_caja(Relleno *rz, int rx0, int ry0, int rx1, int ry1, int c0, 
             if (rz->lienzo->formato == LIENZO_U8) {
                 uint8_t *d = (uint8_t *)rz->lienzo->datos + (size_t)y * (size_t)rz->lienzo->paso +
                              (size_t)x * 4;
-                mezclar_u8(d, alfas, n, rz->srgb);
+                if (opaco) llenar_u8(d, n, rz->srgb);
+                else mezclar_u8(d, alfas, n, rz->srgb);
             } else {
                 float *d = (float *)rz->lienzo->datos +
                            (size_t)y * (size_t)(rz->lienzo->paso / 4) + (size_t)x * 4;
@@ -968,6 +1190,7 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     rz.paso_mascara = p->paso_mascara;
     rz.banda0 = r0;
     rz.banda1 = r1;
+    rz.memoria = &p->memoria;
     if (rz.opacidad <= 0.0f) return;
 
     int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
@@ -977,27 +1200,19 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     }
 
     ReceptorRelleno rr = {&rz, {0, 0}, {0, 0}, 0};
-    Receptor rec = {rr_mover, rr_linea, rr_cerrar, &rr};
-    aplanar_ruta(r, m, 0.2, &rec);
+    aplanar_ruta_relleno(r, m, 0.2, &rr);
     if (rr.hay) rr_cerrar(&rr);
-    if (rz.n_aristas == 0) {
-        relleno_libre(&rz);
-        return;
-    }
+    if (rz.n_aristas == 0) return;
 
     int filas = r1 - r0;
-    rz.cabeza = a_malloc((size_t)filas * sizeof(int));
-    rz.siguiente = a_malloc((size_t)rz.n_aristas * sizeof(int));
-    rz.dif = a_calloc((size_t)l->ancho + 1, sizeof(int64_t));
-    if (!rz.cabeza || !rz.siguiente || !rz.dif) {
-        relleno_libre(&rz);
+    if (!crece_cabeza(rz.memoria, filas) || !crece_siguiente(rz.memoria, rz.n_aristas) ||
+        !crece_dif(rz.memoria, l->ancho + 1))
         return;
-    }
-    for (int i = 0; i < filas; i++) rz.cabeza[i] = -1;
+    for (int i = 0; i < filas; i++) rz.memoria->cabeza[i] = -1;
     for (int i = 0; i < rz.n_aristas; i++) {
-        int f = rz.aristas[i].fila - r0;
-        rz.siguiente[i] = rz.cabeza[f];
-        rz.cabeza[f] = i;
+        int f = rz.memoria->aristas[i].fila - r0;
+        rz.memoria->siguiente[i] = rz.memoria->cabeza[f];
+        rz.memoria->cabeza[f] = i;
     }
 
     int n_act = 0;
@@ -1006,19 +1221,19 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
         int64_t ybot = ytop + UNO;
         int k = 0;
         for (int i = 0; i < n_act; i++) {
-            if (rz.aristas[rz.activos[i]].y1 > ytop) rz.activos[k++] = rz.activos[i];
+            if (rz.memoria->aristas[rz.memoria->activos[i]].y1 > ytop)
+                rz.memoria->activos[k++] = rz.memoria->activos[i];
         }
         n_act = k;
-        for (int i = rz.cabeza[fila - r0]; i >= 0; i = rz.siguiente[i]) {
-            if (!crece_activos(&rz, n_act + 1)) break;
-            rz.activos[n_act++] = i;
+        for (int i = rz.memoria->cabeza[fila - r0]; i >= 0; i = rz.memoria->siguiente[i]) {
+            if (!crece_activos(rz.memoria, n_act + 1)) break;
+            rz.memoria->activos[n_act++] = i;
         }
         if (n_act == 0) continue;
-        if (!crece_activos(&rz, n_act)) continue;
+        if (!crece_activos(rz.memoria, n_act) || !crece_cruces(rz.memoria, n_act)) continue;
         prepara_cruces(&rz, n_act, ytop, ybot);
         barre_fila(&rz, regla, fila, c0, c1, n_act, ytop);
     }
-    relleno_libre(&rz);
 }
 
 // ------------------------------------------------------------------ trazo
@@ -1246,6 +1461,11 @@ static void rt_mover(void *u, Punto p) {
 static void rt_linea(void *u, Punto p) { tz_linea(&((ReceptorTrazo *)u)->tz, p); }
 static void rt_cerrar(void *u) { tz_cierra(&((ReceptorTrazo *)u)->tz); }
 
+DEFINE_APLANAR(aplanar_ruta_trazo, ReceptorTrazo, rt_mover, rt_linea, rt_cerrar,
+               aplanar_curva_trazo)
+
+#undef DEFINE_APLANAR
+
 // ---------------------------------------------------- guiones
 
 typedef struct {
@@ -1438,6 +1658,12 @@ void pintor_libre(Pintor *p) {
     if (!p) return;
     free(p->guion);
     free(p->pila_clip);
+    free(p->memoria.aristas);
+    free(p->memoria.cabeza);
+    free(p->memoria.siguiente);
+    free(p->memoria.activos);
+    free(p->memoria.cruces);
+    free(p->memoria.dif);
     free(p);
 }
 
@@ -1591,8 +1817,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         rt.tz.limite = p->limite;
         rt.tz.union_ = p->union_;
         rt.tz.extremo = p->extremo;
-        Receptor rec = {rt_mover, rt_linea, rt_cerrar, &rt};
-        aplanar_ruta(r, p->m, 0.2, &rec);
+        aplanar_ruta_trazo(r, p->m, 0.2, &rt);
         if (rt.tz.en_curso) tz_termina(&rt.tz);
         rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f);
     } else if (periodo < 0.5) {

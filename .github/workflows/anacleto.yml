@@ -1,7 +1,9 @@
 # Pruebas de Anacleto: compila los módulos de medir/adaptadores/anacleto, enlaza cada
 # prueba con su módulo y la ejecuta en Linux y macOS. Sin dependencias externas, así que
 # no hay nada que cachear. En Ubuntu se añaden dos jobs con sanitizadores: ASan+UBSan
-# sobre toda la batería y TSan solo para las pruebas de hilos y de perfil.
+# sobre toda la batería y TSan solo para las pruebas de hilos y de perfil. Un job más
+# repite la batería en Linux ARM64, donde se compila el código NEON de AArch64, y otro
+# anota en el resumen la duración de cada prueba para detectar regresiones de rendimiento.
 name: Anacleto
 
 on:
@@ -153,3 +155,139 @@ jobs:
           path: registros/
           if-no-files-found: ignore
           retention-days: 7
+
+  # Linux en ARM64. El código NEON de AArch64 (raster.c y trans.c) solo se compila si
+  # el compilador define __ARM_NEON, que en AArch64 está siempre, pero la matriz de
+  # `pruebas` solo tiene Linux x86-64 y macOS. ubuntu-24.04-arm es el runner ARM64
+  # alojado por GitHub (gratis en repositorios públicos). Si el repositorio no tiene
+  # acceso a ese runner, el job se queda esperando: en ese caso habría que quitar esta
+  # entrada, porque compilar cruzado no permitiría ejecutar las pruebas.
+  arm:
+    name: ARM64 Linux (NEON)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Comprobar que el destino es AArch64 con NEON
+        run: |
+          uname -m
+          uname -m | grep -qx aarch64
+          # AArch64 incluye Advanced SIMD; si faltara, el job probaría solo la ruta escalar.
+          cc -dM -E -x c /dev/null | grep -q '__ARM_NEON'
+
+      - name: Compilar y ejecutar las pruebas
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p registros
+          # TRANS_PRUEBAS hace que test_trans.c compare la ruta NEON con la escalar.
+          # ejecutar.sh fija sus banderas, así que se añade con un envoltorio de cc,
+          # igual que en el job de ASan y UBSan.
+          envoltorio="$RUNNER_TEMP/cc-neon"
+          cat > "$envoltorio" <<'FIN'
+          #!/bin/sh
+          exec cc -DTRANS_PRUEBAS "$@"
+          FIN
+          chmod +x "$envoltorio"
+          CC="$envoltorio" sh medir/adaptadores/anacleto/pruebas/ejecutar.sh 2>&1 \
+            | tee registros/pruebas.txt
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-arm
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Duración de cada prueba, para ver regresiones de rendimiento. No bloquea nada
+  # (continue-on-error): una sola ejecución en un runner compartido tiene mucho ruido
+  # y la tabla es un aviso, no un veredicto. Solo Linux, donde date +%s%N da
+  # nanosegundos; la arquitectura ya la cubre el job ARM.
+  tiempos:
+    name: Tiempos por prueba (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      # ejecutar.sh no informa de duraciones, así que aquí se repite su enlace
+      # (todos los objetos y, si falla, solo el del módulo) midiendo cada prueba.
+      - name: Compilar, ejecutar y anotar cada prueba
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -u
+          raiz=medir/adaptadores/anacleto
+          banderas="-std=c11 -O2 -g -Wall -Wextra -DANACLETO_PRUEBAS"
+          trabajo="$RUNNER_TEMP/anacleto_tiempos"
+          mkdir -p "$trabajo"
+          fallos=0
+          compilados=0
+          for fuente in "$raiz"/src/*.c; do
+            [ -e "$fuente" ] || continue
+            modulo=$(basename "$fuente" .c)
+            if cc $banderas -I "$raiz/include" -I "$raiz/src" -c "$fuente" \
+                 -o "$trabajo/$modulo.o"; then
+              compilados=$((compilados + 1))
+            else
+              echo "FALLO compilando src/$modulo.c"
+              fallos=$((fallos + 1))
+            fi
+          done
+          {
+            echo '## Duración de cada prueba'
+            echo
+            echo 'Una sola ejecución por prueba: el ruido del runner puede superar la'
+            echo 'diferencia. Sirve para ver cambios grandes, no para afinar.'
+            echo
+            echo '| Prueba | Duración (ms) | Estado |'
+            echo '|---|---:|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$compilados" -eq 0 ]; then
+            echo '| (ninguna) | | no se compiló ningún módulo |' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          total=0
+          for fuente in "$raiz"/pruebas/test_*.c; do
+            [ -e "$fuente" ] || continue
+            nombre=$(basename "$fuente" .c)
+            modulo=${nombre#test_}
+            binario="$trabajo/$nombre"
+            if ! cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
+                 "$trabajo"/*.o -o "$binario" -lm 2> "$trabajo/enlace.log"; then
+              if [ -f "$trabajo/$modulo.o" ] && \
+                 cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
+                   "$trabajo/$modulo.o" -o "$binario" -lm; then
+                :
+              else
+                echo "| $nombre | | no enlaza |" >> "$GITHUB_STEP_SUMMARY"
+                fallos=$((fallos + 1))
+                continue
+              fi
+            fi
+            inicio=$(date +%s%N)
+            if (cd "$trabajo" && "$binario"); then
+              estado=ok
+            else
+              estado=FALLO
+              fallos=$((fallos + 1))
+            fi
+            fin=$(date +%s%N)
+            ms=$(( (fin - inicio) / 1000000 ))
+            total=$((total + ms))
+            echo "| $nombre | $ms | $estado |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "| **Total** | **$total** | $fallos fallo(s) |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$fallos" -eq 0 ]

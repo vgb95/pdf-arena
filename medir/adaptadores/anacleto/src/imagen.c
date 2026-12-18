@@ -12,6 +12,31 @@
 
 #include "imagen.h"
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define IMAGEN_NEON 1
+#else
+#define IMAGEN_NEON 0
+#endif
+
+// Interruptor de la ruta NEON, solo para las pruebas.
+#if IMAGEN_NEON
+static int neon_activo = 1;
+#define NEON_ACTIVO() (neon_activo != 0)
+#else
+#define NEON_ACTIVO() 0
+#endif
+
+#ifdef ANACLETO_PRUEBAS
+void imagen_ruta_neon(int activo) {
+#if IMAGEN_NEON
+    neon_activo = activo ? 1 : 0;
+#else
+    (void)activo;
+#endif
+}
+#endif
+
 // ================================================================
 // Flujos de bytes con filtros encadenados
 // ================================================================
@@ -32,15 +57,20 @@ typedef struct {
     int error;
 } LectorBits;
 
-// Árbol de Huffman de deflate: tabla rápida de 9 bits más decodificación
-// canónica lenta para los códigos largos.
+// Bits de la tabla rápida de Huffman: con 10 se resuelven de una vez los
+// códigos cortos, que son casi todos los de un bloque dinámico típico.
+#define HUFF_RAPIDO 10
+#define HUFF_TABLA (1 << HUFF_RAPIDO)
+
+// Árbol de Huffman de deflate: tabla rápida de HUFF_RAPIDO bits más
+// decodificación canónica lenta para los códigos largos.
 typedef struct {
     uint16_t cuenta[16];
     uint16_t simbolo[288];
     uint16_t primera[16];
     uint16_t base[16];
-    int16_t rapido[512];
-    uint8_t largo_rapido[512];
+    int16_t rapido[HUFF_TABLA];
+    uint8_t largo_rapido[HUFF_TABLA];
 } Huffman;
 
 // Inflado incremental (RFC 1951, con envoltorio zlib de RFC 1950 opcional).
@@ -119,6 +149,14 @@ static void lb_iniciar(LectorBits *lb, Flujo *base, int msb) {
     lb->msb = msb;
 }
 
+// La carga de 8 bytes de golpe interpreta la memoria como un entero
+// little-endian; en big-endian queda el camino byte a byte.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define LB_BULTO 0
+#else
+#define LB_BULTO 1
+#endif
+
 static void lb_rellenar(LectorBits *lb) {
     while (lb->nbits <= 48) {
         if (lb->pos == lb->fin) {
@@ -126,6 +164,19 @@ static void lb_rellenar(LectorBits *lb) {
             if (k == 0) return;
             lb->pos = 0;
             lb->fin = k;
+        }
+        // Con 8 bytes o más en el búfer, vuelca de golpe los que caben en el
+        // acumulador de 64 bits; la cola sigue por el camino lento. Solo en
+        // modo LSB (deflate), que es el que apila hacia arriba.
+        if (LB_BULTO && !lb->msb && lb->fin - lb->pos >= 8) {
+            int k = (64 - lb->nbits) >> 3;  // 1..8 bytes
+            uint64_t v;
+            memcpy(&v, lb->buf + lb->pos, 8);
+            if (k < 8) v &= ((uint64_t)1 << (8 * k)) - 1;
+            lb->bits |= v << lb->nbits;
+            lb->nbits += 8 * k;
+            lb->pos += (size_t)k;
+            continue;
         }
         uint8_t b = lb->buf[lb->pos++];
         if (lb->msb) lb->bits = (lb->bits << 8) | b;
@@ -187,7 +238,7 @@ static void huff_construir(Huffman *h, const uint8_t *longitudes, int nsimb) {
     for (int i = 0; i < nsimb; i++)
         if (longitudes[i]) h->simbolo[offset[longitudes[i]]++] = (uint16_t)i;
 
-    for (int i = 0; i < 512; i++) {
+    for (int i = 0; i < HUFF_TABLA; i++) {
         h->rapido[i] = -1;
         h->largo_rapido[i] = 0;
     }
@@ -199,14 +250,14 @@ static void huff_construir(Huffman *h, const uint8_t *longitudes, int nsimb) {
         h->base[l] = (uint16_t)indice;
         for (int k = 0; k < h->cuenta[l]; k++) {
             int sim = h->simbolo[indice++];
-            if (l <= 9) {
+            if (l <= HUFF_RAPIDO) {
                 // Los códigos van MSB primero y el lector devuelve LSB primero.
                 int rev = 0, c = codigo, m = l;
                 while (m--) {
                     rev = (rev << 1) | (c & 1);
                     c >>= 1;
                 }
-                for (int j = rev; j < 512; j += 1 << l) {
+                for (int j = rev; j < HUFF_TABLA; j += 1 << l) {
                     h->rapido[j] = (int16_t)sim;
                     h->largo_rapido[j] = (uint8_t)l;
                 }
@@ -218,13 +269,13 @@ static void huff_construir(Huffman *h, const uint8_t *longitudes, int nsimb) {
 }
 
 static int huff_decodificar(Inflador *z, const Huffman *h) {
-    uint32_t v = lb_mirar(&z->lb, 9);
+    uint32_t v = lb_mirar(&z->lb, HUFF_RAPIDO);
     int16_t sim = h->rapido[v];
     if (sim >= 0 && h->largo_rapido[v] <= z->lb.nbits) {
         lb_saltar(&z->lb, h->largo_rapido[v]);
         return sim;
     }
-    // Camino lento: códigos de más de 9 bits, bit a bit.
+    // Camino lento: códigos de más de HUFF_RAPIDO bits, bit a bit.
     int codigo = 0;
     for (int l = 1; l <= 15; l++) {
         uint32_t b = lb_leer(&z->lb, 1);
@@ -958,13 +1009,26 @@ static double decodificar(const FuenteImagen *f, int c, unsigned v, int bpc) {
     return t;
 }
 
+// ¿El /Decode no cambia nada? Con [0 1] por componente la muestra vale igual
+// y se conserva la copia directa.
+static int decodifica_identidad(const FuenteImagen *f) {
+    if (!f->decodifica) return 1;
+    int n = f->componentes;
+    if (n < 1) n = 1;
+    if (n > 4) n = 4;
+    for (int k = 0; k < n; k++)
+        if (f->decodifica[2 * k] != 0.0 || f->decodifica[2 * k + 1] != 1.0) return 0;
+    return 1;
+}
+
 // Convierte una fila de muestras empaquetadas a RGB y, si hace falta, alfa.
 // paleta_rgb son las entradas de Indexed ya convertidas.
 static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho,
                        uint8_t *rgb, uint8_t *alfa, int como_alfa,
                        const uint8_t (*paleta_rgb)[3]) {
-    if (rgb && !f->mascara && !f->indexed && f->bpc == 8 && !f->decodifica &&
-        f->componentes == 3) {
+    // Ruta rápida: muestras RGB de 8 bits que ya son el color final.
+    if (rgb && !f->mascara && !f->indexed && f->bpc == 8 && f->componentes == 3 &&
+        f->espacio == IM_ESPACIO_RGB && decodifica_identidad(f)) {
         memcpy(rgb, fila, (size_t)ancho * 3);
         if (alfa) memset(alfa, 255, (size_t)ancho);
         return;
@@ -972,16 +1036,30 @@ static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho
     int n = f->componentes;
     if (n < 1) n = 1;
     if (n > 4) n = 4;
+    // Con 8 bits por componente, decodificar() sale de una tabla de 256 y el
+    // switch de muestra_bits desaparece del bucle.
+    double lut[4][256] = {{0.0}};
+    int con_lut = f->bpc == 8 && !f->mascara && !f->indexed;
+    if (con_lut)
+        for (int k = 0; k < n; k++)
+            for (int v = 0; v < 256; v++) lut[k][v] = decodificar(f, k, (unsigned)v, 8);
     for (int64_t x = 0; x < ancho; x++) {
         if (f->mascara) {
             unsigned m = muestra_bits(fila, x, 1);
             int pintado = decodificar(f, 0, m, 1) > 0.5;
+            // El relleno es un color premultiplicado (Color): su alfa es la
+            // opacidad (/ca) del esténcil y el color se des-premultiplica
+            // porque el dibujo vuelve a premultiplicar por alfa.
+            double ca = f->relleno.a;
+            if (ca < 0.0) ca = 0.0;
+            if (ca > 1.0) ca = 1.0;
             if (rgb) {
-                rgb[3 * x] = canal(f->relleno.r);
-                rgb[3 * x + 1] = canal(f->relleno.g);
-                rgb[3 * x + 2] = canal(f->relleno.b);
+                double inv = ca > 0.0 ? 1.0 / ca : 0.0;
+                rgb[3 * x] = canal(f->relleno.r * inv);
+                rgb[3 * x + 1] = canal(f->relleno.g * inv);
+                rgb[3 * x + 2] = canal(f->relleno.b * inv);
             }
-            if (alfa) alfa[x] = pintado ? 255 : 0;
+            if (alfa) alfa[x] = pintado ? (uint8_t)canal(ca) : 0;
             continue;
         }
         if (f->indexed) {
@@ -1006,8 +1084,12 @@ static void fila_a_rgb(const FuenteImagen *f, const uint8_t *fila, int64_t ancho
             continue;
         }
         double c[4] = {0.0, 0.0, 0.0, 0.0};
-        for (int k = 0; k < n; k++)
-            c[k] = decodificar(f, k, muestra_bits(fila, x * n + k, f->bpc), f->bpc);
+        if (con_lut) {
+            for (int k = 0; k < n; k++) c[k] = lut[k][fila[x * n + k]];
+        } else {
+            for (int k = 0; k < n; k++)
+                c[k] = decodificar(f, k, muestra_bits(fila, x * n + k, f->bpc), f->bpc);
+        }
         if (como_alfa) {
             uint8_t v = canal(c[0]);
             if (rgb) {
@@ -1040,6 +1122,14 @@ static AEstado fuente_validar(const FuenteImagen *f) {
         if (f->componentes != 1) return A_ERR_FORMATO;
         if (f->n_entradas < 1 || f->n_entradas > 256) return A_ERR_FORMATO;
         if (!f->paleta) return A_ERR_FORMATO;
+        // La paleta la reserva el puente: n_paleta dice cuántos bytes hay.
+        if (f->n_paleta < (size_t)f->n_entradas * (size_t)componentes_espacio(f->espacio))
+            return A_ERR_FORMATO;
+    }
+    // /Decode: el puente reserva dos valores por componente usada.
+    if (f->decodifica) {
+        int nc = f->indexed || f->mascara ? 1 : (f->componentes > 0 ? f->componentes : 1);
+        if (f->n_decodifica != 2 * nc) return A_ERR_FORMATO;
     }
     if (f->n_filtros < 0 || f->n_filtros > 4) return A_ERR_FORMATO;
     if (!f->datos && f->n_datos) return A_ERR_FORMATO;
@@ -1114,20 +1204,81 @@ static AEstado cadena_montar(const FuenteImagen *f, Flujo *flujos, int *n) {
     return A_OK;
 }
 
+// Vuelca una fila de acumuladores. Con premultiplicado el color se sumó como
+// R·a y se des-premultiplica con la suma de alfa (así el borde de la máscara no
+// arrastra color de píxeles casi transparentes); el alfa es siempre su media.
 static int volcar_fila(int64_t ty, int64_t ancho_dst, const uint64_t *acc, const uint64_t *ncelda,
-                       uint8_t *rgb, uint8_t *alfa) {
+                       int premultiplicado, uint8_t *rgb, uint8_t *alfa) {
     for (int64_t tx = 0; tx < ancho_dst; tx++) {
         uint64_t n = ncelda[tx];
         if (!n) return 0;
         int64_t i = ty * ancho_dst + tx;
         if (rgb) {
-            rgb[i * 3] = (uint8_t)((acc[tx * 4] + n / 2) / n);
-            rgb[i * 3 + 1] = (uint8_t)((acc[tx * 4 + 1] + n / 2) / n);
-            rgb[i * 3 + 2] = (uint8_t)((acc[tx * 4 + 2] + n / 2) / n);
+            if (premultiplicado) {
+                uint64_t a = acc[tx * 4 + 3];
+                rgb[i * 3] = a ? (uint8_t)((acc[tx * 4] + a / 2) / a) : 0;
+                rgb[i * 3 + 1] = a ? (uint8_t)((acc[tx * 4 + 1] + a / 2) / a) : 0;
+                rgb[i * 3 + 2] = a ? (uint8_t)((acc[tx * 4 + 2] + a / 2) / a) : 0;
+            } else {
+                rgb[i * 3] = (uint8_t)((acc[tx * 4] + n / 2) / n);
+                rgb[i * 3 + 1] = (uint8_t)((acc[tx * 4 + 1] + n / 2) / n);
+                rgb[i * 3 + 2] = (uint8_t)((acc[tx * 4 + 2] + n / 2) / n);
+            }
         }
         if (alfa) alfa[i] = (uint8_t)((acc[tx * 4 + 3] + n / 2) / n);
     }
     return 1;
+}
+
+// Suma los tres canales de fila[desde, hasta) (RGB de 8 bits entrelazado) en
+// acumuladores de 64 bits: la suma es exacta. NEON con respaldo escalar; el
+// acumulador de 16 bits de los carriles se vuelca a 64 antes de desbordar.
+static void sumar_rgb(const uint8_t *fila, int64_t desde, int64_t hasta,
+                      uint64_t *sr, uint64_t *sg, uint64_t *sb) {
+    const uint8_t *p = fila + desde * 3;
+    int64_t n = hasta - desde;
+    uint64_t r = 0, g = 0, b = 0;
+    int64_t i = 0;
+#if IMAGEN_NEON
+    if (NEON_ACTIVO()) {
+        uint16x8_t ar = vdupq_n_u16(0), ag = vdupq_n_u16(0), ab = vdupq_n_u16(0);
+        int lote = 0;
+        for (; i + 16 <= n; i += 16) {
+            uint8x16x3_t v = vld3q_u8(p + i * 3);
+            ar = vpadalq_u8(ar, v.val[0]);
+            ag = vpadalq_u8(ag, v.val[1]);
+            ab = vpadalq_u8(ab, v.val[2]);
+            if (++lote == 64) {  // 64 x 510 < 65536: cada carril cabe en 16 bits
+                uint16_t t[8];
+                vst1q_u16(t, ar);
+                for (int k = 0; k < 8; k++) r += t[k];
+                vst1q_u16(t, ag);
+                for (int k = 0; k < 8; k++) g += t[k];
+                vst1q_u16(t, ab);
+                for (int k = 0; k < 8; k++) b += t[k];
+                ar = vdupq_n_u16(0);
+                ag = vdupq_n_u16(0);
+                ab = vdupq_n_u16(0);
+                lote = 0;
+            }
+        }
+        uint16_t t[8];
+        vst1q_u16(t, ar);
+        for (int k = 0; k < 8; k++) r += t[k];
+        vst1q_u16(t, ag);
+        for (int k = 0; k < 8; k++) g += t[k];
+        vst1q_u16(t, ab);
+        for (int k = 0; k < 8; k++) b += t[k];
+    }
+#endif
+    for (; i < n; i++) {
+        r += p[i * 3];
+        g += p[i * 3 + 1];
+        b += p[i * 3 + 2];
+    }
+    *sr = r;
+    *sg = g;
+    *sb = b;
 }
 
 // Decodifica f reduciendo por media de cajas a ancho_dst x alto_dst. Solo
@@ -1168,14 +1319,24 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
     }
 
     AEstado res = A_ERR_MEMORIA;
-    uint8_t *fila_rgb = a_malloc((size_t)f->ancho * 3);
-    uint8_t *fila_alfa = a_malloc((size_t)f->ancho);
+    int con_alfa = alfa != NULL;
+    // Formato común (RGB de 8 bits, sin máscara, índice ni /Decode efectivo):
+    // las muestras se suman tal cual, sin materializar una fila RGB intermedia.
+    int comun = !f->mascara && !f->indexed && f->bpc == 8 && decodifica_identidad(f) &&
+                f->componentes == 3 && f->espacio == IM_ESPACIO_RGB;
+    uint8_t *fila_rgb = NULL;
+    uint8_t *fila_alfa = NULL;
+    if (!comun) {
+        fila_rgb = a_malloc((size_t)f->ancho * 3);
+        if (con_alfa) fila_alfa = a_malloc((size_t)f->ancho);
+    }
     uint64_t *acc = a_calloc((size_t)ancho_dst * 4, sizeof(uint64_t));
     uint64_t *ncelda = a_calloc((size_t)ancho_dst, sizeof(uint64_t));
     int64_t *x0 = a_malloc((size_t)ancho_dst * sizeof(int64_t));
     int64_t *x1 = a_malloc((size_t)ancho_dst * sizeof(int64_t));
     uint8_t paleta_rgb[256][3];
-    if (!fila_rgb || !fila_alfa || !acc || !ncelda || !x0 || !x1) goto fin;
+    if ((!comun && (!fila_rgb || (con_alfa && !fila_alfa))) || !acc || !ncelda || !x0 || !x1)
+        goto fin;
 
     for (int64_t tx = 0; tx < ancho_dst; tx++) {
         x0[tx] = tx * f->ancho / ancho_dst;
@@ -1197,7 +1358,8 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
     for (int64_t y = 0; y < f->alto; y++) {
         int64_t ty = y * alto_dst / f->alto;
         if (ty != fila_dst) {
-            if (fila_dst >= 0 && !volcar_fila(fila_dst, ancho_dst, acc, ncelda, rgb, alfa)) {
+            if (fila_dst >= 0 &&
+                !volcar_fila(fila_dst, ancho_dst, acc, ncelda, con_alfa && !comun, rgb, alfa)) {
                 res = A_ERR_FORMATO;
                 break;
             }
@@ -1210,21 +1372,45 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
             res = A_ERR_FORMATO;
             break;
         }
+        if (comun) {
+            for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                uint64_t sr, sg, sb;
+                sumar_rgb(lf.fila, x0[tx], x1[tx], &sr, &sg, &sb);
+                uint64_t *a = acc + tx * 4;
+                a[0] += sr;
+                a[1] += sg;
+                a[2] += sb;
+                if (con_alfa) a[3] += 255u * (uint64_t)(x1[tx] - x0[tx]);
+                ncelda[tx] += (uint64_t)(x1[tx] - x0[tx]);
+            }
+            continue;
+        }
         fila_a_rgb(f, lf.fila, f->ancho, fila_rgb, fila_alfa, como_alfa, paleta_rgb);
-        if (alfa) {
+        if (con_alfa && rgb) {
+            // Color premultiplicado por el alfa de la muestra; se
+            // des-premultiplica al volcar.
             for (int64_t tx = 0; tx < ancho_dst; tx++) {
                 uint64_t *a = acc + tx * 4;
                 uint64_t sr = 0, sg = 0, sb = 0, sa = 0;
                 for (int64_t x = x0[tx]; x < x1[tx]; x++) {
                     const uint8_t *p = fila_rgb + x * 3;
-                    sr += p[0];
-                    sg += p[1];
-                    sb += p[2];
-                    sa += fila_alfa[x];
+                    uint64_t pa = fila_alfa[x];
+                    sr += (uint64_t)p[0] * pa;
+                    sg += (uint64_t)p[1] * pa;
+                    sb += (uint64_t)p[2] * pa;
+                    sa += pa;
                 }
                 a[0] += sr;
                 a[1] += sg;
                 a[2] += sb;
+                a[3] += sa;
+                ncelda[tx] += (uint64_t)(x1[tx] - x0[tx]);
+            }
+        } else if (con_alfa) {
+            for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                uint64_t *a = acc + tx * 4;
+                uint64_t sa = 0;
+                for (int64_t x = x0[tx]; x < x1[tx]; x++) sa += fila_alfa[x];
                 a[3] += sa;
                 ncelda[tx] += (uint64_t)(x1[tx] - x0[tx]);
             }
@@ -1246,7 +1432,7 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
         }
     }
     if (res == A_OK && fila_dst >= 0 &&
-        !volcar_fila(fila_dst, ancho_dst, acc, ncelda, rgb, alfa))
+        !volcar_fila(fila_dst, ancho_dst, acc, ncelda, con_alfa && !comun, rgb, alfa))
         res = A_ERR_FORMATO;
 
 fin:
@@ -1360,39 +1546,96 @@ static uint8_t redondo255(double v) {
     return (uint8_t)(v + 0.5);
 }
 
-static void bilineal(const ImagenReducida *im, double sx, double sy, uint8_t *rgb, int *alfa) {
-    double fx = floor(sx), fy = floor(sy);
-    int x0 = (int)fx, y0 = (int)fy;
-    double dx = sx - fx, dy = sy - fy;
-    int x1 = x0 + 1, y1 = y0 + 1;
-    if (x0 < 0) x0 = 0;
+// x / 255 redondeado, exacto para 0 <= x <= 65535 y sin división.
+static inline unsigned div255(unsigned x) {
+    return (x + 128u + ((x + 128u) >> 8)) >> 8;
+}
+
+// Parte y de la interpolación: las dos filas vecinas y sus pesos. Se resuelve
+// una vez por fila destino cuando la transformación no gira (inv.b == 0) y
+// una vez por píxel cuando sí.
+typedef struct {
+    size_t fila0, fila1;  // inicio de las dos filas
+    double dy, iy;       // peso de la fila inferior y su complemento
+} FilaBilin;
+
+static void fila_bilin(const ImagenReducida *im, double sy, FilaBilin *fb) {
+    double fy = floor(sy);
+    int y0 = (int)fy, y1 = y0 + 1;
+    fb->dy = sy - fy;
+    fb->iy = 1.0 - fb->dy;
     if (y0 < 0) y0 = 0;
-    if (x0 > im->ancho - 1) x0 = im->ancho - 1;
     if (y0 > im->alto - 1) y0 = im->alto - 1;
-    if (x1 < 0) x1 = 0;
     if (y1 < 0) y1 = 0;
-    if (x1 > im->ancho - 1) x1 = im->ancho - 1;
     if (y1 > im->alto - 1) y1 = im->alto - 1;
-    size_t i00 = ((size_t)y0 * (size_t)im->ancho + (size_t)x0) * 3;
-    size_t i10 = ((size_t)y0 * (size_t)im->ancho + (size_t)x1) * 3;
-    size_t i01 = ((size_t)y1 * (size_t)im->ancho + (size_t)x0) * 3;
-    size_t i11 = ((size_t)y1 * (size_t)im->ancho + (size_t)x1) * 3;
-    double w00 = (1.0 - dx) * (1.0 - dy);
-    double w10 = dx * (1.0 - dy);
-    double w01 = (1.0 - dx) * dy;
-    double w11 = dx * dy;
-    for (int c = 0; c < 3; c++)
-        rgb[c] = redondo255(w00 * im->rgb[i00 + c] + w10 * im->rgb[i10 + c] +
-                            w01 * im->rgb[i01 + c] + w11 * im->rgb[i11 + c]);
-    if (im->alfa) {
-        size_t a00 = (size_t)y0 * (size_t)im->ancho + (size_t)x0;
-        size_t a10 = (size_t)y0 * (size_t)im->ancho + (size_t)x1;
-        size_t a01 = (size_t)y1 * (size_t)im->ancho + (size_t)x0;
-        size_t a11 = (size_t)y1 * (size_t)im->ancho + (size_t)x1;
-        *alfa = (int)redondo255(w00 * im->alfa[a00] + w10 * im->alfa[a10] +
-                               w01 * im->alfa[a01] + w11 * im->alfa[a11]);
+    fb->fila0 = (size_t)y0 * (size_t)im->ancho;
+    fb->fila1 = (size_t)y1 * (size_t)im->ancho;
+}
+
+// Interpola en x con la parte y ya resuelta. Si alfa no es NULL, interpola
+// premultiplicado (R·a, G·a, B·a y a) y des-premultiplica: sin halo de color en
+// los bordes del /SMask. Con alfa NULL no se toca la máscara.
+static inline void bilineal_x(const ImagenReducida *im, const FilaBilin *fb, double sx,
+                              uint8_t *rgb, int *alfa) {
+    double fx = floor(sx);
+    int x0 = (int)fx, x1 = x0 + 1;
+    double dx = sx - fx;
+    if (x0 < 0) x0 = 0;
+    if (x0 > im->ancho - 1) x0 = im->ancho - 1;
+    if (x1 < 0) x1 = 0;
+    if (x1 > im->ancho - 1) x1 = im->ancho - 1;
+    double ix = 1.0 - dx;
+    double w00 = ix * fb->iy, w10 = dx * fb->iy;
+    double w01 = ix * fb->dy, w11 = dx * fb->dy;
+    size_t i00 = (fb->fila0 + (size_t)x0) * 3, i10 = (fb->fila0 + (size_t)x1) * 3;
+    size_t i01 = (fb->fila1 + (size_t)x0) * 3, i11 = (fb->fila1 + (size_t)x1) * 3;
+    if (alfa) {
+        size_t a00 = fb->fila0 + (size_t)x0, a10 = fb->fila0 + (size_t)x1;
+        size_t a01 = fb->fila1 + (size_t)x0, a11 = fb->fila1 + (size_t)x1;
+        double suma = w00 * im->alfa[a00] + w10 * im->alfa[a10] +
+                      w01 * im->alfa[a01] + w11 * im->alfa[a11];
+        *alfa = (int)redondo255(suma);
+        if (suma < 0.5) {
+            rgb[0] = rgb[1] = rgb[2] = 0;
+            *alfa = 0;
+            return;
+        }
+        double inv = 1.0 / suma;
+        for (int c = 0; c < 3; c++)
+            rgb[c] = redondo255((w00 * im->rgb[i00 + c] * im->alfa[a00] +
+                                 w10 * im->rgb[i10 + c] * im->alfa[a10] +
+                                 w01 * im->rgb[i01 + c] * im->alfa[a01] +
+                                 w11 * im->rgb[i11 + c] * im->alfa[a11]) * inv);
     } else {
-        *alfa = 255;
+        for (int c = 0; c < 3; c++)
+            rgb[c] = redondo255(w00 * im->rgb[i00 + c] + w10 * im->rgb[i10 + c] +
+                                w01 * im->rgb[i01 + c] + w11 * im->rgb[i11 + c]);
+    }
+}
+
+// Compone un píxel ya muestreado (alfa premultiplicado) sobre el lienzo.
+static inline void componer_pixel(uint8_t *datos8, float *datosf, int paso, int px, int py,
+                                  const uint8_t src[3], int a) {
+    if (a <= 0) return;
+    unsigned sa = (unsigned)a;
+    unsigned sr = div255((unsigned)src[0] * sa);
+    unsigned sg = div255((unsigned)src[1] * sa);
+    unsigned sb = div255((unsigned)src[2] * sa);
+    if (datos8) {
+        uint8_t *d = datos8 + (size_t)py * (size_t)paso + (size_t)px * 4;
+        unsigned resto = 255u - sa;
+        d[0] = (uint8_t)(sr + div255((unsigned)d[0] * resto));
+        d[1] = (uint8_t)(sg + div255((unsigned)d[1] * resto));
+        d[2] = (uint8_t)(sb + div255((unsigned)d[2] * resto));
+        d[3] = (uint8_t)(sa + div255((unsigned)d[3] * resto));
+    } else {
+        float *d = datosf + (size_t)py * (size_t)(paso / 4) + (size_t)px * 4;
+        float fa = (float)sa / 255.0f;
+        float resto = 1.0f - fa;
+        d[0] = (float)sr / 255.0f + d[0] * resto;
+        d[1] = (float)sg / 255.0f + d[1] * resto;
+        d[2] = (float)sb / 255.0f + d[2] * resto;
+        d[3] = fa + d[3] * resto;
     }
 }
 
@@ -1432,37 +1675,22 @@ AEstado imagen_dibujar_reducida(const ImagenReducida *im, Lienzo *l, Matriz m, R
     float *datosf = formato == LIENZO_F32 ? lienzo_datos_float(l) : NULL;
     if (!datos8 && !datosf) return A_ERR_FORMATO;
 
+    int con_alfa = im->alfa != NULL;
+    int fila_fija = inv.b == 0.0;  // sin giro: la parte y es constante por fila
     for (int py = py0; py < py1; py++) {
-        for (int px = px0; px < px1; px++) {
-            Punto u = matriz_aplica(inv, (Punto){px + 0.5, py + 0.5});
-            if (u.x < 0.0 || u.x > 1.0 || u.y < 0.0 || u.y > 1.0) continue;
-            double sx = u.x * im->ancho - 0.5;
-            double sy = (1.0 - u.y) * im->alto - 0.5;
+        double vx = inv.a * (px0 + 0.5) + inv.c * (py + 0.5) + inv.e;
+        double vy = inv.b * (px0 + 0.5) + inv.d * (py + 0.5) + inv.f;
+        if (fila_fija && (vy < 0.0 || vy > 1.0)) continue;
+        FilaBilin fb = {0, 0, 0.0, 0.0};
+        if (fila_fija) fila_bilin(im, (1.0 - vy) * im->alto - 0.5, &fb);
+        for (int px = px0; px < px1; px++, vx += inv.a, vy += inv.b) {
+            // Recorte fuera del píxel antes de muestrear.
+            if (vx < 0.0 || vx > 1.0 || vy < 0.0 || vy > 1.0) continue;
+            if (!fila_fija) fila_bilin(im, (1.0 - vy) * im->alto - 0.5, &fb);
             uint8_t src[3];
-            int a;
-            bilineal(im, sx, sy, src, &a);
-            if (a <= 0) continue;
-            // Composición "over" con alfa premultiplicado, como el lienzo.
-            unsigned sa = (unsigned)a;
-            unsigned sr = ((unsigned)src[0] * sa + 127u) / 255u;
-            unsigned sg = ((unsigned)src[1] * sa + 127u) / 255u;
-            unsigned sb = ((unsigned)src[2] * sa + 127u) / 255u;
-            if (datos8) {
-                uint8_t *d = datos8 + (size_t)py * (size_t)paso + (size_t)px * 4;
-                unsigned inv = 255u - sa;
-                d[0] = (uint8_t)(sr + (d[0] * inv + 127u) / 255u);
-                d[1] = (uint8_t)(sg + (d[1] * inv + 127u) / 255u);
-                d[2] = (uint8_t)(sb + (d[2] * inv + 127u) / 255u);
-                d[3] = (uint8_t)(sa + (d[3] * inv + 127u) / 255u);
-            } else {
-                float *d = datosf + (size_t)py * (size_t)(paso / 4) + (size_t)px * 4;
-                float fa = (float)sa / 255.0f;
-                float invf = 1.0f - fa;
-                d[0] = (float)sr / 255.0f + d[0] * invf;
-                d[1] = (float)sg / 255.0f + d[1] * invf;
-                d[2] = (float)sb / 255.0f + d[2] * invf;
-                d[3] = fa + d[3] * invf;
-            }
+            int a = 255;
+            bilineal_x(im, &fb, vx * im->ancho - 0.5, src, con_alfa ? &a : NULL);
+            componer_pixel(datos8, datosf, paso, px, py, src, a);
         }
     }
     return A_OK;

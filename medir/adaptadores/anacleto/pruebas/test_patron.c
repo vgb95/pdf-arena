@@ -386,12 +386,16 @@ static void pinta_siguiente(void *ctx, const Patron *hijo, Matriz m, Rect region
 
 static void prueba_limite_profundidad(void) {
     Patron *cadena[6];
+    // Primero se crean todos y después se enlazan: enlazar en el mismo bucle
+    // guardaba cadena[k+1] antes de inicializarlo (puntero indeterminado) y el
+    // recorrido lo desreferenciaba, que es el SEGFAULT del CI.
     for (int k = 0; k < 6; k++) {
         cadena[k] = patron_nuevo();
         patron_bbox(cadena[k], (Rect){0, 0, 10, 10});
         patron_paso(cadena[k], 10, 10);
-        if (k + 1 < 6) COMPRUEBA(patron_hijo(cadena[k], "A", cadena[k + 1], 1.0) == 0);
     }
+    for (int k = 0; k + 1 < 6; k++)
+        COMPRUEBA(patron_hijo(cadena[k], "A", cadena[k + 1], 1.0) == 0);
 
     Registro r = {0};
     PintorPatron *pp = pintor_patron_nuevo(3);
@@ -458,15 +462,18 @@ static void cuenta_color(void *ctx, Color c, Rect region) {
 static void prueba_babel(void) {
     enum { NIVELES = 6 };
     Patron *nivel[NIVELES];
+    // Primero se crean todos y después se enlazan: enlazar en el mismo bucle
+    // guardaba nivel[k+1] antes de inicializarlo (puntero indeterminado) y
+    // pinta_babel lo desreferencia, que es el SEGFAULT del CI.
     for (int k = 0; k < NIVELES; k++) {
         nivel[k] = patron_nuevo();
         patron_bbox(nivel[k], (Rect){0, 0, 10, 10});
         patron_paso(nivel[k], 10, 10);
         patron_fondo(nivel[k], (Color){1, 0, 0, 1});
-        if (k + 1 < NIVELES) {
-            COMPRUEBA(patron_hijo(nivel[k], "A", nivel[k + 1], 0.5) == 0);
-            COMPRUEBA(patron_hijo(nivel[k], "B", nivel[k + 1], 0.5) == 0);
-        }
+    }
+    for (int k = 0; k + 1 < NIVELES; k++) {
+        COMPRUEBA(patron_hijo(nivel[k], "A", nivel[k + 1], 0.5) == 0);
+        COMPRUEBA(patron_hijo(nivel[k], "B", nivel[k + 1], 0.5) == 0);
     }
     patron_fondo(nivel[NIVELES - 1], (Color){0.25f, 0.5f, 0.75f, 1});
 
@@ -487,6 +494,35 @@ static void prueba_babel(void) {
     pintor_patron_estadisticas(pp, &aciertos, &fallos_cache);
     COMPRUEBA(fallos_cache <= (size_t)8);
     COMPRUEBA(aciertos > (size_t)1000);
+
+    pintor_patron_libre(pp);
+    for (int k = 0; k < NIVELES; k++) patron_libre(nivel[k]);
+}
+
+// El recorrido del color medio apilaba de golpe todos los hijos de cada marco:
+// con dos hijos por nivel necesitaba 2·niveles+1 marcos. Con 40 niveles son 81,
+// más que el límite de 64, así que a partir del nivel 31 devolvía el fondo del
+// patrón (rojo) en vez del color del último nivel. Un marco por nivel lo evita.
+static void prueba_media_profunda(void) {
+    enum { NIVELES = 40 };
+    Patron *nivel[NIVELES];
+    // Como en las demás cadenas, se crean todos antes de enlazarlos: enlazar en
+    // el mismo bucle usaría nivel[k+1] sin inicializar.
+    for (int k = 0; k < NIVELES; k++) {
+        nivel[k] = patron_nuevo();
+        patron_bbox(nivel[k], (Rect){0, 0, 10, 10});
+        patron_paso(nivel[k], 10, 10);
+        patron_fondo(nivel[k], (Color){1, 0, 0, 1});
+    }
+    for (int k = 0; k + 1 < NIVELES; k++) {
+        COMPRUEBA(patron_hijo(nivel[k], "A", nivel[k + 1], 0.5) == 0);
+        COMPRUEBA(patron_hijo(nivel[k], "B", nivel[k + 1], 0.5) == 0);
+    }
+    patron_fondo(nivel[NIVELES - 1], (Color){0.25f, 0.5f, 0.75f, 1});
+
+    PintorPatron *pp = pintor_patron_nuevo(64);
+    Color c = patron_color_medio(pp, nivel[0], matriz_identidad());
+    COMPRUEBA(color_cerca(c, (Color){0.25f, 0.5f, 0.75f, 1}, 1e-5));
 
     pintor_patron_libre(pp);
     for (int k = 0; k < NIVELES; k++) patron_libre(nivel[k]);
@@ -540,6 +576,7 @@ int main(void) {
     prueba_limite_profundidad();
     prueba_ciclo();
     prueba_babel();
+    prueba_media_profunda();
     prueba_degenerados();
 
     if (fallos) {

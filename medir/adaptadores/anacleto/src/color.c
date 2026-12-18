@@ -2,9 +2,9 @@
 //
 // Ataca al fractal, la malla y el abismo: en esas páginas se convierten
 // millones de muestras. Todo lo caro se prepara una vez y queda en tablas de
-// 256 entradas como mucho: cada Indexed, cada función de tinte y cada /Decode
-// con función se convierten a 8 bits por componente, y después convertir un
-// píxel es multiplicar y buscar.
+// 256 entradas como mucho: cada Indexed y cada función de tinte se convierten
+// a 8 bits por componente, y después convertir un píxel es multiplicar y
+// buscar.
 //
 // No incluye anacleto.h a propósito: no depende del rasterizador y debe
 // compilarse solo, también antes de que pdf.h exista.
@@ -16,6 +16,7 @@
 #include <string.h>
 
 #define COLOR_MAX 16  // componentes que se manejan en la pila
+#define CAL_TABLA 256 // entradas de las tablas de CalGray y CalRGB
 
 // ------------------------------------------------------------------ funciones tipo 4
 
@@ -43,6 +44,15 @@ static void xyz_a_rgb(const float xyz[3], float *rgb) {
     rgb[2] = 0.0557f * xyz[0] - 0.2040f * xyz[1] + 1.0570f * xyz[2];
 }
 
+// XYZ del blanco del espacio adaptado al D65 que espera la matriz sRGB.
+static void xyz_a_rgb_espacio(const ColorEspacio *cs, const float xyz[3], float *rgb) {
+    float x[3];
+    x[0] = cs->adaptacion[0] * xyz[0] + cs->adaptacion[1] * xyz[1] + cs->adaptacion[2] * xyz[2];
+    x[1] = cs->adaptacion[3] * xyz[0] + cs->adaptacion[4] * xyz[1] + cs->adaptacion[5] * xyz[2];
+    x[2] = cs->adaptacion[6] * xyz[0] + cs->adaptacion[7] * xyz[1] + cs->adaptacion[8] * xyz[2];
+    xyz_a_rgb(x, rgb);
+}
+
 // DeviceCMYK a RGB. La especificación deja la fórmula al visor; esta es la
 // sustractiva clásica: el negro multiplica a los otros tres.
 static void cmyk_a_rgb(const float *e, float *rgb) {
@@ -50,6 +60,56 @@ static void cmyk_a_rgb(const float *e, float *rgb) {
     rgb[0] = (1.0f - e[0]) * k;
     rgb[1] = (1.0f - e[1]) * k;
     rgb[2] = (1.0f - e[2]) * k;
+}
+
+// Componentes de la entrada que convertir() puede llegar a leer de e: los del
+// espacio y, en ICCBased, los de su alternativo, que recorre la misma entrada.
+// Sirve para limpiar solo esa cola en vez de los COLOR_MAX de la pila.
+static int componentes_leidos(const ColorEspacio *cs) {
+    int leidos = 0;
+    int profundidad = 0;
+    while (cs && profundidad++ <= 16) {
+        int lee;
+        if (cs->tipo == CE_ICCBASED && cs->base) {
+            cs = cs->base;
+            continue;
+        }
+        switch (cs->tipo) {
+        case CE_RGB:
+        case CE_CALRGB:
+        case CE_LAB:
+            lee = 3;
+            break;
+        case CE_CMYK:
+            lee = 4;
+            break;
+        case CE_ICCBASED:
+            // Sin alternativo, /N decide entre gris, RGB y CMYK; con 2 o 3
+            // componentes se leen los tres primeros.
+            lee = cs->n == 1 ? 1 : cs->n >= 4 ? 4 : 3;
+            break;
+        default:
+            lee = cs->n;
+            break;
+        }
+        if (lee > leidos) leidos = lee;
+        break;
+    }
+    return leidos > COLOR_MAX ? COLOR_MAX : leidos;
+}
+
+// Tabla de 256 valores de CalGray/CalRGB evaluada en x, interpolando entre
+// entradas. Fuera de 0..1 devuelve los extremos.
+static float cal_evalua(const float *tabla, float x) {
+    float p, f;
+    int k;
+    if (!(x > 0.0f)) return tabla[0];
+    if (x >= 1.0f) return tabla[CAL_TABLA - 1];
+    p = x * (float)(CAL_TABLA - 1);
+    k = (int)p;
+    if (k >= CAL_TABLA - 1) return tabla[CAL_TABLA - 1];
+    f = p - (float)k;
+    return tabla[k] + f * (tabla[k + 1] - tabla[k]);
 }
 
 // Convierte un color a componentes RGB 0..1, recorriendo el espacio base si lo
@@ -72,28 +132,36 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
         break;
     case CE_CALGRAY: {
         float a = e[0];
-        float n = cs->negro[0];
         float xyz[3];
-        if (a < n) a = 0.0f;
-        else if (n < 1.0f) a = (a - n) / (1.0f - n);
-        a = a > 0.0f ? powf(a, cs->gamma[0]) : 0.0f;
+        if (cs->tabla_cal && a <= 1.0f) {
+            a = cal_evalua(cs->tabla_cal, a);
+        } else {
+            float n = cs->negro[0];
+            if (a < n) a = 0.0f;
+            else if (n < 1.0f) a = (a - n) / (1.0f - n);
+            a = a > 0.0f ? powf(a, cs->gamma[0]) : 0.0f;
+        }
         xyz[0] = cs->blanco[0] * a;
         xyz[1] = cs->blanco[1] * a;
         xyz[2] = cs->blanco[2] * a;
-        xyz_a_rgb(xyz, rgb);
+        xyz_a_rgb_espacio(cs, xyz, rgb);
         break;
     }
     case CE_CALRGB: {
         float comp[3];
         float xyz[3];
         for (i = 0; i < 3; i++) {
-            float v = e[i];
-            float n = cs->negro[i];
-            if (!(v > 0.0f)) v = 0.0f;
-            else if (v > 1.0f) v = 1.0f;
-            if (v < n) v = 0.0f;
-            else if (n < 1.0f) v = (v - n) / (1.0f - n);
-            comp[i] = powf(v, cs->gamma[i]);
+            if (cs->tabla_cal) {
+                comp[i] = cal_evalua(cs->tabla_cal + i * CAL_TABLA, e[i]);
+            } else {
+                float v = e[i];
+                float n = cs->negro[i];
+                if (!(v > 0.0f)) v = 0.0f;
+                else if (v > 1.0f) v = 1.0f;
+                if (v < n) v = 0.0f;
+                else if (n < 1.0f) v = (v - n) / (1.0f - n);
+                comp[i] = powf(v, cs->gamma[i]);
+            }
         }
         for (i = 0; i < 3; i++)
             xyz[i] = cs->matriz[3 * i] * comp[0] + cs->matriz[3 * i + 1] * comp[1] +
@@ -101,7 +169,7 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
         xyz[0] *= cs->blanco[0];
         xyz[1] *= cs->blanco[1];
         xyz[2] *= cs->blanco[2];
-        xyz_a_rgb(xyz, rgb);
+        xyz_a_rgb_espacio(cs, xyz, rgb);
         break;
     }
     case CE_LAB: {
@@ -116,8 +184,8 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
         else if (l > 100.0f) l = 100.0f;
         if (a < cs->rango[0]) a = cs->rango[0];
         else if (a > cs->rango[1]) a = cs->rango[1];
-        if (b < cs->rango[0]) b = cs->rango[0];
-        else if (b > cs->rango[1]) b = cs->rango[1];
+        if (b < cs->rango[2]) b = cs->rango[2];
+        else if (b > cs->rango[3]) b = cs->rango[3];
         fy = (l + 16.0f) / 116.0f;
         fx = fy + a / 500.0f;
         fz = fy - b / 200.0f;
@@ -127,19 +195,20 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
         xyz[0] = xr * cs->blanco[0];
         xyz[1] = yr * cs->blanco[1];
         xyz[2] = zr * cs->blanco[2];
-        xyz_a_rgb(xyz, rgb);
+        xyz_a_rgb_espacio(cs, xyz, rgb);
         break;
     }
     case CE_INDEXADO: {
-        int idx;
+        int idx, necesarios;
         float comp[COLOR_MAX];
         if (!cs->base || !cs->consulta) break;
         if (!(e[0] > 0.0f)) idx = 0;
         else if (e[0] >= (float)cs->hival) idx = cs->hival;
         else idx = (int)(e[0] + 0.5f);
-        // Se rellena entero: la base puede leer más componentes de los que
-        // trae la consulta y el resto debe valer 0, no basura.
-        for (j = 0; j < COLOR_MAX; j++)
+        // Solo se rellena lo que la base puede leer: la consulta cubre n_base
+        // componentes y lo que falte vale 0, no basura.
+        necesarios = componentes_leidos(cs->base);
+        for (j = 0; j < necesarios; j++)
             comp[j] = j < cs->n_base
                           ? (float)cs->consulta[(size_t)idx * (size_t)cs->n_base + (size_t)j] /
                                 255.0f
@@ -191,6 +260,10 @@ static void preparar_tabla1(ColorEspacio *cs) {
     uint8_t *tabla;
     int k;
     if (!cs || cs->n != 1) return;
+    // La tabla rápida solo cubre los índices 0..255: con un Indexed de hival
+    // mayor, color_convertir_uno recortaría el índice y nunca llegaría al
+    // camino general. Sin tabla, ese camino sí se usa.
+    if (cs->tipo == CE_INDEXADO && cs->hival > 255) return;
     tabla = malloc(256 * 3);
     if (!tabla) return;
     cs->escala1 = cs->tipo == CE_INDEXADO ? 1.0f : 255.0f;
@@ -211,17 +284,83 @@ static void preparar_tabla1(ColorEspacio *cs) {
     cs->tabla1 = tabla;
 }
 
+// Tabla de la parte no lineal de CalGray y CalRGB: punto negro, recorte y
+// gamma, 256 entradas por componente. Se prepara al crear el espacio porque
+// estos espacios convierten millones de muestras; después cada componente es
+// una búsqueda interpolada en vez de un powf.
+static void preparar_tabla_cal(ColorEspacio *cs) {
+    float *tabla;
+    int c, k;
+    if (!cs || (cs->tipo != CE_CALGRAY && cs->tipo != CE_CALRGB)) return;
+    tabla = malloc((size_t)cs->n * CAL_TABLA * sizeof *tabla);
+    if (!tabla) return;
+    for (c = 0; c < cs->n; c++) {
+        float n = cs->negro[c];
+        float g = cs->gamma[c];
+        for (k = 0; k < CAL_TABLA; k++) {
+            float v = (float)k / (float)(CAL_TABLA - 1);
+            if (v < n) v = 0.0f;
+            else if (n < 1.0f) v = (v - n) / (1.0f - n);
+            // CalGray protege el 0 (powf(0, 0) daría 1); CalRGB hace el
+            // cálculo directo tal cual.
+            if (cs->tipo == CE_CALGRAY && !(v > 0.0f)) tabla[c * CAL_TABLA + k] = 0.0f;
+            else tabla[c * CAL_TABLA + k] = powf(v, g);
+        }
+    }
+    free(cs->tabla_cal);
+    cs->tabla_cal = tabla;
+}
+
+// Adaptación cromática Bradford del blanco del espacio al D65 que espera la
+// matriz sRGB. Con el blanco ya en D65 queda la identidad.
+static void preparar_adaptacion(ColorEspacio *cs) {
+    static const float bradford[9] = {0.8951f,  0.2664f,  -0.1614f,
+                                     -0.7502f, 1.7135f,  0.0367f,
+                                     0.0389f,  -0.0685f, 1.0296f};
+    static const float bradford_inv[9] = {0.9869929f,  -0.1470543f, 0.1599627f,
+                                         0.4323053f,  0.5183603f,  0.0492912f,
+                                         -0.0085287f, 0.0400428f,  0.9684867f};
+    const float d65[3] = {0.9505f, 1.0f, 1.089f};
+    float src[3], dst[3], escala[3];
+    int i, j, k;
+    if (!cs) return;
+    // Con el blanco ya en D65 se deja la identidad exacta de nuevo_espacio().
+    if (cs->blanco[0] == d65[0] && cs->blanco[1] == d65[1] && cs->blanco[2] == d65[2]) return;
+    for (i = 0; i < 3; i++) {
+        src[i] = bradford[3 * i] * cs->blanco[0] + bradford[3 * i + 1] * cs->blanco[1] +
+                 bradford[3 * i + 2] * cs->blanco[2];
+        dst[i] =
+            bradford[3 * i] * d65[0] + bradford[3 * i + 1] * d65[1] + bradford[3 * i + 2] * d65[2];
+        escala[i] = fabsf(src[i]) > 1e-6f ? dst[i] / src[i] : 1.0f;
+    }
+    for (i = 0; i < 3; i++) {
+        for (j = 0; j < 3; j++) {
+            float v = 0.0f;
+            for (k = 0; k < 3; k++)
+                v += bradford_inv[3 * i + k] * escala[k] * bradford[3 * k + j];
+            cs->adaptacion[3 * i + j] = v;
+        }
+    }
+}
+
 void color_convertir(const ColorEspacio *cs, const float *entrada, int n, uint8_t *rgb) {
     float e[COLOR_MAX];
     float res[3];
-    int i;
+    int i, copiar, necesarios;
     if (!rgb) return;
     if (!cs) {
         rgb[0] = rgb[1] = rgb[2] = 0;
         return;
     }
-    for (i = 0; i < COLOR_MAX; i++) e[i] = 0.0f;
-    for (i = 0; i < cs->n && i < n && i < COLOR_MAX && entrada; i++) e[i] = entrada[i];
+    // Solo se limpia lo que convertir() puede leer; el resto de la pila no se
+    // toca (antes eran 16 floats por color).
+    necesarios = componentes_leidos(cs);
+    copiar = cs->n;
+    if (copiar > n) copiar = n;
+    if (copiar > COLOR_MAX) copiar = COLOR_MAX;
+    if (!entrada) copiar = 0;
+    for (i = 0; i < copiar; i++) e[i] = entrada[i];
+    for (; i < necesarios; i++) e[i] = 0.0f;
     convertir(cs, e, res, 0);
     rgb[0] = color_byte(res[0]);
     rgb[1] = color_byte(res[1]);
@@ -238,8 +377,9 @@ static ColorEspacio *nuevo_espacio(ColorTipo tipo, int n) {
     cs->escala1 = 255.0f;
     cs->gamma[0] = cs->gamma[1] = cs->gamma[2] = 1.0f;
     cs->matriz[0] = cs->matriz[4] = cs->matriz[8] = 1.0f;
-    cs->rango[0] = -100.0f;
-    cs->rango[1] = 100.0f;
+    cs->adaptacion[0] = cs->adaptacion[4] = cs->adaptacion[8] = 1.0f;
+    cs->rango[0] = cs->rango[2] = -100.0f;
+    cs->rango[1] = cs->rango[3] = 100.0f;
     return cs;
 }
 
@@ -269,7 +409,9 @@ ColorEspacio *color_calgray(const float blanco[3], const float negro[3], float g
     }
     if (negro) memcpy(cs->negro, negro, 3 * sizeof(float));
     cs->gamma[0] = gamma > 0.0f ? gamma : 1.0f;
+    preparar_adaptacion(cs);
     preparar_tabla1(cs);
+    preparar_tabla_cal(cs);
     return cs;
 }
 
@@ -287,11 +429,19 @@ ColorEspacio *color_calrgb(const float blanco[3], const float negro[3],
     if (negro) memcpy(cs->negro, negro, 3 * sizeof(float));
     if (gamma) memcpy(cs->gamma, gamma, 3 * sizeof(float));
     if (matriz) memcpy(cs->matriz, matriz, 9 * sizeof(float));
+    preparar_adaptacion(cs);
+    preparar_tabla_cal(cs);
     return cs;
 }
 
 ColorEspacio *color_lab(const float blanco[3], float rmin, float rmax) {
+    const float rango[4] = {rmin, rmax, rmin, rmax};
+    return color_lab_rango(blanco, rango);
+}
+
+ColorEspacio *color_lab_rango(const float blanco[3], const float rango[4]) {
     ColorEspacio *cs = nuevo_espacio(CE_LAB, 3);
+    float amin, amax, bmin, bmax;
     if (!cs) return NULL;
     if (blanco) {
         memcpy(cs->blanco, blanco, 3 * sizeof(float));
@@ -300,8 +450,15 @@ ColorEspacio *color_lab(const float blanco[3], float rmin, float rmax) {
         cs->blanco[1] = 1.0f;
         cs->blanco[2] = 0.8249f;
     }
-    cs->rango[0] = rmin < rmax ? rmin : rmax;
-    cs->rango[1] = rmin < rmax ? rmax : rmin;
+    amin = rango[0] < rango[1] ? rango[0] : rango[1];
+    amax = rango[0] < rango[1] ? rango[1] : rango[0];
+    bmin = rango[2] < rango[3] ? rango[2] : rango[3];
+    bmax = rango[2] < rango[3] ? rango[3] : rango[2];
+    cs->rango[0] = amin;
+    cs->rango[1] = amax;
+    cs->rango[2] = bmin;
+    cs->rango[3] = bmax;
+    preparar_adaptacion(cs);
     return cs;
 }
 
@@ -381,48 +538,6 @@ ColorEspacio *color_devicen(ColorEspacio *alterno, int n, ColorFuncion tinte, vo
 
 int color_componentes(const ColorEspacio *cs) {
     return cs ? cs->n : 0;
-}
-
-// ------------------------------------------------------------------ /Decode
-
-void transferencia_aplicar(const Transferencia *t, const float *entrada, float *salida) {
-    int i;
-    if (!t || !salida) return;
-    for (i = 0; i < t->n; i++) {
-        float x = entrada ? entrada[i] : 0.0f;
-        const float *tabla = t->tabla ? t->tabla[i] : NULL;
-        if (tabla) {
-            float d0 = t->dmin[i];
-            float d1 = t->dmax[i];
-            float p;
-            if (!(x > d0)) x = d0;
-            else if (x > d1) x = d1;
-            p = d1 > d0 ? (x - d0) / (d1 - d0) * 255.0f : 0.0f;
-            if (!(p < 255.0f)) {
-                salida[i] = tabla[255];
-            } else {
-                int k = (int)p;
-                float f = p - (float)k;
-                salida[i] = tabla[k] * (1.0f - f) + tabla[k + 1] * f;
-            }
-        } else {
-            salida[i] = t->min[i] + x * (t->max[i] - t->min[i]);
-        }
-    }
-}
-
-void transferencia_libre(Transferencia *t) {
-    int i;
-    if (!t) return;
-    if (t->tabla) {
-        for (i = 0; i < t->n; i++) free(t->tabla[i]);
-    }
-    free(t->tabla);
-    free(t->min);
-    free(t->max);
-    free(t->dmin);
-    free(t->dmax);
-    free(t);
 }
 
 // ------------------------------------------------------------------ lectura de PDF
@@ -551,16 +666,21 @@ static void leer_matriz(PdfDoc *d, const PdfObj *o, float m[9]) {
 
 // ------------------------------------------------------------------ funciones PDF
 
-// Función de PDF lista para evaluar. Los tipos 2 y 3 se interpretan aquí; el
-// tipo 4 se delega en el evaluador que registre el intérprete.
+// Función de PDF lista para evaluar. Los tipos 0, 1, 2 y 3 se interpretan
+// aquí; el tipo 4 se delega en el evaluador que registre el intérprete.
 typedef struct Funcion {
-    int tipo;        // 2, 3 o 4
+    int tipo;        // 0, 1, 2, 3 o 4
     int n, m;        // entradas y salidas
     float *dominio;  // 2n
-    // tipo 2
+    // tipos 1 y 2
     float *c0;
     float *c1;
     float exponente;
+    // tipo 0
+    uint8_t *muestras;  // datos del flujo, ya decodificados
+    size_t muestras_len;
+    int *tam;           // n tamaños de la tabla
+    int bits;           // BitsPerSample
     // tipo 3
     struct Funcion **subs;
     int n_subs;
@@ -580,6 +700,8 @@ static void funcion_libre(Funcion *f) {
     free(f->dominio);
     free(f->c0);
     free(f->c1);
+    free(f->muestras);
+    free(f->tam);
     free(f->limites);
     free(f->codificar);
     free(f->decodificar);
@@ -609,21 +731,85 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o) {
     int tipo;
     if (!o) return NULL;
     ft = obj_clave(d, o, "FunctionType");
-    tipo = obj_numero_p(ft) ? (int)obj_numero(ft) : 0;
-    // Los tipos 0 y 1 no se interpretan: se ignora la función.
-    if (tipo != 2 && tipo != 3 && tipo != 4) return NULL;
+    if (!obj_numero_p(ft)) return NULL;
+    tipo = (int)obj_numero(ft);
+    if (tipo < 0 || tipo > 4) return NULL;
     f = calloc(1, sizeof *f);
     if (!f) return NULL;
     f->tipo = tipo;
     f->n = 1;
     f->m = 1;
     f->exponente = 1.0f;
-    if (tipo == 2) {
-        int n0 = 0, n1 = 0, i;
+    if (tipo == 0) {
+        const PdfObj *r = pdf_resolver(d, o);
+        float *tam, *rango;
+        int ntam = 0, nr = 0, i;
+        size_t puntos = 1;
+        int valido = 1;
+        f->n = componentes_dominio(d, o);
+        if (f->n > COLOR_MAX) f->n = COLOR_MAX;
+        leer_dominio(d, f, o);
+        tam = numeros_array(d, obj_clave(d, o, "Size"), &ntam);
+        f->tam = malloc((size_t)f->n * sizeof *f->tam);
+        if (!f->dominio || !f->tam) {
+            free(tam);
+            funcion_libre(f);
+            return NULL;
+        }
+        for (i = 0; i < f->n; i++) {
+            int t = tam && i < ntam ? (int)tam[i] : 1;
+            f->tam[i] = t > 0 ? t : 1;
+        }
+        free(tam);
+        rango = numeros_array(d, obj_clave(d, o, "Range"), &nr);
+        f->m = nr >= 2 ? nr / 2 : 1;
+        if (f->m > COLOR_MAX) f->m = COLOR_MAX;
+        f->bits = (int)numero_clave(d, o, "BitsPerSample", 8);
+        if (f->bits < 1) f->bits = 1;
+        if (f->bits > 32) f->bits = 32;
+        // /Encode por defecto es [0 Size0-1 0 Size1-1 ...]; /Decode, /Range.
+        f->codificar = numeros_array(d, obj_clave(d, o, "Encode"), &f->n_codificar);
+        if (!f->codificar) {
+            f->codificar = malloc((size_t)2 * (size_t)f->n * sizeof(float));
+            f->n_codificar = f->codificar ? 2 * f->n : 0;
+            for (i = 0; f->codificar && i < f->n; i++) {
+                f->codificar[2 * i] = 0.0f;
+                f->codificar[2 * i + 1] = (float)(f->tam[i] - 1);
+            }
+        }
+        f->decodificar = numeros_array(d, obj_clave(d, o, "Decode"), &f->n_decodificar);
+        if (!f->decodificar) {
+            f->decodificar = malloc((size_t)2 * (size_t)f->m * sizeof(float));
+            f->n_decodificar = f->decodificar ? 2 * f->m : 0;
+            for (i = 0; f->decodificar && i < f->m; i++) {
+                f->decodificar[2 * i] = rango && 2 * i < nr ? rango[2 * i] : 0.0f;
+                f->decodificar[2 * i + 1] = rango && 2 * i + 1 < nr ? rango[2 * i + 1] : 1.0f;
+            }
+        }
+        free(rango);
+        f->muestras = pdf_stream(r, &f->muestras_len);
+        // Tamaño en 64 bits: puntos * m * bits no puede desbordar int, y si no
+        // caben los datos la función no se puede evaluar.
+        for (i = 0; i < f->n && valido; i++) {
+            if (puntos > SIZE_MAX / (size_t)f->tam[i]) valido = 0;
+            else puntos *= (size_t)f->tam[i];
+        }
+        if (valido && puntos > (f->muestras_len * 8) / ((size_t)f->bits * (size_t)f->m))
+            valido = 0;
+        if (!f->muestras || f->muestras_len == 0 || !f->codificar || !f->decodificar ||
+            !valido) {
+            funcion_libre(f);
+            return NULL;
+        }
+    } else if (tipo == 1 || tipo == 2) {
+        int n0 = 0, n1 = 0, nr = 0, i;
         float *c0 = numeros_array(d, obj_clave(d, o, "C0"), &n0);
         float *c1 = numeros_array(d, obj_clave(d, o, "C1"), &n1);
+        float *r = numeros_array(d, obj_clave(d, o, "Range"), &nr);
         f->m = n0 > n1 ? n0 : n1;
+        if (nr / 2 > f->m) f->m = nr / 2;  // el tipo 1 saca m de /Range
         if (f->m < 1) f->m = 1;
+        free(r);
         f->c0 = malloc((size_t)f->m * sizeof(float));
         f->c1 = malloc((size_t)f->m * sizeof(float));
         if (!f->c0 || !f->c1) {
@@ -672,8 +858,91 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o) {
         free(r);
         leer_dominio(d, f, o);
         f->obj4 = o;
+        // Sin evaluador de tipo 4 no se puede interpretar: mejor ignorar la
+        // función que inventar un tinte lineal.
+        if (!g_func4) {
+            funcion_libre(f);
+            return NULL;
+        }
     }
     return f;
+}
+
+// Lee `bits` bits big-endian en la posición `bit`; fuera de los datos, 0.
+static uint32_t muestra_bits(const uint8_t *datos, size_t len, size_t bit, int bits) {
+    uint32_t v = 0;
+    int k;
+    for (k = 0; k < bits; k++) {
+        size_t pos = bit + (size_t)k;
+        size_t byte = pos >> 3;
+        uint32_t b = byte < len ? (uint32_t)(datos[byte] >> (7 - (pos & 7))) & 1u : 0u;
+        v = (v << 1) | b;
+    }
+    return v;
+}
+
+// Tipo 0: tabla de muestras con interpolación multilineal. Solo se interpola en
+// las 4 primeras dimensiones (el resto se queda en la muestra más cercana) y
+// el orden 3 se trata como lineal.
+static void funcion0_eval(const Funcion *f, int n_in, const float *in, int n_out, float *out) {
+    float t[COLOR_MAX];
+    float acum[COLOR_MAX];
+    int i0[COLOR_MAX], i1[COLOR_MAX];
+    size_t paso[COLOR_MAX];
+    float maximo;
+    int i, j, e, n, nc, esquinas;
+    n = f->n > COLOR_MAX ? COLOR_MAX : f->n;
+    if (n < 1) {
+        for (j = 0; j < n_out; j++) out[j] = 0.0f;
+        return;
+    }
+    paso[0] = 1;
+    for (i = 1; i < n; i++) paso[i] = paso[i - 1] * (size_t)f->tam[i - 1];
+    for (i = 0; i < n; i++) {
+        float d0 = f->dominio ? f->dominio[2 * i] : 0.0f;
+        float d1 = f->dominio ? f->dominio[2 * i + 1] : 1.0f;
+        float e0 = f->codificar && 2 * i + 1 < f->n_codificar ? f->codificar[2 * i] : d0;
+        float e1 = f->codificar && 2 * i + 1 < f->n_codificar ? f->codificar[2 * i + 1] : d1;
+        float x = in && i < n_in ? in[i] : 0.0f;
+        float p;
+        if (!(x > d0)) x = d0;
+        else if (x > d1) x = d1;
+        p = d1 > d0 ? (x - d0) / (d1 - d0) * (e1 - e0) + e0 : e0;
+        if (!(p > 0.0f)) p = 0.0f;
+        else if (p > (float)(f->tam[i] - 1)) p = (float)(f->tam[i] - 1);
+        i0[i] = (int)p;
+        i1[i] = i0[i] < f->tam[i] - 1 ? i0[i] + 1 : i0[i];
+        t[i] = p - (float)i0[i];
+    }
+    for (j = 0; j < f->m; j++) acum[j] = 0.0f;
+    maximo = (float)((1ull << f->bits) - 1ull);
+    nc = n < 4 ? n : 4;
+    esquinas = 1 << nc;
+    for (e = 0; e < esquinas; e++) {
+        size_t indice = 0;
+        float peso = 1.0f;
+        for (i = 0; i < n; i++) {
+            int elegido;
+            if (i < nc) {
+                int alto = (e >> i) & 1;
+                elegido = alto ? i1[i] : i0[i];
+                peso *= alto ? t[i] : 1.0f - t[i];
+            } else {
+                elegido = i0[i];
+            }
+            indice += (size_t)elegido * paso[i];
+        }
+        for (j = 0; j < f->m; j++) {
+            size_t bit = (indice * (size_t)f->m + (size_t)j) * (size_t)f->bits;
+            float v = (float)muestra_bits(f->muestras, f->muestras_len, bit, f->bits) / maximo;
+            float d0 = f->decodificar && 2 * j + 1 < f->n_decodificar ? f->decodificar[2 * j] : 0.0f;
+            float d1 =
+                f->decodificar && 2 * j + 1 < f->n_decodificar ? f->decodificar[2 * j + 1] : 1.0f;
+            acum[j] += peso * (d0 + v * (d1 - d0));
+        }
+    }
+    for (j = 0; j < f->m && j < n_out; j++) out[j] = acum[j];
+    for (; j < n_out; j++) out[j] = 0.0f;
 }
 
 // Evalúa la función con n_in entradas y escribe n_out salidas.
@@ -681,6 +950,33 @@ static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out,
     int i, j;
     float x[COLOR_MAX];
     if (!f || !out) return;
+    if (f->tipo == 0) {
+        funcion0_eval(f, n_in, in, n_out, out);
+        return;
+    }
+    if (f->tipo == 1 || f->tipo == 2) {
+        // Los tipos 1 y 2 (potencia lineal) son los más comunes: solo miran la
+        // primera entrada y escriben min(m, n_out) salidas, sin preparar 16
+        // componentes.
+        float v = in && n_in > 0 && f->n > 0 ? in[0] : 0.0f;
+        float p;
+        int m;
+        if (f->dominio && f->n > 0) {
+            float d0 = f->dominio[0];
+            float d1 = f->dominio[1];
+            if (!(v > d0)) v = d0;
+            else if (v > d1) v = d1;
+        }
+        if (!f->c0 || !f->c1) {
+            for (j = 0; j < n_out; j++) out[j] = 0.0f;
+            return;
+        }
+        p = v > 0.0f ? powf(v, f->exponente) : 0.0f;
+        m = f->m < n_out ? f->m : n_out;
+        for (j = 0; j < m; j++) out[j] = f->c0[j] + p * (f->c1[j] - f->c0[j]);
+        for (; j < n_out; j++) out[j] = 0.0f;
+        return;
+    }
     for (i = 0; i < n_out; i++) out[i] = 0.0f;
     for (i = 0; i < COLOR_MAX; i++) x[i] = 0.0f;
     for (i = 0; i < f->n && i < n_in && i < COLOR_MAX && in; i++) x[i] = in[i];
@@ -692,13 +988,7 @@ static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out,
             else if (x[i] > d1) x[i] = d1;
         }
     }
-    if (f->tipo == 2) {
-        float p;
-        if (!f->c0 || !f->c1) return;
-        p = x[0] > 0.0f ? powf(x[0], f->exponente) : 0.0f;
-        for (j = 0; j < f->m && j < n_out; j++)
-            out[j] = f->c0[j] + p * (f->c1[j] - f->c0[j]);
-    } else if (f->tipo == 3) {
+    if (f->tipo == 3) {
         int k = 0;
         float b0, b1, t, entrada;
         float sub[COLOR_MAX];
@@ -723,12 +1013,8 @@ static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out,
             out[j] = d0 + sub[j] * (d1 - d0);
         }
     } else if (f->tipo == 4) {
-        if (g_func4) {
-            if (!g_func4(g_func4_ctx, f->obj4, f->n, x, n_out, out))
-                for (j = 0; j < n_out; j++) out[j] = 0.0f;
-        } else {
-            for (j = 0; j < n_out && j < COLOR_MAX; j++) out[j] = x[j];
-        }
+        if (g_func4 && !g_func4(g_func4_ctx, f->obj4, f->n, x, n_out, out))
+            for (j = 0; j < n_out; j++) out[j] = 0.0f;
     }
 }
 
@@ -786,15 +1072,15 @@ static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad) 
     if (!strcmp(nom, "Lab")) {
         const PdfObj *dic = obj_indice(d, obj, 1);
         float blanco[3] = {0.9642f, 1.0f, 0.8249f};
-        float rango[2] = {-100.0f, 100.0f};
+        float rango[4] = {-100.0f, 100.0f, -100.0f, 100.0f};
         const PdfObj *r = obj_clave(d, dic, "Range");
         int i;
         leer_tres(d, obj_clave(d, dic, "WhitePoint"), blanco);
-        for (i = 0; i < 2 && obj_array_p(r) && i < obj_largo(r); i++) {
+        for (i = 0; i < 4 && obj_array_p(r) && i < obj_largo(r); i++) {
             const PdfObj *v = obj_indice(d, r, i);
             if (obj_numero_p(v)) rango[i] = (float)obj_numero(v);
         }
-        return color_lab(blanco, rango[0], rango[1]);
+        return color_lab_rango(blanco, rango);
     }
     if (!strcmp(nom, "Indexed")) {
         ColorEspacio *base = espacio_pdf(d, obj_indice(d, obj, 1), profundidad + 1);
@@ -833,69 +1119,6 @@ static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad) 
     return NULL;  // Pattern (con o sin base) lo resuelve el módulo de dibujo
 }
 
-Transferencia *transferencia_pdf(PdfDoc *d, const PdfObj *decode, int n) {
-    Transferencia *t;
-    int i;
-    if (!d || !decode || n <= 0) return NULL;
-    decode = pdf_resolver(d, decode);
-    if (!obj_array_p(decode)) return NULL;
-    t = calloc(1, sizeof *t);
-    if (!t) return NULL;
-    t->n = n;
-    t->min = calloc((size_t)n, sizeof(float));
-    t->max = malloc((size_t)n * sizeof(float));
-    t->dmin = calloc((size_t)n, sizeof(float));
-    t->dmax = malloc((size_t)n * sizeof(float));
-    t->tabla = calloc((size_t)n, sizeof(float *));
-    if (!t->min || !t->max || !t->dmin || !t->dmax || !t->tabla) {
-        transferencia_libre(t);
-        return NULL;
-    }
-    for (i = 0; i < n; i++) {
-        const PdfObj *a = obj_indice(d, decode, 2 * i);
-        const PdfObj *b = obj_indice(d, decode, 2 * i + 1);
-        const PdfObj *fn = NULL;
-        t->min[i] = 0.0f;
-        t->max[i] = 1.0f;
-        t->dmin[i] = 0.0f;
-        t->dmax[i] = 1.0f;
-        if (a && obj_clave(d, a, "FunctionType")) fn = a;
-        else if (b && obj_clave(d, b, "FunctionType")) fn = b;
-        if (fn) {
-            Funcion *f = funcion_pdf(d, fn);
-            if (f) {
-                float *tabla = malloc(256 * sizeof(float));
-                if (tabla) {
-                    int k;
-                    t->dmin[i] = f->dominio ? f->dominio[0] : 0.0f;
-                    t->dmax[i] = f->dominio ? f->dominio[1] : 1.0f;
-                    for (k = 0; k < 256; k++) {
-                        float x = t->dmin[i] + (t->dmax[i] - t->dmin[i]) * (float)k / 255.0f;
-                        float y = 0.0f;
-                        funcion_eval(f, 1, &x, 1, &y);
-                        tabla[k] = y;
-                    }
-                    t->tabla[i] = tabla;
-                }
-                funcion_libre(f);
-                continue;
-            }
-        }
-        if (a && obj_numero_p(a)) t->min[i] = (float)obj_numero(a);
-        if (b && obj_numero_p(b)) t->max[i] = (float)obj_numero(b);
-    }
-    return t;
-}
-
-#else  // sin pdf.h
-
-Transferencia *transferencia_pdf(PdfDoc *d, const PdfObj *decode, int n) {
-    (void)d;
-    (void)decode;
-    (void)n;
-    return NULL;
-}
-
 #endif  // ANA_COLOR_CON_PDF
 
 // ------------------------------------------------------------------ entrada pública
@@ -916,6 +1139,7 @@ void color_espacio_libre(ColorEspacio *cs) {
     if (cs->tinte_propio && cs->tinte_ctx) funcion_libre((Funcion *)cs->tinte_ctx);
 #endif
     free(cs->tabla1);
+    free(cs->tabla_cal);
     free(cs->consulta);
     color_espacio_libre(cs->base);
     free(cs);

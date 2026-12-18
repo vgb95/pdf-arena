@@ -38,4 +38,16 @@ int jpeg_decodificar(Jpeg *j, uint8_t **rgb, int *ancho, int *alto);
 
 void jpeg_libre(Jpeg *j);
 
+#ifdef ANACLETO_PRUEBAS
+// Solo para las pruebas: fuerza la ruta NEON (1) o la escalar (0) para
+// compararlas. Sin NEON en el destino no hace nada.
+void jpeg_ruta_neon(int activo);
+
+// Solo para las pruebas: aplica la IDCT a un bloque 8x8 con la ruta activa.
+// `cuant` va en orden natural, como la de un DQT, y `dst` tiene `stride`
+// bytes por fila.
+void jpeg_prueba_idct(const int16_t *coef, const uint16_t *cuant, uint8_t *dst,
+                      int stride);
+#endif
+
 #endif  // ANACLETO_JPEG_H

@@ -286,6 +286,99 @@ static void prueba_recorte(void) {
               "recorte: caja del clip");
 }
 
+static void prueba_recorte_q(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // El clip instalado dentro de q no puede sobrevivir a Q.
+    ejecuta(&g, "q 0 0 10 10 re W n Q 0 0 m f", NULL);
+    comprueba(&g, g.ultimo_clip_n == 0, "recorte: Q descarta el clip");
+    comprueba(&g, g.ultimo_clip_caja.x0 == -INFINITY &&
+                      g.ultimo_clip_caja.y0 == -INFINITY &&
+                      g.ultimo_clip_caja.x1 == INFINITY &&
+                      g.ultimo_clip_caja.y1 == INFINITY,
+              "recorte: Q restaura la caja inicial");
+
+    // Un W sin pintar tampoco: Q restaura el estado anterior.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "q 0 0 10 10 re W Q 0 0 m f", NULL);
+    comprueba(&g, g.n_recortar == 0, "recorte: W sin pintar no se aplica");
+    comprueba(&g, g.ultimo_clip_n == 0, "recorte: W sin pintar no sobrevive a Q");
+
+    // Pero un W anterior a la q sí vuelve al salir de ella.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 10 10 re W q Q n 0 0 m f", NULL);
+    comprueba(&g, g.n_recortar == 1, "recorte: q/Q conserva el W anterior");
+    comprueba(&g, g.ultimo_clip_n == 1, "recorte: el W anterior sí se aplica");
+}
+
+static void prueba_recorte_anidado(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 100 100 re W n q 0 0 10 10 re W n Q 10 10 5 5 re f", NULL);
+    comprueba(&g, g.ultimo_clip_n == 1, "recorte: Q interno conserva el clip externo");
+    comprueba(&g, cerca(g.ultimo_clip_caja.x1, 100) && cerca(g.ultimo_clip_caja.y1, 100),
+              "recorte: caja externa intacta tras el Q interno");
+}
+
+static void prueba_indexado(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // hival negativo se acota a 0: el índice 0 sí puede leer la primera entrada.
+    ejecuta(&g, "[/Indexed /DeviceRGB -1 <FF0000>] cs 0 sc 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0),
+              "indexado: hival negativo se acota");
+    // Un índice negativo no debe indexar la paleta (antes desbordaba el offset).
+    ejecuta(&g, "[/Indexed /DeviceRGB -1 <FF0000>] cs -1 sc 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0) &&
+                      cerca(g.ultimo_color.b, 0),
+              "indexado: índice negativo no toca la paleta");
+}
+
+static void prueba_indexado_hival_alto(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // Paleta de 257 entradas con la última en rojo: sin la cota de 255, el
+    // índice 256 llegaría a leerla.
+    static char texto[4096];
+    static const char hex[] = "0123456789ABCDEF";
+    size_t k = 0;
+    const char *pre = "[/Indexed /DeviceRGB 256 <";
+    memcpy(texto + k, pre, strlen(pre));
+    k += strlen(pre);
+    for (int i = 0; i < 257 * 3; i++) {
+        unsigned v = i == 256 * 3 ? 0xFFu : 0u;
+        texto[k++] = hex[v >> 4];
+        texto[k++] = hex[v & 15];
+    }
+    const char *pos = ">] cs 256 sc 0 0 m f";
+    memcpy(texto + k, pos, strlen(pos));
+    k += strlen(pos);
+    texto[k] = 0;
+    int r = ejecuta(&g, texto, NULL);
+    comprueba(&g, r == A_OK, "indexado: hival alto, estado");
+    comprueba(&g, g.n_rellenar == 1, "indexado: hival alto, un relleno");
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0),
+              "indexado: hival 256 se acota a 255");
+}
+
+static void prueba_camino_reutiliza(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 m 10 0 l f 0 0 m 20 0 l f", NULL);
+    comprueba(&g, g.n_rellenar == 2, "camino: dos rellenos");
+    comprueba(&g, g.n_segmentos == 2, "camino: el segundo path empieza limpio");
+    comprueba(&g, cerca(g.segmentos[1].p0.x, 20),
+              "camino: el segundo path no hereda el primero");
+}
+
+static void prueba_q_sin_suelo(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    int r = ejecuta(&g, "Q Q 0 0 m f", NULL);
+    comprueba(&g, r == A_OK, "Q: sin q no rompe");
+    comprueba(&g, g.n_rellenar == 1, "Q: sin q sigue dibujando");
+}
+
 static void prueba_guion(void) {
     Grabador g;
     memset(&g, 0, sizeof g);
@@ -367,6 +460,12 @@ int main(void) {
     prueba_cadenas();
     prueba_imagen_inline();
     prueba_recorte();
+    prueba_recorte_q();
+    prueba_recorte_anidado();
+    prueba_indexado();
+    prueba_indexado_hival_alto();
+    prueba_camino_reutiliza();
+    prueba_q_sin_suelo();
     prueba_guion();
     prueba_grosor();
     prueba_reglas();

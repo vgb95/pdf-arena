@@ -74,6 +74,13 @@ static long suma_alfa(const Lienzo *l) {
     return suma;
 }
 
+// La mezcla fuente-sobre en 8 bits: div255(src*a + dst*(255-a)). Es el oráculo
+// contra el que se comprueba el atajo de la ruta opaca.
+static int mezcla255(int src, int dst, int a) {
+    int x = src * a + dst * (255 - a);
+    return (x + 1 + (x >> 8)) >> 8;
+}
+
 // Dos lienzos con las mismas dimensiones, paso y contenido byte a byte.
 static int lienzos_iguales(const Lienzo *a, const Lienzo *b) {
     if (lienzo_ancho(a) != lienzo_ancho(b) || lienzo_alto(a) != lienzo_alto(b) ||
@@ -274,6 +281,23 @@ static void prueba_mascara_recorte(void) {
     lienzo_borrar(e.l);
     pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
     comprueba(suma_alfa(e.l) == 8 * 255, "máscara: al quitarla se dibuja todo");
+    escena_libre(e);
+}
+
+// La máscara multiplica cada canal con la división exacta por 255: el valor
+// esperado se calcula a mano (src*mascara/255, redondeado hacia abajo).
+static void prueba_mascara_exacta(void) {
+    Escena e = escena_u8(4, 1);
+    ruta_rect(e.r, 0, 0, 4, 1);
+    static const uint8_t mascara[4] = {255, 128, 64, 0};
+    pintor_clip_mascara(e.p, mascara, 4);
+    // 0.5, 0.25 y 0.75 en 8 bits son 128, 64 y 191; el alfa del color es 255.
+    pintor_color_relleno(e.p, (Color){0.5f, 0.25f, 0.75f, 1});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_pixel(e.l, 0, 0, 128, 64, 191, 255, 0, "máscara exacta: 255 no cambia");
+    espera_pixel(e.l, 1, 0, 64, 32, 95, 128, 0, "máscara exacta: 128");
+    espera_pixel(e.l, 2, 0, 32, 16, 47, 64, 0, "máscara exacta: 64");
+    espera_pixel(e.l, 3, 0, 0, 0, 0, 0, 0, "máscara exacta: 0 tapa");
     escena_libre(e);
 }
 
@@ -580,6 +604,24 @@ static void prueba_guiones(void) {
     lienzo_libre(b);
 }
 
+// Periodo subpíxel: el trazo se pinta continuo con la opacidad media del
+// patrón (primer momento del tramo encendido), así que la suma de alfa es la
+// fracción encendida por el área, salvo el redondeo del tono a 8 bits.
+static void prueba_guion_subpixel(void) {
+    const double patron[2] = {0.01, 0.01};
+    Escena e = escena_u8(64, 8);
+    pintor_grosor(e.p, 2);
+    ruta_mover(e.r, 0, 4);
+    ruta_linea(e.r, 64, 4);
+    pintor_guion(e.p, patron, 2, 0);
+    pintor_trazar(e.p, e.r);
+    long area = 64 * 2;  // la línea de grosor 2 cubre dos filas enteras
+    long ideal = area * 255 / 2;
+    comprueba(labs(suma_alfa(e.l) - ideal) <= area * 3,
+              "guion subpíxel: el tono medio es la fracción encendida");
+    escena_libre(e);
+}
+
 // ------------------------------------------------------------------ matrices
 
 static Lienzo *rect_matriz(Matriz m, double x, double y, double ancho, double alto, int ancho_l,
@@ -686,6 +728,67 @@ static void prueba_color_y_opacidad(void) {
     pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
     comprueba(suma_alfa(e.l) == 0, "opacidad 0: no se dibuja nada");
     escena_libre(e);
+}
+
+// La ruta opaca escribe el color tal cual donde la cobertura es plena, y donde
+// es parcial mezcla con la fórmula de siempre.
+static void prueba_opaco(void) {
+    // Primero el triángulo solo, sobre lienzo transparente: ahí el alfa que
+    // queda es exactamente la cobertura de cada píxel.
+    Escena c = escena_u8(16, 16);
+    ruta_triangulo(c.r);
+    pintor_color_relleno(c.p, (Color){1, 0, 0, 1});
+    pintor_rellenar(c.p, c.r, REGLA_NO_NULA);
+    int aa = pixel(c.l, 3, 0)[3];
+    comprueba(aa > 0 && aa < 255, "opaco: la diagonal deja cobertura parcial");
+
+    // Ahora el mismo triángulo rojo opaco sobre un fondo verde opaco.
+    Escena e = escena_u8(16, 16);
+    ruta_rect(e.r, 0, 0, 16, 16);
+    pintor_color_relleno(e.p, (Color){0, 1, 0, 1});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    ruta_reiniciar(e.r);
+    ruta_triangulo(e.r);
+    pintor_color_relleno(e.p, (Color){1, 0, 0, 1});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_pixel(e.l, 0, 0, 255, 0, 0, 255, 0, "opaco: la cobertura plena tapa el fondo");
+    espera_pixel(e.l, 2, 0, 255, 0, 0, 255, 0, "opaco: otra columna plena");
+    espera_pixel(e.l, 3, 0, mezcla255(255, 0, aa), mezcla255(0, 255, aa), 0,
+                 mezcla255(255, 255, aa), 0, "opaco: la cobertura parcial mezcla");
+    escena_libre(c);
+    escena_libre(e);
+}
+
+// El atajo opaco tiene que dar exactamente lo mismo que la mezcla general. Se
+// compara el relleno normal con el mismo relleno pasado por una máscara toda a
+// 255: la máscara no cambia la cobertura, pero obliga a multiplicar píxel a
+// píxel (y desactiva el atajo de rectángulos).
+static void prueba_opaco_igual_que_mezcla(void) {
+    Ruta *r = ruta_nueva();
+    ruta_circulo(r, 20, 20, 12);
+    ruta_rect(r, 4, 30, 20, 8);
+
+    Lienzo *atajo = lienzo_nuevo(40, 40);
+    Pintor *pa = pintor_nuevo(atajo);
+    pintor_color_relleno(pa, (Color){0.4f, 0.7f, 0.2f, 1});
+    pintor_rellenar(pa, r, REGLA_NO_NULA);
+
+    Lienzo *general = lienzo_nuevo(40, 40);
+    Pintor *pb = pintor_nuevo(general);
+    uint8_t mascara[40 * 40];
+    memset(mascara, 255, sizeof mascara);
+    pintor_color_relleno(pb, (Color){0.4f, 0.7f, 0.2f, 1});
+    pintor_clip_mascara(pb, mascara, 40);
+    pintor_rellenar(pb, r, REGLA_NO_NULA);
+
+    comprueba(lienzos_iguales(atajo, general),
+              "opaco: el atajo coincide bit a bit con la mezcla general");
+    comprueba(suma_alfa(atajo) > 0, "opaco: la escena dibuja algo");
+    ruta_libre(r);
+    pintor_libre(pa);
+    pintor_libre(pb);
+    lienzo_libre(atajo);
+    lienzo_libre(general);
 }
 
 // ------------------------------------------------------------------ lienzo F32
@@ -800,6 +903,75 @@ static void prueba_a_rgb(void) {
     lienzo_libre(l);
 }
 
+// Filas anchas (más de 16 píxeles U8 y de 4 F32): el camino vectorizado tiene
+// que coincidir con la fórmula escalar en todos los píxeles.
+static void prueba_a_rgb_ancho(void) {
+    enum { ANCHO = 37, ALTO = 3 };
+    uint8_t rgb[ANCHO * ALTO * 3];
+
+    Lienzo *l = lienzo_nuevo(ANCHO, ALTO);
+    uint8_t *d = lienzo_datos(l);
+    for (int y = 0; y < ALTO; y++)
+        for (int x = 0; x < ANCHO; x++) {
+            uint8_t *q = d + (size_t)y * (size_t)lienzo_paso(l) + (size_t)x * 4;
+            q[0] = (uint8_t)(x * 7);
+            q[1] = (uint8_t)(y * 90 + x * 3);
+            q[2] = (uint8_t)(255 - x * 5);
+            q[3] = (uint8_t)(x * 5 + y * 17);
+        }
+    lienzo_a_rgb(l, rgb);
+    int bien = 1;
+    for (int y = 0; y < ALTO; y++)
+        for (int x = 0; x < ANCHO; x++) {
+            const uint8_t *q = pixel(l, x, y);
+            int a = q[3];
+            int er = q[0] + 255 - a;
+            int eg = q[1] + 255 - a;
+            int eb = q[2] + 255 - a;
+            if (er > 255) er = 255;
+            if (eg > 255) eg = 255;
+            if (eb > 255) eb = 255;
+            const uint8_t *o = rgb + (size_t)(y * ANCHO + x) * 3;
+            if (o[0] != er || o[1] != eg || o[2] != eb) bien = 0;
+        }
+    comprueba(bien, "a_rgb: la fila U8 vectorizada coincide con la fórmula");
+    lienzo_libre(l);
+
+    // F32: canales que pasan del blanco compuesto y alfas variadas.
+    Lienzo *f = lienzo_nuevo_float(ANCHO, ALTO);
+    float *fd = lienzo_datos_float(f);
+    for (int y = 0; y < ALTO; y++)
+        for (int x = 0; x < ANCHO; x++) {
+            float *q = fd + (size_t)y * (size_t)(lienzo_paso(f) / 4) + (size_t)x * 4;
+            q[0] = (float)x / 36.0f;
+            q[1] = (float)y / 2.0f;
+            q[2] = 1.0f - (float)x / 36.0f;
+            q[3] = (float)x / 36.0f * 0.5f;
+        }
+    lienzo_a_rgb(f, rgb);
+    bien = 1;
+    for (int y = 0; y < ALTO; y++)
+        for (int x = 0; x < ANCHO; x++) {
+            const float *q = pixel_float(f, x, y);
+            float a = q[3];
+            float r = (q[0] + 1.0f - a) * 255.0f;
+            float g = (q[1] + 1.0f - a) * 255.0f;
+            float b = (q[2] + 1.0f - a) * 255.0f;
+            if (r < 0) r = 0;
+            if (r > 255) r = 255;
+            if (g < 0) g = 0;
+            if (g > 255) g = 255;
+            if (b < 0) b = 0;
+            if (b > 255) b = 255;
+            const uint8_t *o = rgb + (size_t)(y * ANCHO + x) * 3;
+            if (o[0] != (uint8_t)(r + 0.5f) || o[1] != (uint8_t)(g + 0.5f) ||
+                o[2] != (uint8_t)(b + 0.5f))
+                bien = 0;
+        }
+    comprueba(bien, "a_rgb: la fila F32 vectorizada coincide con la fórmula");
+    lienzo_libre(f);
+}
+
 // ------------------------------------------------------------------ bandas
 
 // El rango de filas se puede repartir en bandas: juntas dan exactamente lo
@@ -874,6 +1046,48 @@ static void prueba_bandas(void) {
     lienzo_libre(fb);
 }
 
+// La memoria de relleno que se conserva en el pintor no arrastra restos entre
+// dibujos: rellenar dos formas seguidas da lo mismo que estrenar pintor.
+static void prueba_memoria_reutilizada(void) {
+    Ruta *grande = ruta_nueva();
+    ruta_circulo(grande, 20, 20, 14);
+    Ruta *pequena = ruta_nueva();
+    ruta_mover(pequena, 2, 2);
+    ruta_linea(pequena, 30, 8);
+    ruta_linea(pequena, 8, 30);
+    ruta_cerrar(pequena);
+
+    Lienzo *a = lienzo_nuevo(40, 40);
+    Pintor *pa = pintor_nuevo(a);
+    pintor_rellenar(pa, grande, REGLA_NO_NULA);
+    lienzo_borrar(a);
+    pintor_rellenar(pa, pequena, REGLA_NO_NULA);
+
+    Lienzo *b = lienzo_nuevo(40, 40);
+    Pintor *pb = pintor_nuevo(b);
+    pintor_rellenar(pb, pequena, REGLA_NO_NULA);
+
+    comprueba(lienzos_iguales(a, b), "memoria: reutilizar el pintor no arrastra restos");
+    comprueba(suma_alfa(b) > 0, "memoria: la segunda forma dibuja algo");
+
+    // Y al revés: la forma pequeña tampoco deja restos para la grande.
+    lienzo_borrar(a);
+    lienzo_borrar(b);
+    pintor_rellenar(pa, pequena, REGLA_NO_NULA);
+    lienzo_borrar(a);
+    pintor_rellenar(pa, grande, REGLA_NO_NULA);
+    pintor_rellenar(pb, grande, REGLA_NO_NULA);
+    comprueba(lienzos_iguales(a, b),
+              "memoria: el relleno grande tras el pequeño coincide con el limpio");
+
+    ruta_libre(grande);
+    ruta_libre(pequena);
+    pintor_libre(pa);
+    pintor_libre(pb);
+    lienzo_libre(a);
+    lienzo_libre(b);
+}
+
 static void prueba_bandas_trazo(void) {
     Ruta *r = ruta_nueva();
     ruta_mover(r, 10, 10);
@@ -910,6 +1124,7 @@ int main(void) {
     prueba_recorte();
     prueba_pila_recorte();
     prueba_mascara_recorte();
+    prueba_mascara_exacta();
     prueba_triangulo();
     prueba_reglas_anidadas();
     prueba_circulo();
@@ -918,13 +1133,18 @@ int main(void) {
     prueba_extremo_punto();
     prueba_trazo_cerrado();
     prueba_guiones();
+    prueba_guion_subpixel();
     prueba_matrices();
     prueba_color_y_opacidad();
+    prueba_opaco();
+    prueba_opaco_igual_que_mezcla();
     prueba_lienzo_float();
     prueba_paso();
     prueba_limpiar_zona();
     prueba_a_rgb();
+    prueba_a_rgb_ancho();
     prueba_bandas();
+    prueba_memoria_reutilizada();
     prueba_bandas_trazo();
     if (fallos == 0) {
         printf("raster: %d comprobaciones, todo correcto\n", comprobaciones);

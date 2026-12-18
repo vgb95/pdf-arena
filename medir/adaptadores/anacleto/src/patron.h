@@ -112,8 +112,10 @@ void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
                    PintaCelda cb, void *ctx);
 
 // Color medio de una celda de `p`, calculado recursivamente sobre los hijos
-// ponderados y memoizado. `m` solo interviene, por su parte lineal, en la clave de
-// la caché: el modelo de pesos es invariante a la matriz.
+// ponderados y memoizado. El recorrido es iterativo y usa como mucho un marco
+// por nivel de anidamiento (el mismo límite que el pintado). `m` solo
+// interviene, por su parte lineal, en la clave de la caché: el modelo de pesos
+// es invariante a la matriz.
 Color patron_color_medio(PintorPatron *pp, const Patron *p, Matriz m);
 
 #endif  // ANACLETO_PATRON_H

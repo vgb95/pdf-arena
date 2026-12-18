@@ -16,6 +16,33 @@
 
 #include "anacleto.h"
 
+// NEON en AArch64; en el resto se usa el camino escalar. JPEG_SIN_NEON lo
+// desactiva para comparar las dos rutas.
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(JPEG_SIN_NEON)
+#include <arm_neon.h>
+#define JPEG_NEON 1
+#else
+#define JPEG_NEON 0
+#endif
+
+// Interruptor de la ruta NEON, solo para las pruebas.
+#if JPEG_NEON
+static int neon_activo = 1;
+#define NEON_ACTIVO() (neon_activo != 0)
+#else
+#define NEON_ACTIVO() 0
+#endif
+
+#ifdef ANACLETO_PRUEBAS
+void jpeg_ruta_neon(int activo) {
+#if JPEG_NEON
+    neon_activo = activo ? 1 : 0;
+#else
+    (void)activo;
+#endif
+}
+#endif
+
 #define MAXC 4     // componentes como mucho
 #define MAXQT 4    // tablas de cuantización
 #define MAXHT 4    // tablas Huffman de cada clase (DC o AC)
@@ -37,12 +64,19 @@ static const uint8_t zigzag[64] = {
 
 // ------------------------------------------------------------------ tipos
 
+// Tabla Huffman de dos niveles: la tabla rápida de 10 bits resuelve los
+// códigos cortos de una vez y, para los largos, cada prefijo tiene su
+// subtabla con los bits restantes.
+#define HUFF_RAPIDA 10
+#define HUFF_EXTRA (16 - HUFF_RAPIDA)
+#define HUFF_SUBTABLA (256 << HUFF_EXTRA)
+
 typedef struct {
     int valida;
-    uint16_t lut[256];      // (longitud << 8) | valor; 0 = código largo
-    int32_t maxcode[18];
-    int32_t mincode[18];
-    int valptr[18];
+    uint16_t lut[1 << HUFF_RAPIDA];       // (longitud << 8) | valor; 0 = largo
+    uint16_t sub_base[1 << HUFF_RAPIDA];  // inicio de la subtabla del prefijo
+    uint8_t sub_extra[1 << HUFF_RAPIDA];  // bits de subtabla (0 = no hay)
+    uint16_t sublut[HUFF_SUBTABLA];
     uint8_t valores[256];
 } TablaHuff;
 
@@ -72,13 +106,14 @@ typedef struct {
     int ss, se, ah, al;
 } Escaneo;
 
-// Lector de bits sobre los datos entrópicos, con desescape de 0xFF 0x00.
-// Al toparse con un marcador (o el final) deja de consumir y completa con
-// ceros: así un JPEG truncado termina de decodificarse sin desbordar.
+// Lector de bits sobre los datos entrópicos, con desescape de 0xFF 0x00 y un
+// acumulador de 64 bits que se rellena byte a byte. Al toparse con un marcador
+// (o el final) deja de consumir y completa con ceros: así un JPEG truncado
+// termina de decodificarse sin desbordar.
 typedef struct {
     const uint8_t *datos;
     size_t pos, fin;
-    uint32_t acc;
+    uint64_t acc;   // bits pendientes en los bits altos
     int nbits;
     int marcador;
 } BitLector;
@@ -141,7 +176,7 @@ static int extiende(int v, int s) {
 // ------------------------------------------------------------------ lector de bits
 
 static void bit_rellena(BitLector *b) {
-    while (b->nbits <= 24 && !b->marcador) {
+    while (b->nbits <= 56 && !b->marcador) {
         uint8_t c;
         if (b->pos >= b->fin) {
             b->marcador = 1;
@@ -161,7 +196,7 @@ static void bit_rellena(BitLector *b) {
         } else {
             b->pos++;
         }
-        b->acc |= (uint32_t)c << (24 - b->nbits);
+        b->acc |= (uint64_t)c << (56 - b->nbits);
         b->nbits += 8;
     }
 }
@@ -170,8 +205,10 @@ static uint32_t bit_mira(BitLector *b, int n) {
     if (n <= 0) return 0;
     if (b->nbits < n) bit_rellena(b);
     if (b->nbits < n)
-        return b->nbits > 0 ? (b->acc >> (32 - b->nbits)) << (n - b->nbits) : 0;
-    return b->acc >> (32 - n);
+        return b->nbits > 0
+                   ? (uint32_t)((b->acc >> (64 - b->nbits)) << (n - b->nbits))
+                   : 0;
+    return (uint32_t)(b->acc >> (64 - n));
 }
 
 static void bit_consume(BitLector *b, int n) {
@@ -191,12 +228,14 @@ static uint32_t bit_lee(BitLector *b, int n) {
     if (b->nbits < n) bit_rellena(b);
     if (b->nbits < n) {
         // Marcador o final: se completa con ceros y se consume lo que haya.
-        r = b->nbits > 0 ? (b->acc >> (32 - b->nbits)) << (n - b->nbits) : 0;
+        r = b->nbits > 0
+                ? (uint32_t)((b->acc >> (64 - b->nbits)) << (n - b->nbits))
+                : 0;
         b->acc = 0;
         b->nbits = 0;
         return r;
     }
-    r = b->acc >> (32 - n);
+    r = (uint32_t)(b->acc >> (64 - n));
     b->acc <<= n;
     b->nbits -= n;
     return r;
@@ -218,62 +257,90 @@ static void bit_sincroniza(BitLector *b) {
 
 static void construye_huff(TablaHuff *t, const uint8_t *cuentas, const uint8_t *valores) {
     int l, i, k = 0, total = 0;
-    int32_t codigo = 0;
+    uint32_t codigo = 0;
+    int pre, offset;
 
     memset(t, 0, sizeof *t);
     for (l = 0; l < 16; l++) total += cuentas[l];
     for (i = 0; i < total; i++) t->valores[i] = valores[i];
+    t->valida = total > 0;
 
+    // Primera pasada: códigos cortos en la tabla rápida y tamaño de la
+    // subtabla de cada prefijo largo.
     for (l = 1; l <= 16; l++) {
-        int n = cuentas[l - 1];
-        if (n) {
-            t->valptr[l] = k;
-            t->mincode[l] = codigo;
-            codigo += n;
-            k += n;
-            t->maxcode[l] = codigo - 1;
-        } else {
-            t->maxcode[l] = -1;
-            t->mincode[l] = 0;
+        for (i = 0; i < cuentas[l - 1]; i++, k++, codigo++) {
+            if (l <= HUFF_RAPIDA) {
+                int relleno = 1 << (HUFF_RAPIDA - l);
+                int base = (int)(codigo << (HUFF_RAPIDA - l));
+                uint16_t entrada = (uint16_t)((l << 8) | t->valores[k]);
+                int r;
+                for (r = 0; r < relleno; r++) t->lut[base + r] = entrada;
+            } else {
+                pre = (int)(codigo >> (l - HUFF_RAPIDA));
+                if (l - HUFF_RAPIDA > t->sub_extra[pre])
+                    t->sub_extra[pre] = (uint8_t)(l - HUFF_RAPIDA);
+            }
         }
         codigo <<= 1;
     }
-    t->maxcode[17] = 0x7FFFFFFF;
-    t->valida = total > 0;
 
-    // Tabla rápida de 8 bits.
+    // Las subtablas se reparten seguidas, en orden de prefijo.
+    offset = 0;
+    for (pre = 0; pre < (1 << HUFF_RAPIDA); pre++) {
+        if (t->sub_extra[pre]) {
+            t->sub_base[pre] = (uint16_t)offset;
+            offset += 1 << t->sub_extra[pre];
+        }
+    }
+
+    // Segunda pasada: relleno de las subtablas con el resto de bits.
     k = 0;
     codigo = 0;
-    for (l = 1; l <= 8; l++) {
-        int n = cuentas[l - 1];
-        for (i = 0; i < n; i++) {
-            int relleno = 1 << (8 - l);
-            int base = (int)(codigo << (8 - l));
-            uint16_t entrada = (uint16_t)((l << 8) | t->valores[k]);
-            int r;
-            for (r = 0; r < relleno; r++) t->lut[base + r] = entrada;
-            codigo++;
-            k++;
+    for (l = 1; l <= 16; l++) {
+        for (i = 0; i < cuentas[l - 1]; i++, k++, codigo++) {
+            if (l > HUFF_RAPIDA) {
+                int largo = l - HUFF_RAPIDA;
+                int extra;
+                int sufijo;
+                int relleno, base, r;
+                uint16_t entrada;
+                pre = (int)(codigo >> largo);
+                extra = t->sub_extra[pre];
+                sufijo = (int)(codigo & ((1u << largo) - 1));
+                relleno = 1 << (extra - largo);
+                base = t->sub_base[pre] + (sufijo << (extra - largo));
+                entrada = (uint16_t)((l << 8) | t->valores[k]);
+                for (r = 0; r < relleno; r++) t->sublut[base + r] = entrada;
+            }
         }
         codigo <<= 1;
     }
 }
 
 static int huff_decodifica(BitLector *b, const TablaHuff *t) {
-    int l, codigo, e;
+    uint32_t mira;
+    uint16_t e;
+    int extra;
+
     if (!t->valida) return 0;
-    codigo = (int)bit_mira(b, 8);
-    e = t->lut[codigo];
+    mira = bit_mira(b, HUFF_RAPIDA);
+    e = t->lut[mira];
     if (e) {
         bit_consume(b, e >> 8);
         return e & 0xFF;
     }
-    bit_consume(b, 8);
-    for (l = 9; l <= 16; l++) {
-        codigo = (codigo << 1) | (int)bit_lee(b, 1);
-        if (t->maxcode[l] >= 0 && codigo >= t->mincode[l] && codigo <= t->maxcode[l])
-            return t->valores[t->valptr[l] + codigo - t->mincode[l]];
+    extra = t->sub_extra[mira];
+    if (extra == 0) {  // código inválido
+        bit_consume(b, HUFF_RAPIDA);
+        return 0;
     }
+    mira = bit_mira(b, HUFF_RAPIDA + extra);
+    e = t->sublut[t->sub_base[(mira >> extra)] + (mira & ((1u << extra) - 1))];
+    if (e) {
+        bit_consume(b, e >> 8);
+        return e & 0xFF;
+    }
+    bit_consume(b, HUFF_RAPIDA + extra);
     return 0;
 }
 
@@ -331,41 +398,204 @@ static inline int32_t acota_paso(int32_t v) {
     return v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
 }
 
-// Descuantiza, aplica la IDCT y escribe el bloque 8x8 en dst.
-static void idct_bloque(const int16_t *coef, const TablaCuant *q, uint8_t *dst, int stride) {
-    int32_t trabajo[64];
+#if JPEG_NEON
+// Las mismas cuentas en cuatro carriles de 32 bits: vmlaq_n_s32 multiplica y
+// suma sin saturar, igual que el entero de C, y con los rangos acotados no se
+// desborda.
+static inline void idct_1d_neon(int32x4_t v[8], int desplaza) {
+    int32x4_t h = vmulq_n_s32(v[0], 5793);
+    int32x4_t a = vmulq_n_s32(v[4], 5793);
+    int32x4_t x = vmlaq_n_s32(vmulq_n_s32(v[2], 7568), v[6], 3135);
+    int32x4_t y = vmlaq_n_s32(vmulq_n_s32(v[2], 3135), v[6], -7568);
+    int32x4_t e0 = vaddq_s32(vaddq_s32(h, a), x);
+    int32x4_t e3 = vsubq_s32(vaddq_s32(h, a), x);
+    int32x4_t e1 = vaddq_s32(vsubq_s32(h, a), y);
+    int32x4_t e2 = vsubq_s32(vsubq_s32(h, a), y);
+    int32x4_t o0 = vmlaq_n_s32(
+        vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(v[1], 8035), v[3], 6811), v[5], 4551),
+        v[7], 1598);
+    int32x4_t o1 = vmlaq_n_s32(
+        vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(v[1], 6811), v[3], -1598), v[5], -8035),
+        v[7], -4551);
+    int32x4_t o2 = vmlaq_n_s32(
+        vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(v[1], 4551), v[3], -8035), v[5], 1598),
+        v[7], 6811);
+    int32x4_t o3 = vmlaq_n_s32(
+        vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(v[1], 1598), v[3], -4551), v[5], 6811),
+        v[7], -8035);
+    int32x4_t redondeo = vdupq_n_s32(1 << (desplaza - 1));
+    int32x4_t desp = vdupq_n_s32(-desplaza);
+
+    v[0] = vshlq_s32(vaddq_s32(vaddq_s32(e0, o0), redondeo), desp);
+    v[7] = vshlq_s32(vaddq_s32(vsubq_s32(e0, o0), redondeo), desp);
+    v[1] = vshlq_s32(vaddq_s32(vaddq_s32(e1, o1), redondeo), desp);
+    v[6] = vshlq_s32(vaddq_s32(vsubq_s32(e1, o1), redondeo), desp);
+    v[2] = vshlq_s32(vaddq_s32(vaddq_s32(e2, o2), redondeo), desp);
+    v[5] = vshlq_s32(vaddq_s32(vsubq_s32(e2, o2), redondeo), desp);
+    v[3] = vshlq_s32(vaddq_s32(vaddq_s32(e3, o3), redondeo), desp);
+    v[4] = vshlq_s32(vaddq_s32(vsubq_s32(e3, o3), redondeo), desp);
+}
+
+// Equivalentes de acota_coef y acota_paso.
+static inline int32x4_t acota_coef_neon(int32x4_t v) {
+    return vminq_s32(vmaxq_s32(v, vdupq_n_s32(-16384)), vdupq_n_s32(16383));
+}
+
+static inline int32x4_t acota_paso_neon(int32x4_t v) {
+    return vminq_s32(vmaxq_s32(v, vdupq_n_s32(-32768)), vdupq_n_s32(32767));
+}
+
+// Traspone una matriz 4x4 de enteros de 32 bits.
+static inline void traspone_4x4(int32x4_t *r0, int32x4_t *r1, int32x4_t *r2,
+                                int32x4_t *r3) {
+    int32x4x2_t t0 = vtrnq_s32(*r0, *r1);
+    int32x4x2_t t1 = vtrnq_s32(*r2, *r3);
+    int64x2x2_t t2 = vtrnq_s64(vreinterpretq_s64_s32(t0.val[0]),
+                              vreinterpretq_s64_s32(t1.val[0]));
+    int64x2x2_t t3 = vtrnq_s64(vreinterpretq_s64_s32(t0.val[1]),
+                              vreinterpretq_s64_s32(t1.val[1]));
+    *r0 = vreinterpretq_s32_s64(t2.val[0]);
+    *r1 = vreinterpretq_s32_s64(t3.val[0]);
+    *r2 = vreinterpretq_s32_s64(t2.val[1]);
+    *r3 = vreinterpretq_s32_s64(t3.val[1]);
+}
+
+// Pasada de columnas: cuatro columnas a la vez, con la misma aritmética y el
+// mismo atajo de solo DC que la escalar.
+static void idct_columnas_neon(const int16_t *coef, const TablaCuant *q,
+                               int32_t *filas) {
+    int g, i;
+    for (g = 0; g < 8; g += 4) {
+        int32x4_t v[8];
+        int32x4_t nz = vdupq_n_s32(0);
+        int32x4_t dc;
+        uint32x4_t solo_dc;
+
+        for (i = 0; i < 8; i++) {
+            int32x4_t c = vmovl_s16(vld1_s16(coef + i * 8 + g));
+            int32x4_t cu =
+                vreinterpretq_s32_u32(vmovl_u16(vld1_u16(q->v + i * 8 + g)));
+            v[i] = acota_coef_neon(vmulq_s32(c, cu));
+        }
+        for (i = 1; i < 8; i++) nz = vorrq_s32(nz, v[i]);
+        solo_dc = vceqq_s32(nz, vdupq_n_s32(0));
+        dc = vshrq_n_s32(vaddq_s32(vmulq_n_s32(v[0], 5793), vdupq_n_s32(1024)), 11);
+
+        idct_1d_neon(v, 11);
+
+        for (i = 0; i < 8; i++) {
+            v[i] = vbslq_s32(solo_dc, dc, acota_paso_neon(v[i]));
+            vst1q_s32(filas + i * 8 + g, v[i]);
+        }
+    }
+}
+
+// Pasada de filas: cuatro filas a la vez. Se traspone cada mitad para
+// reutilizar la mariposa de cuatro carriles y se guarda estrechando a bytes.
+static void idct_filas_neon(const int32_t *filas, uint8_t *dst, int stride) {
+    int r, k;
+    for (r = 0; r < 8; r += 4) {
+        int32x4_t a0 = vld1q_s32(filas + r * 8);
+        int32x4_t a1 = vld1q_s32(filas + r * 8 + 4);
+        int32x4_t b0 = vld1q_s32(filas + (r + 1) * 8);
+        int32x4_t b1 = vld1q_s32(filas + (r + 1) * 8 + 4);
+        int32x4_t c0 = vld1q_s32(filas + (r + 2) * 8);
+        int32x4_t c1 = vld1q_s32(filas + (r + 2) * 8 + 4);
+        int32x4_t d0 = vld1q_s32(filas + (r + 3) * 8);
+        int32x4_t d1 = vld1q_s32(filas + (r + 3) * 8 + 4);
+        int32x4_t v[8];
+
+        traspone_4x4(&a0, &b0, &c0, &d0);
+        traspone_4x4(&a1, &b1, &c1, &d1);
+        v[0] = a0;
+        v[1] = b0;
+        v[2] = c0;
+        v[3] = d0;
+        v[4] = a1;
+        v[5] = b1;
+        v[6] = c1;
+        v[7] = d1;
+
+        idct_1d_neon(v, 17);
+
+        traspone_4x4(&v[0], &v[1], &v[2], &v[3]);
+        traspone_4x4(&v[4], &v[5], &v[6], &v[7]);
+
+        for (k = 0; k < 4; k++) {
+            int32x4_t lo =
+                vminq_s32(vmaxq_s32(v[k], vdupq_n_s32(-128)), vdupq_n_s32(127));
+            int32x4_t hi =
+                vminq_s32(vmaxq_s32(v[4 + k], vdupq_n_s32(-128)), vdupq_n_s32(127));
+            lo = vaddq_s32(lo, vdupq_n_s32(128));
+            hi = vaddq_s32(hi, vdupq_n_s32(128));
+            vst1_u8(dst + (size_t)(r + k) * (size_t)stride,
+                    vqmovun_s16(vcombine_s16(vmovn_s32(lo), vmovn_s32(hi))));
+        }
+    }
+}
+
+static void idct_bloque_neon(const int16_t *coef, const TablaCuant *q, uint8_t *dst,
+                             int stride) {
+    int32_t filas[64];
+    idct_columnas_neon(coef, q, filas);
+    idct_filas_neon(filas, dst, stride);
+}
+#endif  // JPEG_NEON
+
+// Descuantiza, aplica la IDCT y escribe el bloque 8x8 en dst. La
+// descuantización se hace al cargar cada columna: no hay copia intermedia del
+// bloque.
+static void idct_bloque_escalar(const int16_t *coef, const TablaCuant *q, uint8_t *dst,
+                                int stride) {
+    int32_t filas[64];
     int i, col, fila;
 
-    for (i = 0; i < 64; i++) trabajo[i] = acota_coef((int32_t)coef[i] * q->v[i]);
-
-    // Columnas: se sale con 2 bits de escala (desplazamiento 13 - 2 = 11).
     for (col = 0; col < 8; col++) {
-        int32_t *p = trabajo + col;
-        if (p[8] == 0 && p[16] == 0 && p[24] == 0 && p[32] == 0 &&
-            p[40] == 0 && p[48] == 0 && p[56] == 0) {
+        int32_t in[8], out[8];
+        for (i = 0; i < 8; i++)
+            in[i] = acota_coef((int32_t)coef[i * 8 + col] * q->v[i * 8 + col]);
+        if (in[1] == 0 && in[2] == 0 && in[3] == 0 && in[4] == 0 && in[5] == 0 &&
+            in[6] == 0 && in[7] == 0) {
             // Mismo resultado que el camino completo con solo DC.
-            int32_t dc = (p[0] * 5793 + 1024) >> 11;
-            p[0] = p[8] = p[16] = p[24] = p[32] = p[40] = p[48] = p[56] = dc;
+            int32_t dc = (in[0] * 5793 + 1024) >> 11;
+            for (i = 0; i < 8; i++) filas[i * 8 + col] = dc;
             continue;
         }
-        {
-            int32_t in[8], out[8];
-            for (i = 0; i < 8; i++) in[i] = p[i * 8];
-            idct_1d(in, out, 11);
-            for (i = 0; i < 8; i++) p[i * 8] = acota_paso(out[i]);
-        }
+        idct_1d(in, out, 11);
+        for (i = 0; i < 8; i++) filas[i * 8 + col] = acota_paso(out[i]);
     }
 
     // Filas: normalización final (13 + 2 + 2 = 17) y desplazamiento de nivel.
     for (fila = 0; fila < 8; fila++) {
-        int32_t *p = trabajo + fila * 8;
         int32_t in[8], out[8];
         uint8_t *d = dst + (size_t)fila * (size_t)stride;
-        for (i = 0; i < 8; i++) in[i] = p[i];
+        for (i = 0; i < 8; i++) in[i] = filas[fila * 8 + i];
         idct_1d(in, out, 17);
         for (i = 0; i < 8; i++) d[i] = limita8((int)out[i] + 128);
     }
 }
+
+static void idct_bloque(const int16_t *coef, const TablaCuant *q, uint8_t *dst,
+                        int stride) {
+#if JPEG_NEON
+    if (NEON_ACTIVO()) {
+        idct_bloque_neon(coef, q, dst, stride);
+        return;
+    }
+#endif
+    idct_bloque_escalar(coef, q, dst, stride);
+}
+
+#ifdef ANACLETO_PRUEBAS
+void jpeg_prueba_idct(const int16_t *coef, const uint16_t *cuant, uint8_t *dst,
+                      int stride) {
+    TablaCuant q;
+    int i;
+    for (i = 0; i < 64; i++) q.v[i] = cuant[i];
+    q.valida = 1;
+    idct_bloque(coef, &q, dst, stride);
+}
+#endif
 
 // ------------------------------------------------------------------ bloques
 
@@ -673,6 +903,80 @@ static int asegura_fila(Jpeg *j, int y) {
 
 // ------------------------------------------------------------------ filas RGB
 
+#if JPEG_NEON
+// Mezcla vertical con h == hmax: cambia de fila pero no de columna. Es la
+// misma cuenta que el bucle general (h0 = muestra * hmax) con
+// den = 2^desplaza.
+static void fila_vertical_neon(uint8_t *dst, const uint8_t *f0, const uint8_t *f1,
+                               int ancho, int hmax, int wv, int fy, int mitad,
+                               int desplaza) {
+    uint16x8_t vwv = vdupq_n_u16((uint16_t)(hmax * wv));
+    uint16x8_t vfy = vdupq_n_u16((uint16_t)(hmax * fy));
+    uint16x8_t vmitad = vdupq_n_u16((uint16_t)mitad);
+    int16x8_t vdesp = vdupq_n_s16((int16_t)-desplaza);
+    int x = 0;
+
+    for (; x + 16 <= ancho; x += 16) {
+        uint16x8_t a = vmovl_u8(vld1_u8(f0 + x));
+        uint16x8_t b = vmovl_u8(vld1_u8(f0 + x + 8));
+        uint16x8_t c = vmovl_u8(vld1_u8(f1 + x));
+        uint16x8_t d = vmovl_u8(vld1_u8(f1 + x + 8));
+        uint16x8_t na =
+            vaddq_u16(vaddq_u16(vmulq_u16(a, vwv), vmulq_u16(c, vfy)), vmitad);
+        uint16x8_t nb =
+            vaddq_u16(vaddq_u16(vmulq_u16(b, vwv), vmulq_u16(d, vfy)), vmitad);
+        vst1_u8(dst + x, vmovn_u16(vshlq_u16(na, vdesp)));
+        vst1_u8(dst + x + 8, vmovn_u16(vshlq_u16(nb, vdesp)));
+    }
+    for (; x < ancho; x++) {
+        int h0 = f0[x] * hmax, h1 = f1[x] * hmax;
+        dst[x] = (uint8_t)((h0 * wv + h1 * fy + mitad) >> desplaza);
+    }
+}
+
+// Ratio horizontal 2:1 (hmax == 2h): cada par de salida sale de una muestra y
+// su vecina, con las mismas ponderaciones que el bucle general.
+static void fila_h2_neon(uint8_t *dst, const uint8_t *f0, const uint8_t *f1,
+                         int ancho, int am, int wv, int fy, int mitad,
+                         int desplaza) {
+    uint16x8_t vwv = vdupq_n_u16((uint16_t)wv);
+    uint16x8_t vfy = vdupq_n_u16((uint16_t)fy);
+    uint16x8_t vmitad = vdupq_n_u16((uint16_t)mitad);
+    int16x8_t vdesp = vdupq_n_s16((int16_t)-desplaza);
+    int parejas = (ancho + 1) / 2;
+    int k = 0;
+
+    // Con k + 8 < am, la muestra vecina de todos los carriles existe y no hay
+    // que sujetarla al borde.
+    for (; k + 8 <= ancho / 2 && k + 8 < am; k += 8) {
+        uint16x8_t a = vmovl_u8(vld1_u8(f0 + k));
+        uint16x8_t b = vmovl_u8(vld1_u8(f0 + k + 1));
+        uint16x8_t c = vmovl_u8(vld1_u8(f1 + k));
+        uint16x8_t d = vmovl_u8(vld1_u8(f1 + k + 1));
+        uint16x8_t he = vshlq_n_u16(a, 1);
+        uint16x8_t ho = vaddq_u16(a, b);
+        uint16x8_t ve = vshlq_n_u16(c, 1);
+        uint16x8_t vo = vaddq_u16(c, d);
+        uint16x8_t ne =
+            vaddq_u16(vaddq_u16(vmulq_u16(he, vwv), vmulq_u16(ve, vfy)), vmitad);
+        uint16x8_t no =
+            vaddq_u16(vaddq_u16(vmulq_u16(ho, vwv), vmulq_u16(vo, vfy)), vmitad);
+        uint8x8x2_t z;
+        z.val[0] = vmovn_u16(vshlq_u16(ne, vdesp));
+        z.val[1] = vmovn_u16(vshlq_u16(no, vdesp));
+        vst2_u8(dst + 2 * k, z);
+    }
+    for (; k < parejas; k++) {
+        int b = k + 1 < am ? k + 1 : am - 1;
+        int h0e = f0[k] * 2, h0o = f0[k] + f0[b];
+        int h1e = f1[k] * 2, h1o = f1[k] + f1[b];
+        dst[2 * k] = (uint8_t)((h0e * wv + h1e * fy + mitad) >> desplaza);
+        if (2 * k + 1 < ancho)
+            dst[2 * k + 1] = (uint8_t)((h0o * wv + h1o * fy + mitad) >> desplaza);
+    }
+}
+#endif  // JPEG_NEON
+
 // Submuestrea una componente para la fila y de la imagen en fila_up[c].
 // Interpolación bilineal; en los bordes de banda se sujeta a la fila límite.
 static void fila_componente(Jpeg *j, int c, int y) {
@@ -683,10 +987,12 @@ static void fila_componente(Jpeg *j, int c, int y) {
     int fy = py % j->vmax;
     int fila_max = co->banda_filas - 1;
     int tope = co->alto_muestras - 1 - j->banda_actual * 8 * co->v;
-    int ey2, x;
+    int ey2;
     const uint8_t *pl = co->banda;
     int ab = co->ancho_banda;
     uint8_t *dst = j->fila_up[c];
+    const uint8_t *f0, *f1;
+    int den, mitad, wv;
 
     if (tope < fila_max) fila_max = tope;
     if (fila_max < 0) fila_max = 0;
@@ -698,15 +1004,41 @@ static void fila_componente(Jpeg *j, int c, int y) {
         return;
     }
 
+    f0 = pl + (size_t)ey * (size_t)ab;
+    f1 = pl + (size_t)ey2 * (size_t)ab;
+    den = j->hmax * j->vmax;
+    mitad = den / 2;
+    wv = j->vmax - fy;
+
+#if JPEG_NEON
+    if (NEON_ACTIVO()) {
+        int d = den, desplaza = 0;
+        while (d > 1 && (d & 1) == 0) {
+            d >>= 1;
+            desplaza++;
+        }
+        // La división solo se puede hacer con un desplazamiento si den es
+        // potencia de dos; si no, se queda el bucle escalar.
+        if (d == 1) {
+            if (co->h == j->hmax) {
+                fila_vertical_neon(dst, f0, f1, j->ancho, j->hmax, wv, fy, mitad,
+                                   desplaza);
+                return;
+            }
+            if (j->hmax == 2 * co->h) {
+                fila_h2_neon(dst, f0, f1, j->ancho, co->ancho_muestras, wv, fy,
+                             mitad, desplaza);
+                return;
+            }
+        }
+    }
+#endif
+
     {
         const int *me = j->mx_e + (size_t)c * (size_t)j->ancho;
         const int *me2 = j->mx_e2 + (size_t)c * (size_t)j->ancho;
         const uint8_t *mf = j->mx_f + (size_t)c * (size_t)j->ancho;
-        const uint8_t *f0 = pl + (size_t)ey * (size_t)ab;
-        const uint8_t *f1 = pl + (size_t)ey2 * (size_t)ab;
-        int den = j->hmax * j->vmax;
-        int mitad = den / 2;
-        int wv = j->vmax - fy;
+        int x;
         for (x = 0; x < j->ancho; x++) {
             int e = me[x], e2 = me2[x], f = mf[x];
             int h0 = f0[e] * (j->hmax - f) + f0[e2] * f;

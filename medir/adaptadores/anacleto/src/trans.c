@@ -4,10 +4,14 @@
 // con NEON en AArch64. Los demás modos usan tablas de 256x256 (B(Cb, Cs) por
 // canal) y, los cuatro de color, la aritmética de tono, saturación y luminancia
 // de la especificación.
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "trans.h"
 
 #include <math.h>
-#include <stdatomic.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -212,35 +216,30 @@ static uint8_t lut_fusion[TRANS_TONO][256 * 256];
 // 255/a en Q16, para desmultiplicar sin dividir por píxel.
 static uint32_t reciproco[256];
 
-static atomic_int tablas_estado;  // 0 sin preparar, 1 preparando, 2 lista
-
-static void prepara_tablas(void) {
-    if (atomic_load_explicit(&tablas_estado, memory_order_acquire) == 2) return;
-    int esperado = 0;
-    if (atomic_compare_exchange_strong_explicit(&tablas_estado, &esperado, 1,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire)) {
-        for (unsigned a = 1; a < 256; a++) {
-            reciproco[a] = (255u * 65536u + a / 2u) / a;
-        }
-        for (int m = 0; m < TRANS_TONO; m++) {
-            uint8_t *tabla = lut_fusion[m];
-            for (int cb = 0; cb < 256; cb++) {
-                for (int cs = 0; cs < 256; cs++) {
-                    float v = fusion_canal((ModoFusion)m, (float)cb / 255.f,
-                                           (float)cs / 255.f);
-                    if (v < 0.f) v = 0.f;
-                    else if (v > 1.f) v = 1.f;
-                    tabla[cb * 256 + cs] = (uint8_t)(v * 255.f + 0.5f);
-                }
+// Relleno único de las tablas. pthread_once garantiza que lo hace una sola
+// hebra y que las demás esperan dormidas, sin espera activa.
+static void rellena_tablas(void) {
+    for (unsigned a = 1; a < 256; a++) {
+        reciproco[a] = (255u * 65536u + a / 2u) / a;
+    }
+    for (int m = 0; m < TRANS_TONO; m++) {
+        uint8_t *tabla = lut_fusion[m];
+        for (int cb = 0; cb < 256; cb++) {
+            for (int cs = 0; cs < 256; cs++) {
+                float v = fusion_canal((ModoFusion)m, (float)cb / 255.f,
+                                       (float)cs / 255.f);
+                if (v < 0.f) v = 0.f;
+                else if (v > 1.f) v = 1.f;
+                tabla[cb * 256 + cs] = (uint8_t)(v * 255.f + 0.5f);
             }
         }
-        atomic_store_explicit(&tablas_estado, 2, memory_order_release);
-    } else {
-        while (atomic_load_explicit(&tablas_estado, memory_order_acquire) != 2) {
-            // Otra hebra está rellenando las tablas; se espera a que acabe.
-        }
     }
+}
+
+static pthread_once_t tablas_una = PTHREAD_ONCE_INIT;
+
+static void prepara_tablas(void) {
+    (void)pthread_once(&tablas_una, rellena_tablas);
 }
 
 // Color 0..255 de un píxel premultiplicado, deshecho el alfa.
@@ -341,6 +340,36 @@ static void normal_fila_f(float *d, const float *s, size_t n) {
     normal_fila_f_escalar(d, s, n);
 }
 
+// ------------------------------------------------------------------ temporales
+
+// Scratch por hilo de las filas temporales: crece cuando hace falta y no se
+// libera hasta que termina el hilo, así que no hay malloc/free por mezcla.
+static _Thread_local uint8_t *temporal_8;
+static _Thread_local size_t temporal_8_tam;
+static _Thread_local float *temporal_f;
+static _Thread_local size_t temporal_f_tam;
+
+static uint8_t *pide_temporal_8(size_t bytes) {
+    if (bytes > temporal_8_tam) {
+        uint8_t *nuevo = a_realloc(temporal_8, bytes);
+        if (nuevo == NULL) return NULL;
+        temporal_8 = nuevo;
+        temporal_8_tam = bytes;
+    }
+    return temporal_8;
+}
+
+static float *pide_temporal_f(size_t celdas) {
+    size_t bytes = celdas * sizeof(float);
+    if (bytes > temporal_f_tam) {
+        float *nuevo = a_realloc(temporal_f, bytes);
+        if (nuevo == NULL) return NULL;
+        temporal_f = nuevo;
+        temporal_f_tam = bytes;
+    }
+    return temporal_f;
+}
+
 // ------------------------------------------------------------------ 8 bits
 
 // Multiplica una fila premultiplicada por k (0..255) y por la máscara, si hay.
@@ -360,29 +389,41 @@ static void escala_fila_8(uint8_t *d, const uint8_t *s, int ancho, unsigned k,
     }
 }
 
-// Funde una fila con un modo no Normal (la opacidad y la máscara ya están
-// aplicadas en s).
-static void mezcla_fila_8(uint8_t *d, const uint8_t *s, int ancho, ModoFusion modo) {
+// Funde una fila con un modo no Normal. La opacidad y la máscara se aplican a
+// la fuente dentro del mismo bucle (escala + mezcla), sin lienzo temporal: se
+// ahorra escribir la fila escalada y volver a leerla.
+static void mezcla_fila_8(uint8_t *d, const uint8_t *s, int ancho, unsigned k,
+                          const uint8_t *m, ModoFusion modo) {
     int separable = modo < TRANS_TONO;
     const uint8_t *tabla = separable ? lut_fusion[modo] : NULL;
     for (int x = 0; x < ancho; x++) {
+        unsigned f = m ? div255(k * m[x]) : k;
+        unsigned ss[4];
+        if (f == 255) {
+            ss[0] = s[0];
+            ss[1] = s[1];
+            ss[2] = s[2];
+            ss[3] = s[3];
+        } else {
+            for (int c = 0; c < 4; c++) ss[c] = div255(s[c] * f);
+        }
         unsigned ab = d[3];
-        unsigned as = s[3];
+        unsigned as = ss[3];
         unsigned iab = 255u - ab;
         unsigned ias = 255u - as;
         unsigned cr[3];
         if (separable) {
             for (int c = 0; c < 3; c++) {
                 unsigned cb = desmultiplica(d[c], ab);
-                unsigned cs = desmultiplica(s[c], as);
+                unsigned cs = desmultiplica(ss[c], as);
                 unsigned b = tabla[cb * 256 + cs];
-                cr[c] = div255(s[c] * iab + d[c] * ias + mul255_3(as, ab, b));
+                cr[c] = div255(ss[c] * iab + d[c] * ias + mul255_3(as, ab, b));
             }
         } else {
             float fb[3], fs[3], sal[3];
             for (int c = 0; c < 3; c++) {
                 fb[c] = (float)desmultiplica(d[c], ab) * (1.f / 255.f);
-                fs[c] = (float)desmultiplica(s[c], as) * (1.f / 255.f);
+                fs[c] = (float)desmultiplica(ss[c], as) * (1.f / 255.f);
             }
             fusion_color(modo, fb, fs, sal);
             for (int c = 0; c < 3; c++) {
@@ -390,7 +431,7 @@ static void mezcla_fila_8(uint8_t *d, const uint8_t *s, int ancho, ModoFusion mo
                 if (v < 0.f) v = 0.f;
                 else if (v > 1.f) v = 1.f;
                 unsigned b = (unsigned)(v * 255.f + 0.5f);
-                cr[c] = div255(s[c] * iab + d[c] * ias + mul255_3(as, ab, b));
+                cr[c] = div255(ss[c] * iab + d[c] * ias + mul255_3(as, ab, b));
             }
         }
         d[0] = (uint8_t)cr[0];
@@ -402,15 +443,19 @@ static void mezcla_fila_8(uint8_t *d, const uint8_t *s, int ancho, ModoFusion mo
     }
 }
 
-// Una fila con la fuente ya escalada a tmp (si hace falta) y el modo elegido.
+// Una fila con el modo elegido. En Normal hace falta la fuente escalada aparte
+// (tmp); en los demás modos la escala va dentro de mezcla_fila_8.
 static void procesa_fila_8(uint8_t *d, const uint8_t *s, int ancho, unsigned k,
                            const uint8_t *m, ModoFusion modo, uint8_t *tmp) {
+    if (modo != TRANS_NORMAL) {
+        mezcla_fila_8(d, s, ancho, k, m, modo);
+        return;
+    }
     if (tmp != NULL) {
         escala_fila_8(tmp, s, ancho, k, m);
         s = tmp;
     }
-    if (modo == TRANS_NORMAL) normal_fila(d, s, (size_t)ancho * 4);
-    else mezcla_fila_8(d, s, ancho, modo);
+    normal_fila(d, s, (size_t)ancho * 4);
 }
 
 // ------------------------------------------------------------------ lienzos
@@ -479,10 +524,11 @@ void lienzof_limpia(LienzoF *l) {
     memset(l->datos, 0, (size_t)l->zancada * (size_t)l->alto * sizeof(float));
 }
 
-void lienzo_a_f(const LienzoTrans *origen, LienzoF *destino) {
-    if (!lienzo_valido(origen) || !lienzof_valido(destino)) return;
-    int ancho = origen->ancho < destino->ancho ? origen->ancho : destino->ancho;
-    int alto = origen->alto < destino->alto ? origen->alto : destino->alto;
+// ------------------------------------------------------------------ conversiones
+
+// 8 bits -> float de la zona común, en escalar.
+static void lienzo_a_f_escalar(const LienzoTrans *origen, LienzoF *destino, int ancho,
+                              int alto) {
     for (int y = 0; y < alto; y++) {
         const uint8_t *f = origen->datos + (ptrdiff_t)y * origen->zancada;
         float *g = destino->datos + (ptrdiff_t)y * destino->zancada;
@@ -492,10 +538,50 @@ void lienzo_a_f(const LienzoTrans *origen, LienzoF *destino) {
     }
 }
 
-void lienzof_a_8(const LienzoF *origen, LienzoTrans *destino) {
-    if (!lienzof_valido(origen) || !lienzo_valido(destino)) return;
+#if TRANS_NEON
+// Dieciséis bytes por vuelta: se ensanchan a 32 bits y se convierten a float.
+static void lienzo_a_f_neon(const LienzoTrans *origen, LienzoF *destino, int ancho,
+                           int alto) {
+    const float32x4_t escala = vdupq_n_f32(1.f / 255.f);
+    for (int y = 0; y < alto; y++) {
+        const uint8_t *f = origen->datos + (ptrdiff_t)y * origen->zancada;
+        float *g = destino->datos + (ptrdiff_t)y * destino->zancada;
+        int n = ancho * 4;
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            uint8x16_t v = vld1q_u8(f + i);
+            uint16x8_t bajo = vmovl_u8(vget_low_u8(v));
+            uint16x8_t alto = vmovl_u8(vget_high_u8(v));
+            uint32x4_t b0 = vmovl_u16(vget_low_u16(bajo));
+            uint32x4_t b1 = vmovl_u16(vget_high_u16(bajo));
+            uint32x4_t a0 = vmovl_u16(vget_low_u16(alto));
+            uint32x4_t a1 = vmovl_u16(vget_high_u16(alto));
+            vst1q_f32(g + i, vmulq_f32(vcvtq_f32_u32(b0), escala));
+            vst1q_f32(g + i + 4, vmulq_f32(vcvtq_f32_u32(b1), escala));
+            vst1q_f32(g + i + 8, vmulq_f32(vcvtq_f32_u32(a0), escala));
+            vst1q_f32(g + i + 12, vmulq_f32(vcvtq_f32_u32(a1), escala));
+        }
+        for (; i < n; i++) g[i] = (float)f[i] * (1.f / 255.f);
+    }
+}
+#endif
+
+void lienzo_a_f(const LienzoTrans *origen, LienzoF *destino) {
+    if (!lienzo_valido(origen) || !lienzof_valido(destino)) return;
     int ancho = origen->ancho < destino->ancho ? origen->ancho : destino->ancho;
     int alto = origen->alto < destino->alto ? origen->alto : destino->alto;
+#if TRANS_NEON
+    if (NEON_ACTIVO()) {
+        lienzo_a_f_neon(origen, destino, ancho, alto);
+        return;
+    }
+#endif
+    lienzo_a_f_escalar(origen, destino, ancho, alto);
+}
+
+// float -> 8 bits de la zona común, en escalar: recorta a 0..1 y redondea.
+static void lienzof_a_8_escalar(const LienzoF *origen, LienzoTrans *destino, int ancho,
+                               int alto) {
     for (int y = 0; y < alto; y++) {
         const float *g = origen->datos + (ptrdiff_t)y * origen->zancada;
         uint8_t *f = destino->datos + (ptrdiff_t)y * destino->zancada;
@@ -506,6 +592,61 @@ void lienzof_a_8(const LienzoF *origen, LienzoTrans *destino) {
             f[i] = (uint8_t)(v * 255.f + 0.5f);
         }
     }
+}
+
+#if TRANS_NEON
+// Dieciséis floats por vuelta: recorte, escala, redondeo y estrechado.
+static void lienzof_a_8_neon(const LienzoF *origen, LienzoTrans *destino, int ancho,
+                            int alto) {
+    const float32x4_t cero = vdupq_n_f32(0.f);
+    const float32x4_t uno = vdupq_n_f32(1.f);
+    const float32x4_t k255 = vdupq_n_f32(255.f);
+    const float32x4_t medio = vdupq_n_f32(0.5f);
+    for (int y = 0; y < alto; y++) {
+        const float *g = origen->datos + (ptrdiff_t)y * origen->zancada;
+        uint8_t *f = destino->datos + (ptrdiff_t)y * destino->zancada;
+        int n = ancho * 4;
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            float32x4_t v0 = vld1q_f32(g + i);
+            float32x4_t v1 = vld1q_f32(g + i + 4);
+            float32x4_t v2 = vld1q_f32(g + i + 8);
+            float32x4_t v3 = vld1q_f32(g + i + 12);
+            v0 = vminq_f32(vmaxq_f32(v0, cero), uno);
+            v1 = vminq_f32(vmaxq_f32(v1, cero), uno);
+            v2 = vminq_f32(vmaxq_f32(v2, cero), uno);
+            v3 = vminq_f32(vmaxq_f32(v3, cero), uno);
+            v0 = vaddq_f32(vmulq_f32(v0, k255), medio);
+            v1 = vaddq_f32(vmulq_f32(v1, k255), medio);
+            v2 = vaddq_f32(vmulq_f32(v2, k255), medio);
+            v3 = vaddq_f32(vmulq_f32(v3, k255), medio);
+            uint16x8_t p01 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(v0)),
+                                         vmovn_u32(vcvtq_u32_f32(v1)));
+            uint16x8_t p23 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(v2)),
+                                         vmovn_u32(vcvtq_u32_f32(v3)));
+            vst1q_u8(f + i, vcombine_u8(vmovn_u16(p01), vmovn_u16(p23)));
+        }
+        for (; i < n; i++) {
+            float v = g[i];
+            if (v < 0.f) v = 0.f;
+            else if (v > 1.f) v = 1.f;
+            f[i] = (uint8_t)(v * 255.f + 0.5f);
+        }
+    }
+}
+#endif
+
+void lienzof_a_8(const LienzoF *origen, LienzoTrans *destino) {
+    if (!lienzof_valido(origen) || !lienzo_valido(destino)) return;
+    int ancho = origen->ancho < destino->ancho ? origen->ancho : destino->ancho;
+    int alto = origen->alto < destino->alto ? origen->alto : destino->alto;
+#if TRANS_NEON
+    if (NEON_ACTIVO()) {
+        lienzof_a_8_neon(origen, destino, ancho, alto);
+        return;
+    }
+#endif
+    lienzof_a_8_escalar(origen, destino, ancho, alto);
 }
 
 // ------------------------------------------------------------------ opacidad y máscaras
@@ -613,8 +754,8 @@ void trans_mezcla(LienzoTrans *destino, const LienzoTrans *fuente, int x, int y,
     int ancho_fila = x1 - x0;
     int hay_mascara = mascara != NULL && mascara->datos != NULL;
     uint8_t *tmp = NULL;
-    if (k != 255 || hay_mascara) {
-        tmp = a_malloc((size_t)ancho_fila * 4);
+    if (modo == TRANS_NORMAL && (k != 255 || hay_mascara)) {
+        tmp = pide_temporal_8((size_t)ancho_fila * 4);
         if (tmp == NULL) return;
     }
 
@@ -631,7 +772,6 @@ void trans_mezcla(LienzoTrans *destino, const LienzoTrans *fuente, int x, int y,
         procesa_fila_8(df + (size_t)i0 * 4, sf + (size_t)i0 * 4, i1 - i0, k, mf,
                        modo, tmp);
     }
-    free(tmp);
 }
 
 // ------------------------------------------------------------------ composición float
@@ -649,24 +789,29 @@ static void escala_fila_f(float *d, const float *s, int ancho, float k,
     }
 }
 
-// Funde una fila en coma flotante con un modo no Normal (la opacidad y la
-// máscara ya están aplicadas en s).
-static void mezcla_fila_f(float *d, const float *s, int ancho, ModoFusion modo) {
+// Funde una fila en coma flotante con un modo no Normal. La opacidad y la
+// máscara se aplican a la fuente dentro del mismo bucle (escala + mezcla), sin
+// lienzo temporal.
+static void mezcla_fila_f(float *d, const float *s, int ancho, float k,
+                          const uint8_t *m, ModoFusion modo) {
     for (int x = 0; x < ancho; x++) {
-        float as = s[3];
+        float f = m ? k * ((float)m[x] * (1.f / 255.f)) : k;
+        float ss[4];
+        for (int c = 0; c < 4; c++) ss[c] = s[c] * f;
+        float as = ss[3];
         float ab = d[3];
         if (as > 0.f) {
             float cb[3], cs[3], b[3];
             for (int c = 0; c < 3; c++) {
                 cb[c] = ab > 0.f ? d[c] / ab : 0.f;
-                cs[c] = s[c] / as;
+                cs[c] = ss[c] / as;
             }
             fusion_color(modo, cb, cs, b);
             for (int c = 0; c < 3; c++) {
                 float v = b[c];
                 if (v < 0.f) v = 0.f;
                 else if (v > 1.f) v = 1.f;
-                d[c] = s[c] * (1.f - ab) + d[c] * (1.f - as) + as * ab * v;
+                d[c] = ss[c] * (1.f - ab) + d[c] * (1.f - as) + as * ab * v;
             }
             d[3] = as + ab * (1.f - as);
         }
@@ -675,14 +820,19 @@ static void mezcla_fila_f(float *d, const float *s, int ancho, ModoFusion modo) 
     }
 }
 
+// Una fila con el modo elegido. En Normal hace falta la fuente escalada aparte
+// (tmp); en los demás modos la escala va dentro de mezcla_fila_f.
 static void procesa_fila_f(float *d, const float *s, int ancho, float alfa,
                            const uint8_t *m, ModoFusion modo, float *tmp) {
+    if (modo != TRANS_NORMAL) {
+        mezcla_fila_f(d, s, ancho, alfa, m, modo);
+        return;
+    }
     if (tmp != NULL) {
         escala_fila_f(tmp, s, ancho, alfa, m);
         s = tmp;
     }
-    if (modo == TRANS_NORMAL) normal_fila_f(d, s, (size_t)ancho * 4);
-    else mezcla_fila_f(d, s, ancho, modo);
+    normal_fila_f(d, s, (size_t)ancho * 4);
 }
 
 void trans_mezcla_f(LienzoF *destino, const LienzoF *fuente, int x, int y,
@@ -703,8 +853,8 @@ void trans_mezcla_f(LienzoF *destino, const LienzoF *fuente, int x, int y,
     int ancho_fila = x1 - x0;
     int hay_mascara = mascara != NULL && mascara->datos != NULL;
     float *tmp = NULL;
-    if (alfa < 1.f || hay_mascara) {
-        tmp = a_malloc((size_t)ancho_fila * 4 * sizeof(float));
+    if (modo == TRANS_NORMAL && (alfa < 1.f || hay_mascara)) {
+        tmp = pide_temporal_f((size_t)ancho_fila * 4);
         if (tmp == NULL) return;
     }
 
@@ -721,10 +871,67 @@ void trans_mezcla_f(LienzoF *destino, const LienzoF *fuente, int x, int y,
         procesa_fila_f(df + (size_t)i0 * 4, sf + (size_t)i0 * 4, i1 - i0, alfa, mf,
                        modo, tmp);
     }
-    free(tmp);
 }
 
 // ------------------------------------------------------------------ grupos
+
+// Aparcado por hilo de los lienzos de grupo ya usados: al cerrar un grupo su
+// lienzo vuelve aquí en vez de liberarse y el siguiente grupo del mismo tamaño
+// lo recibe limpio con lienzo_limpia. Se acota para no retener memoria sin
+// fin: como mucho APARCADOS_MAX lienzos y APARCADO_BYTES_MAX bytes por hilo,
+// con desalojo de los más antiguos.
+#define APARCADOS_MAX 8
+#define APARCADO_BYTES_MAX ((size_t)64 << 20)
+
+static _Thread_local LienzoTrans aparcados[APARCADOS_MAX];
+static _Thread_local int aparcados_n;
+static _Thread_local size_t aparcados_bytes;
+
+// Lienzo transparente del tamaño pedido: del aparcado si lo hay, si no nuevo.
+static LienzoTrans lienzo_toma(int ancho, int alto) {
+    LienzoTrans l;
+    memset(&l, 0, sizeof l);
+    for (int i = 0; i < aparcados_n; i++) {
+        if (aparcados[i].ancho != ancho || aparcados[i].alto != alto) continue;
+        l = aparcados[i];
+        aparcados_bytes -= (size_t)l.zancada * (size_t)l.alto;
+        for (int j = i + 1; j < aparcados_n; j++) aparcados[j - 1] = aparcados[j];
+        aparcados_n--;
+        lienzo_limpia(&l);
+        return l;
+    }
+    if (!lienzo_inicia(&l, ancho, alto)) memset(&l, 0, sizeof l);
+    return l;
+}
+
+// Devuelve un lienzo a la lista libre del hilo (o lo libera si no cabe).
+static void lienzo_aparca(LienzoTrans *l) {
+    if (!lienzo_valido(l)) {
+        lienzo_libera(l);
+        return;
+    }
+    size_t bytes = (size_t)l->zancada * (size_t)l->alto;
+    if (bytes > APARCADO_BYTES_MAX) {
+        lienzo_libera(l);
+        return;
+    }
+    for (int i = 0; i < aparcados_n; i++) {
+        if (aparcados[i].ancho == l->ancho && aparcados[i].alto == l->alto) {
+            lienzo_libera(l);  // ya hay uno de ese tamaño
+            return;
+        }
+    }
+    while (aparcados_n > 0 && (aparcados_n >= APARCADOS_MAX ||
+                              aparcados_bytes + bytes > APARCADO_BYTES_MAX)) {
+        aparcados_bytes -= (size_t)aparcados[0].zancada * (size_t)aparcados[0].alto;
+        lienzo_libera(&aparcados[0]);
+        for (int i = 1; i < aparcados_n; i++) aparcados[i - 1] = aparcados[i];
+        aparcados_n--;
+    }
+    aparcados[aparcados_n++] = *l;
+    aparcados_bytes += bytes;
+    memset(l, 0, sizeof *l);
+}
 
 EntrePaso *trans_nuevo(int ancho, int alto, ModoFusion modo, float alfa) {
     if (ancho <= 0 || alto <= 0) return NULL;
@@ -733,7 +940,9 @@ EntrePaso *trans_nuevo(int ancho, int alto, ModoFusion modo, float alfa) {
     if (alfa > 1.f) alfa = 1.f;
     EntrePaso *paso = a_calloc(1, sizeof *paso);
     if (paso == NULL) return NULL;
-    if (!lienzo_inicia(&paso->lienzo, ancho, alto)) {
+    paso->lienzo = lienzo_toma(ancho, alto);
+    if (!lienzo_valido(&paso->lienzo)) {
+        lienzo_libera(&paso->lienzo);
         free(paso);
         return NULL;
     }
@@ -769,7 +978,7 @@ void trans_cerrar(LienzoTrans *destino, EntrePaso *paso, int x, int y) {
 
 void trans_libre(EntrePaso *paso) {
     if (paso == NULL) return;
-    lienzo_libera(&paso->lienzo);
+    lienzo_aparca(&paso->lienzo);
     free(paso);
 }
 

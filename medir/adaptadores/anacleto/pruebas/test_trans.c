@@ -14,6 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+// La API de trans.h llama LienzoTrans al lienzo de 8 bits; estas pruebas, más
+// antiguas, lo llaman Lienzo.
+typedef LienzoTrans Lienzo;
+
 // ------------------------------------------------------------------ recuento
 
 static int fallos;
@@ -465,10 +469,18 @@ static void prueba_compuesta_aleatoria(void) {
     }
     MascaraSuave mascara = {N, 1, N, gris};
     for (int ronda = 0; ronda < 40; ronda++) {
+        // Ancho distinto en cada ronda: el temporal por hilo crece y se
+        // reutiliza en vez de reservarse y liberarse en cada mezcla.
+        int ancho = 1 + azar_entre(N);
+        mascara.ancho = ancho;
+        mascara.zancada = ancho;
+        Lienzo vista_d = destino, vista_s = fuente;
+        vista_d.ancho = ancho;
+        vista_s.ancho = ancho;
         ModoFusion modo = (ModoFusion)azar_entre(TRANS_MODO_N);
         float alfa = (float)(0.2 + 0.8 * (azar_entre(1000) / 999.0));
         int con_mascara = azar_entre(2);
-        for (int i = 0; i < N; i++) {
+        for (int i = 0; i < ancho; i++) {
             int ab = azar_entre(256);
             int as = azar_entre(256);
             uint8_t *pd = destino.datos + (size_t)i * 4;
@@ -483,14 +495,14 @@ static void prueba_compuesta_aleatoria(void) {
         }
         memcpy(fondo, destino.datos, sizeof fondo);
         memcpy(original, fuente.datos, sizeof original);
-        trans_mezcla(&destino, &fuente, 0, 0, modo, alfa,
+        trans_mezcla(&vista_d, &vista_s, 0, 0, modo, alfa,
                      con_mascara ? &mascara : NULL);
         // La fuente se escala a 8 bits antes de componer, con la opacidad ya
         // redondeada; la referencia parte de esa misma fuente premultiplicada
         // para juzgar la composición y no el redondeo del escalado (div255 ya
         // se prueba exhaustivamente en el modo Normal).
         unsigned k8 = (unsigned)(alfa * 255.f + 0.5f);
-        for (int i = 0; i < N; i++) {
+        for (int i = 0; i < ancho; i++) {
             const uint8_t *pd = fondo + (size_t)i * 4;
             const uint8_t *ps = original + (size_t)i * 4;
             unsigned f = con_mascara ? div255_ref(k8 * gris[i]) : k8;
@@ -557,10 +569,17 @@ static void prueba_compuesta_float(void) {
     }
     MascaraSuave mascara = {N, 1, N, gris};
     for (int ronda = 0; ronda < 40; ronda++) {
+        // Igual que en 8 bits: anchos distintos para reutilizar el temporal.
+        int ancho = 1 + azar_entre(N);
+        mascara.ancho = ancho;
+        mascara.zancada = ancho;
+        LienzoF vista_d = destino, vista_s = fuente;
+        vista_d.ancho = ancho;
+        vista_s.ancho = ancho;
         ModoFusion modo = (ModoFusion)azar_entre(TRANS_MODO_N);
         float alfa = (float)(0.2 + 0.8 * (azar_entre(1000) / 999.0));
         int con_mascara = azar_entre(2);
-        for (int i = 0; i < N; i++) {
+        for (int i = 0; i < ancho; i++) {
             float ab = azar_entre(256) / 255.f;
             float as = azar_entre(256) / 255.f;
             for (int c = 0; c < 3; c++) {
@@ -573,9 +592,9 @@ static void prueba_compuesta_float(void) {
         }
         memcpy(fondo, destino.datos, sizeof fondo);
         memcpy(original, fuente.datos, sizeof original);
-        trans_mezcla_f(&destino, &fuente, 0, 0, modo, alfa,
+        trans_mezcla_f(&vista_d, &vista_s, 0, 0, modo, alfa,
                        con_mascara ? &mascara : NULL);
-        for (int i = 0; i < N; i++) {
+        for (int i = 0; i < ancho; i++) {
             float ff[4], fs[4];
             double k = alfa * (con_mascara ? gris[i] / 255.0 : 1.0);
             for (int c = 0; c < 4; c++) {
@@ -766,6 +785,84 @@ static void prueba_grupos(void) {
     lienzo_libera(&destino);
 }
 
+// ------------------------------------------------------------------ reutilización
+
+// Pinta solo los píxeles de una paridad de (x + y): la otra mitad queda
+// transparente y, si el lienzo no llega limpio, se ve lo de la ronda anterior.
+static void pinta_parcial(LienzoTrans *l, int r, int g, int b, int a, int paridad) {
+    for (int y = 0; y < l->alto; y++) {
+        for (int x = 0; x < l->ancho; x++) {
+            if (((x + y) & 1) != paridad) continue;
+            uint8_t *p = l->datos + (ptrdiff_t)y * l->zancada + x * 4;
+            p[0] = (uint8_t)r;
+            p[1] = (uint8_t)g;
+            p[2] = (uint8_t)b;
+            p[3] = (uint8_t)a;
+        }
+    }
+}
+
+// Dos grupos seguidos del mismo tamaño: el segundo recibe el lienzo del primero
+// de la lista libre del hilo, ya limpio, y el resultado debe ser el mismo que
+// componiendo con lienzos nuevos.
+static void prueba_reutilizacion(void) {
+    enum { W = 5, H = 3 };
+    Lienzo con_cache, sin_cache;
+    comprueba(lienzo_inicia(&con_cache, W, H), "reutilización: destino");
+    comprueba(lienzo_inicia(&sin_cache, W, H), "reutilización: referencia");
+    if (!lienzo_valido(&con_cache) || !lienzo_valido(&sin_cache)) {
+        lienzo_libera(&con_cache);
+        lienzo_libera(&sin_cache);
+        return;
+    }
+    for (int y = 0; y < H; y++) {
+        uint8_t *f = con_cache.datos + (ptrdiff_t)y * con_cache.zancada;
+        for (int x = 0; x < W; x++) {
+            f[x * 4 + 0] = (uint8_t)(20 + x * 30);
+            f[x * 4 + 1] = (uint8_t)(40 + y * 50);
+            f[x * 4 + 2] = (uint8_t)(60 + x * 10 + y);
+            f[x * 4 + 3] = (uint8_t)(200 + x);
+        }
+    }
+    memcpy(sin_cache.datos, con_cache.datos, (size_t)W * H * 4);
+
+    // Dos rondas: la segunda reutiliza el lienzo que aparcó la primera.
+    static const uint8_t colores[2][4] = {{200, 30, 90, 255}, {10, 180, 240, 255}};
+    for (int ronda = 0; ronda < 2; ronda++) {
+        const uint8_t *c = colores[ronda];
+        EntrePaso *paso = trans_nuevo(W, H, TRANS_MULTIPLICAR, 0.75f);
+        comprueba(paso != NULL, "reutilización: trans_nuevo");
+        if (paso == NULL) break;
+        if (!lienzo_valido(&paso->lienzo)) {
+            comprueba(0, "reutilización: lienzo del grupo");
+            trans_libre(paso);
+            break;
+        }
+        int limpio = 1;
+        for (int i = 0; i < W * H * 4; i++) {
+            if (paso->lienzo.datos[i] != 0) limpio = 0;
+        }
+        comprueba(limpio, "reutilización: lienzo limpio");
+        pinta_parcial(&paso->lienzo, c[0], c[1], c[2], c[3], ronda);
+        trans_componer(&con_cache, paso, 0, 0);
+        trans_libre(paso);
+
+        // Referencia: lienzo nuevo, la misma pintura y la misma composición.
+        Lienzo fuente;
+        if (lienzo_inicia(&fuente, W, H)) {
+            pinta_parcial(&fuente, c[0], c[1], c[2], c[3], ronda);
+            trans_mezcla(&sin_cache, &fuente, 0, 0, TRANS_MULTIPLICAR, 0.75f, NULL);
+            lienzo_libera(&fuente);
+        }
+    }
+    for (int i = 0; i < W * H * 4; i++) {
+        anota(sin_cache.datos[i] == con_cache.datos[i], "reutilización: resultado",
+              con_cache.datos[i], sin_cache.datos[i]);
+    }
+    lienzo_libera(&con_cache);
+    lienzo_libera(&sin_cache);
+}
+
 // ------------------------------------------------------------------ utilidades
 
 static void prueba_utilidades(void) {
@@ -893,6 +990,46 @@ static void prueba_neon(void) {
         anota(fescalar[i] == fneon[i], "NEON float frente a escalar", fescalar[i],
               fneon[i]);
     }
+
+    // Conversiones de lienzo: la ruta NEON debe coincidir con la escalar.
+    LienzoF conv_escalar = {0}, conv_neon = {0};
+    if (lienzof_inicia(&conv_escalar, N, 1) && lienzof_inicia(&conv_neon, N, 1)) {
+        Lienzo entrada = {N, 1, N * 4, escalar};
+        trans_ruta_neon(0);
+        lienzo_a_f(&entrada, &conv_escalar);
+        trans_ruta_neon(1);
+        lienzo_a_f(&entrada, &conv_neon);
+        for (int i = 0; i < N * 4; i++) {
+            anota(conv_escalar.datos[i] == conv_neon.datos[i], "NEON lienzo_a_f",
+                  conv_escalar.datos[i], conv_neon.datos[i]);
+        }
+    } else {
+        comprueba(0, "NEON lienzo_a_f: lienzo");
+    }
+    lienzof_libera(&conv_escalar);
+    lienzof_libera(&conv_neon);
+
+    // Float -> 8 bits con valores fuera de 0..1 para el recorte. Se admite 1 de
+    // diferencia: el compilador puede contraer v*255 + 0.5 en una FMA.
+    Lienzo sal_escalar = {0}, sal_neon = {0};
+    if (lienzo_inicia(&sal_escalar, N, 1) && lienzo_inicia(&sal_neon, N, 1)) {
+        for (int i = 0; i < N * 4; i++) {
+            fescalar[i] = (float)(azar_entre(3000) / 1000.0) - 0.5f;
+        }
+        LienzoF entrada_f = {N, 1, N * 4, fescalar};
+        trans_ruta_neon(0);
+        lienzof_a_8(&entrada_f, &sal_escalar);
+        trans_ruta_neon(1);
+        lienzof_a_8(&entrada_f, &sal_neon);
+        for (int i = 0; i < N * 4; i++) {
+            anota(abs((int)sal_escalar.datos[i] - (int)sal_neon.datos[i]) <= 1,
+                  "NEON lienzof_a_8", sal_escalar.datos[i], sal_neon.datos[i]);
+        }
+    } else {
+        comprueba(0, "NEON lienzof_a_8: lienzo");
+    }
+    lienzo_libera(&sal_escalar);
+    lienzo_libera(&sal_neon);
     trans_ruta_neon(1);
 }
 #endif
@@ -907,6 +1044,7 @@ int main(void) {
     prueba_compuesta_aleatoria();
     prueba_compuesta_float();
     prueba_grupos();
+    prueba_reutilizacion();
     prueba_utilidades();
 #ifdef TRANS_PRUEBAS
     prueba_neon();

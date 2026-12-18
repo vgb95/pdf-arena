@@ -1,7 +1,8 @@
 // Pruebas del inflador de Anacleto.
 //
 // Se compilan y ejecutan con:
-//   cc -std=c11 -Wall -Wextra -O2 -I include -I src pruebas/test_inflar.c src/inflar.c -pthread -o prueba_inflar
+//   cc -std=c11 -Wall -Wextra -O2 -I include -I src -DANACLETO_PRUEBAS \
+//      pruebas/test_inflar.c src/inflar.c -pthread -o prueba_inflar
 //   ./prueba_inflar
 //
 // Los vectores "conocidos" van como cadenas de bits comentadas: el primer
@@ -9,6 +10,15 @@
 // El stream grande lo genera un compresor de prueba propio (bloques fijos con
 // copias LZ77 y bloques almacenados) para comparar la versión secuencial con la
 // paralela.
+//
+// Las copias LZ77 se prueban además una a una (anacleto_copiar, expuesto con
+// ANACLETO_PRUEBAS) contra una referencia byte a byte sin optimizar, en todos
+// los casos especiales: distancias 1..8, largos cortos, solapamientos y cruce
+// del inicio del tramo con la ventana anterior.
+
+#ifndef ANACLETO_PRUEBAS
+#define ANACLETO_PRUEBAS 1
+#endif
 
 #include "inflar.h"
 
@@ -144,6 +154,67 @@ static void prueba_errores(void) {
     // Bloque fijo truncado.
     nb = empaquetar(VEC_FIJO_A, bits);
     COMPROBAR(inflar(bits, nb - 1, sal, sizeof sal, 1) == -1, "fijo truncado");
+}
+
+// ------------------------------------------------------------------ copias LZ77
+
+// Referencia sin optimizar: expande la repetición byte a byte, como manda
+// LZ77. 'd' ya tiene 'dist' bytes válidos delante y 'pos' es su posición en el
+// tramo; 'previa' es la ventana de 32 KB anterior al tramo.
+static void copiar_referencia(uint8_t *d, unsigned dist, unsigned largo, uint64_t pos,
+                              const uint8_t *previa) {
+    unsigned i;
+    for (i = 0; i < largo; i++) {
+        int64_t f = (int64_t)pos + (int64_t)i - (int64_t)dist;
+        if (f < 0) d[i] = previa[32768 + f];
+        else d[i] = d[(ptrdiff_t)i - (ptrdiff_t)dist];
+    }
+}
+
+// Copia con los atajos del inflador contra la referencia byte a byte, en todos
+// los casos especiales: dist 1, 2, 3, 5, 6, 7, 8, 9, potencias y tamaños raros,
+// largos cortos y largos, y posiciones que hacen que la copia cruce o no el
+// inicio del tramo.
+static void prueba_copias(void) {
+    static const unsigned distancias[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15,
+                                          16, 17, 31, 32, 33, 64, 100, 255, 256, 257,
+                                          1000, 32768};
+    static const unsigned largos[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 17,
+                                      31, 32, 33, 64, 100, 128, 257, 258};
+    static const uint64_t posiciones[] = {0, 1, 7, 8, 9, 100, 1000, 32768};
+    const size_t PREFIJO = 32768, CAP = 32768 + 512;
+    uint8_t *buf = malloc(CAP);
+    uint8_t *ref = malloc(CAP);
+    uint8_t *previa = malloc(PREFIJO);
+    size_t pd, pl, pp;
+    if (!buf || !ref || !previa) {
+        COMPROBAR(0, "sin memoria (copias)");
+        free(buf);
+        free(ref);
+        free(previa);
+        return;
+    }
+    for (pd = 0; pd < sizeof distancias / sizeof distancias[0]; pd++) {
+        for (pl = 0; pl < sizeof largos / sizeof largos[0]; pl++) {
+            for (pp = 0; pp < sizeof posiciones / sizeof posiciones[0]; pp++) {
+                unsigned dist = distancias[pd], largo = largos[pl];
+                uint64_t pos = posiciones[pp];
+                size_t i;
+                if (dist > PREFIJO) continue;
+                // el mismo estado inicial en los dos buffers
+                for (i = 0; i < CAP; i++) buf[i] = ref[i] = (uint8_t)(i * 131 + 7);
+                for (i = 0; i < PREFIJO; i++) previa[i] = (uint8_t)(i * 17 + 3);
+                anacleto_copiar(buf + PREFIJO, dist, largo, pos, previa);
+                copiar_referencia(ref + PREFIJO, dist, largo, pos, previa);
+                COMPROBAR(memcmp(buf + PREFIJO, ref + PREFIJO, largo) == 0,
+                          "copiar dist=%u largo=%u pos=%llu", dist, largo,
+                          (unsigned long long)pos);
+            }
+        }
+    }
+    free(buf);
+    free(ref);
+    free(previa);
 }
 
 // ------------------------------------------------------------------ compresor de prueba
@@ -447,11 +518,64 @@ static void prueba_almacenado_grande(void) {
     free(sal);
 }
 
+// Datos con tramos de periodo corto (copias de distancia 1..9, 16, 17 y 100,
+// los casos especiales de copiar_match) mezclados con tramos variados para que
+// el stream comprimido pase de 4 MB y se use el camino paralelo.
+static void datos_periodicos(uint8_t *p, size_t n) {
+    static const unsigned periodos[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 100};
+    const unsigned nper = (unsigned)(sizeof periodos / sizeof periodos[0]);
+    size_t i = 0;
+    unsigned k = 0;
+    while (i < n) {
+        unsigned per = periodos[k++ % nper];
+        size_t m = n - i < 65536 ? n - i : 65536;
+        size_t j;
+        for (j = 0; j < m && j < 4096; j++) p[i + j] = (uint8_t)((j % per) * 2 + 1);
+        for (; j < m; j++) p[i + j] = (uint8_t)((j * 2654435761u) >> 13);
+        i += m;
+    }
+}
+
+static void prueba_periodos(void) {
+    size_t n = ((size_t)8) << 20;
+    size_t cap = n + n / 4 + 65536;
+    uint8_t *datos = malloc(n);
+    uint8_t *comp = malloc(cap);
+    uint8_t *sal = malloc(n);
+    size_t nc;
+    int h;
+    if (!datos || !comp || !sal) {
+        COMPROBAR(0, "sin memoria (periodos)");
+        free(datos);
+        free(comp);
+        free(sal);
+        return;
+    }
+    datos_periodicos(datos, n);
+    nc = comprimir_prueba(datos, n, comp, cap);
+    COMPROBAR(nc > 0 && nc < cap, "compresor de prueba (periodos): %zu", nc);
+    if (nc) {
+        COMPROBAR(inflar(comp, nc, sal, n, 1) == (ptrdiff_t)n && memcmp(sal, datos, n) == 0,
+                  "periodos secuencial");
+        for (h = 2; h <= 8; h *= 2) {
+            memset(sal, 0, n);
+            COMPROBAR(inflar_paralelo(comp, nc, sal, n, 1, h) == (ptrdiff_t)n &&
+                          memcmp(sal, datos, n) == 0,
+                      "periodos paralelo con %d hilos", h);
+        }
+    }
+    free(datos);
+    free(comp);
+    free(sal);
+}
+
 int main(void) {
     prueba_vectores();
     prueba_errores();
+    prueba_copias();
     prueba_grande();
     prueba_almacenado_grande();
+    prueba_periodos();
     if (fallos) {
         printf("%d fallos\n", fallos);
         return 1;

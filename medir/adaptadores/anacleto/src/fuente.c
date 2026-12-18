@@ -3,8 +3,9 @@
 //
 // Ataca al abismo: 1,4 M de rótulos en Helvetica sin incrustar. El ancho sale de
 // una tabla de 1000 unidades por em y el dibujo de una única fuente sustituida
-// del sistema; la única memoria por glifo es la caché acotada de contornos
-// aplanados. El resto de monstruos no lleva texto: aquí no se trabaja por píxel.
+// del sistema, compartida entre las Fuente equivalentes; la única memoria por
+// glifo es la caché acotada de contornos aplanados, indexada por una tabla hash
+// abierta. El resto de monstruos no lleva texto: aquí no se trabaja por píxel.
 //
 // Lo que no hace, y por qué: fuentes Type1 (FontFile), CFF CID-keyed con
 // FDArray/FDSelect, acentos por seac y variaciones de fuente (CFF2). Son casos
@@ -252,12 +253,18 @@ typedef struct {
     int usada;
 } EntradaCache;
 
-#define CACHE_TAM 256
+// Caché de glifos: 1024 entradas (unas 80 KB por fuente) en una tabla hash
+// abierta de 2048 huecos, así que la carga nunca pasa de 1/2. La expulsión es
+// la de siempre: un anillo sobre las entradas que reescribe la más antigua.
+#define CACHE_ENTRADAS 1024
+#define CACHE_HUECOS (CACHE_ENTRADAS * 2)
 #define TTF_MAX_TABLAS 64
 #define GLIFO_PROFUNDIDAD_MAX 16
 
 enum { TIPO_TTF = 1, TIPO_ESTANDAR14 };
 enum { FAM_HELVETICA, FAM_TIMES, FAM_COURIER, FAM_SYMBOL, FAM_ZAPF };
+
+typedef struct SustitutaCompartida SustitutaCompartida;
 
 struct Fuente {
     const uint8_t *datos;  // prestados
@@ -286,13 +293,93 @@ struct Fuente {
     int familia;
     int estilo;  // 0 normal, 1 negrita, 2 cursiva, 3 ambas
     Fuente *sustituta;
-    uint8_t *datos_sustituta;
-    size_t n_sustituta;
+    uint8_t *datos_sustituta;  // solo si no hubo hueco para compartirla
+    SustitutaCompartida *compartida;
 
-    // caché de glifos aplanados por (código, tamaño)
-    EntradaCache cache[CACHE_TAM];
+    // caché de glifos aplanados por (código, tamaño): tabla hash abierta; el
+    // índice guarda entrada + 1 (0 es hueco libre)
+    EntradaCache cache[CACHE_ENTRADAS];
+    int16_t indice[CACHE_HUECOS];
     unsigned siguiente;
+
+    // buffers de trabajo reutilizados entre glifos, al máximo tamaño visto
+    uint8_t *ttf_banderas;
+    Punto *ttf_puntos;
+    uint8_t *ttf_curva;
+    int ttf_capacidad;
+    RutaGlifo trabajo;
 };
+
+// ------------------------------------------------------------------ caché
+
+// Índice de una clave en la tabla: mezcla de 64 bits (splitmix) recortada a los
+// bits de CACHE_HUECOS, que es potencia de dos.
+static uint32_t cache_hash(uint64_t clave) {
+    clave ^= clave >> 30;
+    clave *= UINT64_C(0xBF58476D1CE4E5B9);
+    clave ^= clave >> 27;
+    clave *= UINT64_C(0x94D049BB133111EB);
+    clave ^= clave >> 31;
+    return (uint32_t)clave & (CACHE_HUECOS - 1);
+}
+
+static EntradaCache *cache_busca(Fuente *f, uint64_t clave) {
+    uint32_t i = cache_hash(clave);
+    for (int paso = 0; paso < CACHE_HUECOS; paso++) {
+        int v = f->indice[i];
+        if (v == 0) return NULL;
+        if (f->cache[v - 1].clave == clave) return &f->cache[v - 1];
+        i = (i + 1) & (CACHE_HUECOS - 1);
+    }
+    return NULL;
+}
+
+// Primer hueco libre de la cadena de `clave`. Siempre hay uno: como mucho
+// CACHE_ENTRADAS entradas ocupan CACHE_HUECOS huecos.
+static uint32_t cache_hueco(Fuente *f, uint64_t clave) {
+    uint32_t i = cache_hash(clave);
+    while (f->indice[i] != 0) i = (i + 1) & (CACHE_HUECOS - 1);
+    return i;
+}
+
+// Borra el hueco `hueco` desplazando hacia atrás el resto de su cadena (sondeo
+// lineal): la tabla queda sin lápidas y las cadenas siguen intactas.
+static void cache_quita(Fuente *f, uint32_t hueco) {
+    uint32_t i = hueco;
+    uint32_t j = hueco;
+    for (;;) {
+        j = (j + 1) & (CACHE_HUECOS - 1);
+        int v = f->indice[j];
+        if (v == 0) break;
+        uint32_t k = cache_hash(f->cache[v - 1].clave);
+        int cabe;
+        if (i < j) cabe = k <= i || k > j;
+        else cabe = k <= i && k > j;
+        if (cabe) {
+            f->indice[i] = v;
+            i = j;
+        }
+    }
+    f->indice[i] = 0;
+}
+
+// Saca del índice y libera la entrada `entrada` del anillo de expulsión.
+static void cache_expulsa(Fuente *f, unsigned entrada) {
+    EntradaCache *e = &f->cache[entrada];
+    if (!e->usada) return;
+    uint32_t i = cache_hash(e->clave);
+    for (int paso = 0; paso < CACHE_HUECOS; paso++) {
+        int v = f->indice[i];
+        if (v == (int)(entrada + 1)) {
+            cache_quita(f, i);
+            break;
+        }
+        if (v == 0) break;
+        i = (i + 1) & (CACHE_HUECOS - 1);
+    }
+    glifo_libre(&e->ruta);
+    e->usada = 0;
+}
 
 // ------------------------------------------------------------------ TrueType
 
@@ -548,7 +635,28 @@ static int contorno_a_ruta(const Punto *pts, const uint8_t *curva, int inicio, i
     return glifo_cerrar(r);
 }
 
-static int ttf_simple(const uint8_t *p, const uint8_t *fin, int ncontornos, RutaGlifo *r) {
+// Reserva (si hace falta) los buffers de trabajo del intérprete glyf: viven en
+// la Fuente y crecen al máximo visto, así que tras el primer glifo grande un
+// glifo no reserva nada.
+static int ttf_reserva_trabajo(Fuente *f, int npts) {
+    if (npts <= f->ttf_capacidad) return 0;
+    size_t cap = f->ttf_capacidad > 0 ? (size_t)f->ttf_capacidad : 64;
+    while (cap < (size_t)npts) cap *= 2;
+    uint8_t *banderas = (uint8_t *)realloc(f->ttf_banderas, cap);
+    if (!banderas) return -1;
+    f->ttf_banderas = banderas;
+    Punto *puntos = (Punto *)realloc(f->ttf_puntos, cap * sizeof *puntos);
+    if (!puntos) return -1;
+    f->ttf_puntos = puntos;
+    uint8_t *curva = (uint8_t *)realloc(f->ttf_curva, cap);
+    if (!curva) return -1;
+    f->ttf_curva = curva;
+    f->ttf_capacidad = (int)cap;
+    return 0;
+}
+
+static int ttf_simple(Fuente *f, const uint8_t *p, const uint8_t *fin, int ncontornos,
+                      RutaGlifo *r) {
     if (ncontornos <= 0) return 0;
     if ((size_t)(fin - p) < (size_t)ncontornos * 2 + 2) return 0;
     const uint8_t *finales = p;
@@ -560,48 +668,33 @@ static int ttf_simple(const uint8_t *p, const uint8_t *fin, int ncontornos, Ruta
     if (fin - p < instrucciones) return 0;
     p += instrucciones;
 
-    uint8_t *banderas = (uint8_t *)malloc((size_t)npts);
-    if (!banderas) return -1;
+    if (ttf_reserva_trabajo(f, npts) != 0) return -1;
+    uint8_t *banderas = f->ttf_banderas;
     int k = 0;
     while (k < npts) {
-        if (p >= fin) {
-            free(banderas);
-            return 0;
-        }
+        if (p >= fin) return 0;
         uint8_t b = *p++;
         banderas[k++] = b;
         if (b & 8) {
-            if (p >= fin) {
-                free(banderas);
-                return 0;
-            }
+            if (p >= fin) return 0;
             int rep = *p++;
-            if (k + rep > npts) {
-                free(banderas);
-                return 0;
-            }
+            if (k + rep > npts) return 0;
             while (rep-- > 0) banderas[k++] = b;
         }
     }
 
-    Punto *pts = (Punto *)malloc((size_t)npts * sizeof *pts);
-    uint8_t *curva = (uint8_t *)malloc((size_t)npts);
-    if (!pts || !curva) {
-        free(banderas);
-        free(pts);
-        free(curva);
-        return -1;
-    }
+    Punto *pts = f->ttf_puntos;
+    uint8_t *curva = f->ttf_curva;
 
     int vx = 0;
     for (int q = 0; q < npts; q++) {
         uint8_t b = banderas[q];
         if (b & 2) {
-            if (p >= fin) goto truncado;
+            if (p >= fin) return 0;
             int d = *p++;
             vx += (b & 16) ? d : -d;
         } else if (!(b & 16)) {
-            if (fin - p < 2) goto truncado;
+            if (fin - p < 2) return 0;
             vx += i16(p);
             p += 2;
         }
@@ -611,41 +704,25 @@ static int ttf_simple(const uint8_t *p, const uint8_t *fin, int ncontornos, Ruta
     for (int q = 0; q < npts; q++) {
         uint8_t b = banderas[q];
         if (b & 4) {
-            if (p >= fin) goto truncado;
+            if (p >= fin) return 0;
             int d = *p++;
             vy += (b & 32) ? d : -d;
         } else if (!(b & 32)) {
-            if (fin - p < 2) goto truncado;
+            if (fin - p < 2) return 0;
             vy += i16(p);
             p += 2;
         }
         pts[q].y = vy;
         curva[q] = (b & 1) ? 1 : 0;
     }
-    free(banderas);
-    banderas = NULL;
 
-    {
-        int inicio = 0;
-        for (int c = 0; c < ncontornos; c++) {
-            int ultimo = u16(finales + (size_t)c * 2);
-            if (ultimo < inicio || ultimo >= npts) break;
-            if (contorno_a_ruta(pts, curva, inicio, ultimo, r) != 0) {
-                free(pts);
-                free(curva);
-                return -1;
-            }
-            inicio = ultimo + 1;
-        }
+    int inicio = 0;
+    for (int c = 0; c < ncontornos; c++) {
+        int ultimo = u16(finales + (size_t)c * 2);
+        if (ultimo < inicio || ultimo >= npts) break;
+        if (contorno_a_ruta(pts, curva, inicio, ultimo, r) != 0) return -1;
+        inicio = ultimo + 1;
     }
-    free(pts);
-    free(curva);
-    return 0;
-
-truncado:
-    free(banderas);
-    free(pts);
-    free(curva);
     return 0;
 }
 
@@ -720,7 +797,7 @@ static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad) {
     if (fin - p < 10) return 0;
     int ncontornos = i16(p);
     p += 10;
-    if (ncontornos >= 0) return ttf_simple(p, fin, ncontornos, r);
+    if (ncontornos >= 0) return ttf_simple(f, p, fin, ncontornos, r);
     return ttf_compuesto(f, p, fin, r, profundidad);
 }
 
@@ -1310,9 +1387,35 @@ static const char *sustituta_mac(int familia, int estilo) {
     }
 }
 
+// Fuentes sustitutas compartidas entre Fuente equivalentes (misma familia y
+// estilo): el fichero del sistema se lee y se analiza una sola vez. Cada
+// Fuente que la usa suma un uso y la última que la suelta la libera. La tabla
+// es del proceso y no lleva cerrojo: un dispositivo dibuja sus páginas desde un
+// solo hilo.
+struct SustitutaCompartida {
+    int familia;
+    int estilo;
+    int usos;
+    Fuente *fuente;
+    uint8_t *datos;
+};
+
+#define SUSTITUTAS_COMPARTIDAS 20  // 5 familias × 4 estilos
+
+static SustitutaCompartida sustitutas[SUSTITUTAS_COMPARTIDAS];
+
 // Intenta cargar una fuente del sistema para poder dibujar los glifos. Es
 // best-effort: sin ella todo sigue funcionando con cajas del ancho correcto.
 static void carga_sustituta(Fuente *f) {
+    for (int k = 0; k < SUSTITUTAS_COMPARTIDAS; k++) {
+        SustitutaCompartida *c = &sustitutas[k];
+        if (c->usos > 0 && c->familia == f->familia && c->estilo == f->estilo) {
+            c->usos++;
+            f->sustituta = c->fuente;
+            f->compartida = c;
+            return;
+        }
+    }
     const char *candidatas[8];
     int k = 0;
     const char *mac = sustituta_mac(f->familia, f->estilo);
@@ -1356,10 +1459,44 @@ static void carga_sustituta(Fuente *f) {
             continue;
         }
         f->sustituta = s;
-        f->datos_sustituta = datos;
-        f->n_sustituta = n;
+        for (int h = 0; h < SUSTITUTAS_COMPARTIDAS; h++) {
+            SustitutaCompartida *c = &sustitutas[h];
+            if (c->usos > 0) continue;
+            c->familia = f->familia;
+            c->estilo = f->estilo;
+            c->usos = 1;
+            c->fuente = s;
+            c->datos = datos;
+            f->compartida = c;
+            return;
+        }
+        f->datos_sustituta = datos;  // sin hueco (no debería pasar): en privado
         return;
     }
+}
+
+// Suelta la sustituta de `f`: la compartida solo se libera cuando ya no la usa
+// ninguna otra Fuente.
+static void suelta_sustituta(Fuente *f) {
+    if (f->compartida) {
+        SustitutaCompartida *c = f->compartida;
+        f->compartida = NULL;
+        f->sustituta = NULL;
+        if (c->usos > 0) c->usos--;
+        if (c->usos == 0) {
+            fuente_libre(c->fuente);
+            free(c->datos);
+            c->fuente = NULL;
+            c->datos = NULL;
+            c->familia = -1;
+            c->estilo = -1;
+        }
+        return;
+    }
+    if (f->sustituta) fuente_libre(f->sustituta);
+    f->sustituta = NULL;
+    free(f->datos_sustituta);
+    f->datos_sustituta = NULL;
 }
 
 static void metricas_estandar(int familia, int *asc, int *desc, int *hueco) {
@@ -1758,9 +1895,12 @@ Fuente *fuente_estandar14(const char *nombre_base) {
 
 void fuente_libre(Fuente *f) {
     if (!f) return;
-    if (f->sustituta) fuente_libre(f->sustituta);
-    free(f->datos_sustituta);
-    for (int k = 0; k < CACHE_TAM; k++) glifo_libre(&f->cache[k].ruta);
+    suelta_sustituta(f);
+    glifo_libre(&f->trabajo);
+    free(f->ttf_banderas);
+    free(f->ttf_puntos);
+    free(f->ttf_curva);
+    for (int k = 0; k < CACHE_ENTRADAS; k++) glifo_libre(&f->cache[k].ruta);
     free(f);
 }
 
@@ -1810,9 +1950,10 @@ static int caja_glifo_estandar(Fuente *f, int unicode, RutaGlifo *r) {
     return 0;
 }
 
-int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
-    if (!f || !salida) return 0;
-    glifo_inicia(salida);
+// Carga el contorno en `salida` desde salida->n == 0 sin reiniciar la ruta: si
+// ya tenía memoria, se reutiliza. `salida` debe estar inicializada.
+static int glifo_carga(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
+    salida->n = 0;
     if (caja) *caja = rect_vacio();
     if (f->tipo == TIPO_TTF) {
         int gid = ttf_glifo_por_unicode(f, unicode);
@@ -1832,11 +1973,10 @@ int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
             }
         }
     } else {
-        int dibujado = f->sustituta ? fuente_glifo(f->sustituta, unicode, salida, NULL) : 0;
+        int dibujado = f->sustituta ? glifo_carga(f->sustituta, unicode, salida, NULL) : 0;
         if (dibujado < 0) return -1;
         if (dibujado == 0) {
-            glifo_libre(salida);
-            glifo_inicia(salida);
+            salida->n = 0;
             if (caja_glifo_estandar(f, unicode, salida) != 0) return -1;
         }
     }
@@ -1844,40 +1984,41 @@ int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
     return salida->n > 0 ? 1 : 0;
 }
 
+int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
+    if (!f || !salida) return 0;
+    glifo_inicia(salida);
+    return glifo_carga(f, unicode, salida, caja);
+}
+
 int fuente_glifo_tam(Fuente *f, int unicode, double tam, RutaGlifo *salida, Rect *caja) {
     if (!f || !salida) return 0;
     if (!(tam > 0)) tam = 1;
     long redondeado = lround(tam * 64.0);
     uint64_t clave = ((uint64_t)(uint32_t)unicode << 32) | (uint32_t)redondeado;
-    for (int k = 0; k < CACHE_TAM; k++) {
-        EntradaCache *e = &f->cache[k];
-        if (e->usada && e->clave == clave) {
-            if (copia_ruta(&e->ruta, salida) != 0) return -1;
-            if (caja) *caja = e->caja;
-            return e->ruta.n > 0 ? 1 : 0;
-        }
+    EntradaCache *e = cache_busca(f, clave);
+    if (e) {
+        if (copia_ruta(&e->ruta, salida) != 0) return -1;
+        if (caja) *caja = e->caja;
+        return e->ruta.n > 0 ? 1 : 0;
     }
-    RutaGlifo curvas;
-    int res = fuente_glifo(f, unicode, &curvas, NULL);
+    int res = glifo_carga(f, unicode, &f->trabajo, NULL);
     glifo_inicia(salida);
     Rect c = rect_vacio();
     if (res > 0) {
-        if (aplanar(&curvas, tam, tam / 500.0, salida) != 0) {
-            glifo_libre(&curvas);
-            return -1;
-        }
+        if (aplanar(&f->trabajo, tam, tam / 500.0, salida) != 0) return -1;
         c = glifo_caja(salida);
     }
-    glifo_libre(&curvas);
 
-    EntradaCache *e = &f->cache[f->siguiente];
-    f->siguiente = (f->siguiente + 1) % CACHE_TAM;
-    glifo_libre(&e->ruta);
-    e->usada = 0;
-    if (copia_ruta(salida, &e->ruta) == 0) {
-        e->clave = clave;
-        e->caja = c;
-        e->usada = 1;
+    unsigned entrada = f->siguiente;
+    f->siguiente = (f->siguiente + 1) % CACHE_ENTRADAS;
+    cache_expulsa(f, entrada);
+    EntradaCache *nueva = &f->cache[entrada];
+    uint32_t hueco = cache_hueco(f, clave);
+    if (copia_ruta(salida, &nueva->ruta) == 0) {
+        nueva->clave = clave;
+        nueva->caja = c;
+        nueva->usada = 1;
+        f->indice[hueco] = (int16_t)(entrada + 1);
     }
     if (caja) *caja = c;
     return res > 0 ? 1 : res;

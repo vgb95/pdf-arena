@@ -53,7 +53,8 @@ typedef struct {
     double suma[4];  // contribución de los hijos ya resueltos, ponderada
     double pesos;    // suma de pesos de esos hijos
     size_t padre;
-    int fase;  // 0: recién empujado; 1: hijos empujados
+    size_t siguiente;  // próximo hijo por expandir
+    int fase;          // 0: recién empujado, aún sin mirar; 1: expandiendo
 } MarcoMedia;
 
 typedef struct {
@@ -352,13 +353,23 @@ static Color cierra_media(const MarcoMedia *f) {
     return c;
 }
 
-// Recorrido en profundidad sin recursión: cada marco espera a que terminen sus
-// hijos (que quedan encima en la pila) y entonces se cierra y se guarda.
+// Recorrido en profundidad sin recursión: cada marco expande un hijo cada vez
+// y se cierra cuando no le quedan; los hijos ya resueltos se acumulan en él.
+//
+// Causa del fallo: `pila_media` se dimensiona con el límite de anidamiento (un
+// marco por nivel), pero antes se empujaban de golpe todos los hijos de cada
+// marco. Con dos hijos por nivel, babel necesita 2·42+1 = 85 marcos para 42
+// niveles, y el límite por defecto es 64: el recorrido se cortaba a medias y
+// devolvía el fondo del patrón en vez de su color medio. Como el mismo número
+// es el tope y el tamaño de la reserva, no hay margen para un marco de más:
+// cualquier desajuste entre ambos sería una escritura fuera de la pila. Con un
+// hijo cada vez, la pila nunca pasa de la profundidad lógica del anidamiento.
 static Color media_recursiva(PintorPatron *pp, const Patron *raiz, Matriz m) {
     Color resultado = raiz->fondo;
     MarcoMedia *pila = pp->pila_media;
     size_t n = 0;
-    pila[n++] = (MarcoMedia){raiz, clave_media(raiz, m), 1.0, {0, 0, 0, 0}, 0.0, SIZE_MAX, 0};
+    pila[n++] = (MarcoMedia){raiz, clave_media(raiz, m), 1.0, {0, 0, 0, 0}, 0.0,
+                            SIZE_MAX, 0, 0};
     while (n > 0) {
         MarcoMedia *f = &pila[n - 1];
         if (f->fase == 0) {
@@ -384,25 +395,31 @@ static Color media_recursiva(PintorPatron *pp, const Patron *raiz, Matriz m) {
                 continue;
             }
             f->fase = 1;
-            size_t indice = n - 1;
-            for (size_t k = 0; k < f->p->nhijos; k++) {
-                const HijoPatron *h = &f->p->hijos[k];
-                if (!h->patron || !(h->peso > 0.0)) continue;
-                if (n >= (size_t)pp->max_profundidad) {
-                    acumula_color(&pila[indice], h->patron->fondo, h->peso);
-                    continue;
-                }
-                pila[n++] = (MarcoMedia){h->patron, clave_media(h->patron, m), h->peso,
-                                         {0, 0, 0, 0}, 0.0, indice, 0};
-            }
-        } else {
-            Color c = cierra_media(f);
-            cache_guarda(pp, f->p, f->clave, c);
-            pp->fallos++;
-            n--;
-            if (f->padre != SIZE_MAX) acumula_color(&pila[f->padre], c, f->peso_padre);
-            else resultado = c;
         }
+        const HijoPatron *h = NULL;
+        while (f->siguiente < f->p->nhijos) {
+            const HijoPatron *cand = &f->p->hijos[f->siguiente++];
+            if (cand->patron && cand->peso > 0.0) {
+                h = cand;
+                break;
+            }
+        }
+        if (h) {
+            if (n >= (size_t)pp->max_profundidad) {
+                acumula_color(f, h->patron->fondo, h->peso);
+                continue;
+            }
+            size_t padre = n - 1;
+            pila[n++] = (MarcoMedia){h->patron, clave_media(h->patron, m), h->peso,
+                                    {0, 0, 0, 0}, 0.0, padre, 0, 0};
+            continue;
+        }
+        Color c = cierra_media(f);
+        cache_guarda(pp, f->p, f->clave, c);
+        pp->fallos++;
+        n--;
+        if (f->padre != SIZE_MAX) acumula_color(&pila[f->padre], c, f->peso_padre);
+        else resultado = c;
     }
     return resultado;
 }
@@ -539,10 +556,22 @@ void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
     }
 
     const double LIMITE = 4611686018427387904.0;  // 2^62: deja sitio a i+1
+    // El cast de double a int64_t solo está definido dentro de rango. Se acotan
+    // los dos extremos de cada intervalo (no solo el que mira el bucle): con un
+    // zoom absurdo, un extremo sin acotar se convierte en un índice indefinido
+    // que el bucle interpretaría como gigante.
     if (imin_d < -LIMITE) imin_d = -LIMITE;
-    if (jmin_d < -LIMITE) jmin_d = -LIMITE;
+    if (imin_d > LIMITE) imin_d = LIMITE;
+    if (imax_d < -LIMITE) imax_d = -LIMITE;
     if (imax_d > LIMITE) imax_d = LIMITE;
+    if (jmin_d < -LIMITE) jmin_d = -LIMITE;
+    if (jmin_d > LIMITE) jmin_d = LIMITE;
+    if (jmax_d < -LIMITE) jmax_d = -LIMITE;
     if (jmax_d > LIMITE) jmax_d = LIMITE;
+    if (!(imin_d <= imax_d) || !(jmin_d <= jmax_d)) {  // el recorte dejó el rango al revés
+        pp->profundidad--;
+        return;
+    }
     const int64_t imin = (int64_t)imin_d, imax = (int64_t)imax_d;
     const int64_t jmin = (int64_t)jmin_d, jmax = (int64_t)jmax_d;
 

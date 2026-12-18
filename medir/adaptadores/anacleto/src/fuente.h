@@ -66,7 +66,8 @@ Fuente *fuente_ttf(const uint8_t *datos, size_t n);
 // del texto. Un nombre desconocido usa las métricas de Helvetica.
 //
 // Para dibujar intenta cargar una fuente del sistema (macOS y Linux); si no la
-// encuentra, el glifo es una caja con el ancho correcto.
+// encuentra, el glifo es una caja con el ancho correcto. Las fuentes
+// equivalentes (misma familia y estilo) comparten la sustituta cargada.
 Fuente *fuente_estandar14(const char *nombre_base);
 
 void fuente_libre(Fuente *f);

@@ -3,6 +3,9 @@
 // parches planos). Devuelve 0 si todo pasa.
 #include "sombra.h"
 
+// El módulo ve el lienzo como su vista mínima; las pruebas usan el nombre corto.
+typedef LienzoSombra Lienzo;
+
 static int fallos;
 
 #define COMPROBAR(cond, ...)                     \
@@ -380,7 +383,7 @@ static void prueba_tipo4(void) {
     vertice4(&f, 0, 0, 0, 255, 0, 0);
     vertice4(&f, 0, 100, 0, 0, 255, 0);
     vertice4(&f, 0, 0, 100, 0, 0, 255);
-    vertice4(&f, 1, 100, 100, 255, 255, 0);  // abanico desde el primer vértice
+    vertice4(&f, 1, 100, 100, 255, 255, 0);  // flag 1: continúa la última arista
     SombraDef def = {0};
     def.tipo = SOMBRA_MALLA_LIBRE;
     def.ncomp = 3;
@@ -393,8 +396,38 @@ static void prueba_tipo4(void) {
     memcpy(def.decode, dec, sizeof dec);
     AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
     COMPROBAR(est == A_OK, "tipo 4 devolvió %d", (int)est);
+    // (10, 10) solo lo cubre el primer triángulo (v0, v1, v2): lam = (0.79, 0.105, 0.105).
     comprobar_pixel(l, 10, 10, 201, 27, 27, 3);
-    comprobar_pixel(l, 80, 80, 205, 156, 50, 3);
+    // (80, 80) cae en el segundo, (v1, v2, v3) = (verde, azul, amarillo):
+    // lam = (0.195, 0.195, 0.61) -> (0.61, 0.805, 0.195).
+    comprobar_pixel(l, 80, 80, 156, 205, 50, 3);
+    lienzo_libre(l);
+}
+
+static void prueba_tipo4_abanico(void) {
+    Lienzo *l = lienzo_nuevo(100, 100, 3);
+    FlujoBits f;
+    flujo_init(&f);
+    vertice4(&f, 0, 0, 0, 255, 0, 0);
+    vertice4(&f, 0, 100, 0, 0, 255, 0);
+    vertice4(&f, 0, 0, 100, 0, 0, 255);
+    vertice4(&f, 2, 100, 100, 255, 255, 0);  // flag 2: abanico desde el primer vértice
+    SombraDef def = {0};
+    def.tipo = SOMBRA_MALLA_LIBRE;
+    def.ncomp = 3;
+    def.datos = f.datos;
+    def.datos_len = flujo_bytes(&f);
+    def.bits_coord = 8;
+    def.bits_comp = 8;
+    def.bits_flag = 2;
+    const double dec[10] = {0, 255, 0, 255, 0, 1, 0, 1, 0, 1};
+    memcpy(def.decode, dec, sizeof dec);
+    AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
+    COMPROBAR(est == A_OK, "tipo 4 en abanico devolvió %d", (int)est);
+    // El segundo triángulo es (v0, v2, v3): en (30, 80), lam = (0.195, 0.5, 0.305).
+    comprobar_pixel(l, 30, 80, 128, 78, 128, 2);
+    // En (40, 80), lam = (0.195, 0.4, 0.405).
+    comprobar_pixel(l, 40, 80, 153, 103, 102, 2);
     lienzo_libre(l);
 }
 
@@ -422,6 +455,233 @@ static void prueba_pliegue(void) {
     sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
     comprobar_pixel(l, 10, 10, 255, 255, 0, 1);
     lienzo_libre(l);
+}
+
+// ---------------------------------------------------------------- máscara de bloques
+
+static unsigned char ref_byte(float v) {
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 255;
+    return (unsigned char)(v * 255.0f + 0.5f);
+}
+
+// Composición de un píxel tocado una sola vez: lo que guarda el búfer de peso
+// (cob*rgb) y lo que compone malla_terminar con el fondo.
+static void referencia_pixel(Lienzo *l, int x, int y, float cob, const float rgb[3]) {
+    unsigned char *p =
+        l->datos + ((size_t)y * (size_t)l->ancho + (size_t)x) * (size_t)l->canales;
+    if (cob >= 1.0f) {
+        if (l->canales == 1) {
+            p[0] = ref_byte(0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]);
+        } else {
+            p[0] = ref_byte(rgb[0]);
+            p[1] = ref_byte(rgb[1]);
+            p[2] = ref_byte(rgb[2]);
+        }
+        return;
+    }
+    float fondo[3] = {p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f};
+    float r[3];
+    for (int i = 0; i < 3; i++) {
+        float guardado = cob * rgb[i];              // lo que deja malla_frag
+        r[i] = guardado + (1.0f - cob) * fondo[i];  // lo que compone malla_terminar
+    }
+    if (l->canales == 1) {
+        p[0] = ref_byte(0.299f * r[0] + 0.587f * r[1] + 0.114f * r[2]);
+    } else {
+        p[0] = ref_byte(r[0]);
+        p[1] = ref_byte(r[1]);
+        p[2] = ref_byte(r[2]);
+    }
+}
+
+// Copia exacta del rasterizado píxel a píxel anterior a la máscara jerárquica
+// (malla_triangulo sin bloques): comprueba que la máscara solo descarta trabajo
+// y nunca cambia el resultado.
+static void referencia_triangulo(Lienzo *l, Punto pa, Punto pb, Punto pc,
+                                const float *ca, const float *cb, const float *cc,
+                                int ncomp) {
+    double ax = pa.x, ay = pa.y;
+    double bx = pb.x, by = pb.y;
+    double cx = pc.x, cy = pc.y;
+    if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by) ||
+        !isfinite(cx) || !isfinite(cy))
+        return;
+    double area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (!(fabs(area) > 1e-12)) return;
+    if (area < 0.0) {
+        double t;
+        t = bx; bx = cx; cx = t;
+        t = by; by = cy; cy = t;
+        const float *tc = cb; cb = cc; cc = tc;
+        area = -area;
+    }
+    double xmin = fmin(ax, fmin(bx, cx)), xmax = fmax(ax, fmax(bx, cx));
+    double ymin = fmin(ay, fmin(by, cy)), ymax = fmax(ay, fmax(by, cy));
+    if (!(xmin <= xmax) || !(ymin <= ymax)) return;
+    if (xmin < -1.0) xmin = -1.0;
+    if (xmax > (double)l->ancho + 1.0) xmax = (double)l->ancho + 1.0;
+    if (ymin < -1.0) ymin = -1.0;
+    if (ymax > (double)l->alto + 1.0) ymax = (double)l->alto + 1.0;
+    int ix0 = (int)ceil(xmin) - 1, ix1 = (int)ceil(xmax) - 1;
+    int iy0 = (int)ceil(ymin) - 1, iy1 = (int)ceil(ymax) - 1;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 > l->ancho - 1) ix1 = l->ancho - 1;
+    if (iy1 > l->alto - 1) iy1 = l->alto - 1;
+    if (ix0 > ix1 || iy0 > iy1) return;
+    double d0x = -(cy - by), d0y = cx - bx;
+    double d1x = -(ay - cy), d1y = ax - cx;
+    double d2x = -(by - ay), d2y = bx - ax;
+    double u0 = 0.5 * (fabs(d0x) + fabs(d0y));
+    double u1 = 0.5 * (fabs(d1x) + fabs(d1y));
+    double u2 = 0.5 * (fabs(d2x) + fabs(d2y));
+    double px = ix0 + 0.5, py = iy0 + 0.5;
+    double f0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    double f1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+    double f2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    double inv_area = 1.0 / area;
+    int n = (l->ancho * l->alto <= (1 << 20)) ? 2 : 1;
+    if (area >= 16.0 && n < 2) n = 2;
+    if (area >= 256.0 && n < 4) n = 4;
+    double paso_m = 1.0 / n;
+    double comp[SOMBRA_MAX_COMP];
+    float rgb[3];
+    for (int y = iy0; y <= iy1; y++) {
+        double r0 = f0, r1 = f1, r2 = f2;
+        for (int x = ix0; x <= ix1; x++) {
+            if (r0 >= -u0 && r1 >= -u1 && r2 >= -u2) {
+                float cob;
+                if (r0 >= u0 && r1 >= u1 && r2 >= u2) {
+                    cob = 1.0f;
+                } else if (n == 1) {
+                    cob = (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) ? 1.0f : 0.0f;
+                } else {
+                    int dentro = 0;
+                    for (int sy = 0; sy < n; sy++) {
+                        double oy = (sy + 0.5) * paso_m - 0.5;
+                        double e0 = r0 + oy * d0y, e1 = r1 + oy * d1y, e2 = r2 + oy * d2y;
+                        for (int sx = 0; sx < n; sx++) {
+                            double ox = (sx + 0.5) * paso_m - 0.5;
+                            if (e0 + ox * d0x > 0.0 && e1 + ox * d1x > 0.0 &&
+                                e2 + ox * d2x > 0.0)
+                                dentro++;
+                        }
+                    }
+                    cob = (float)dentro / (float)(n * n);
+                }
+                if (cob > 0.0f) {
+                    double l0 = r0 * inv_area, l1 = r1 * inv_area, l2 = r2 * inv_area;
+                    if (l0 < 0.0) l0 = 0.0;
+                    if (l1 < 0.0) l1 = 0.0;
+                    if (l2 < 0.0) l2 = 0.0;
+                    double suma = l0 + l1 + l2;
+                    if (suma > 0.0) {
+                        l0 /= suma;
+                        l1 /= suma;
+                        l2 /= suma;
+                    } else {
+                        l0 = l1 = l2 = 1.0 / 3.0;
+                    }
+                    for (int k = 0; k < ncomp; k++)
+                        comp[k] = l0 * ca[k] + l1 * cb[k] + l2 * cc[k];
+                    // aplicar_color sin a_rgb y con tres componentes: recorta.
+                    for (int k = 0; k < 3; k++) {
+                        float v = (float)comp[k];
+                        rgb[k] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    }
+                    referencia_pixel(l, x, y, cob, rgb);
+                }
+            }
+            r0 += d0x; r1 += d1x; r2 += d2x;
+        }
+        f0 += d0y; f1 += d1y; f2 += d2y;
+    }
+}
+
+// Dibuja un triángulo Gouraud suelto (tipo 4) con coordenadas y colores de 8 bits.
+static void dibujar_triangulo(Lienzo *l, const double v[3][2], const int c[3][3]) {
+    FlujoBits f;
+    flujo_init(&f);
+    for (int i = 0; i < 3; i++)
+        vertice4(&f, 0, (int)v[i][0], (int)v[i][1], c[i][0], c[i][1], c[i][2]);
+    SombraDef def = {0};
+    def.tipo = SOMBRA_MALLA_LIBRE;
+    def.ncomp = 3;
+    def.datos = f.datos;
+    def.datos_len = flujo_bytes(&f);
+    def.bits_coord = 8;
+    def.bits_comp = 8;
+    def.bits_flag = 2;
+    const double dec[10] = {0, 255, 0, 255, 0, 1, 0, 1, 0, 1};
+    memcpy(def.decode, dec, sizeof dec);
+    AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, l->ancho, l->alto},
+                                NULL, NULL);
+    COMPROBAR(est == A_OK, "triángulo Gouraud: sombra_dibujar devolvió %d", (int)est);
+}
+
+// Cuenta los píxeles que difieren del lienzo de referencia en más de `tol`.
+static void comparar_lienzos(const Lienzo *a, const Lienzo *b, int tol, const char *nombre) {
+    int distintos = 0, peor = 0;
+    for (int y = 0; y < a->alto; y++) {
+        for (int x = 0; x < a->ancho; x++) {
+            int ra, ga, ba, rb, gb, bb;
+            pixel(a, x, y, &ra, &ga, &ba);
+            pixel(b, x, y, &rb, &gb, &bb);
+            int d = abs(ra - rb);
+            if (abs(ga - gb) > d) d = abs(ga - gb);
+            if (abs(ba - bb) > d) d = abs(ba - bb);
+            if (d > tol) {
+                distintos++;
+                if (d > peor) peor = d;
+            }
+        }
+    }
+    COMPROBAR(distintos == 0,
+              "%s: %d píxeles fuera de tolerancia, el peor con diferencia %d (+-%d)",
+              nombre, distintos, peor, tol);
+}
+
+static void prueba_mascara(void) {
+    Lienzo *nuevo = lienzo_nuevo(300, 300, 3);
+    Lienzo *viejo = lienzo_nuevo(300, 300, 3);
+    COMPROBAR(nuevo != NULL && viejo != NULL, "sin memoria para los lienzos");
+    if (!nuevo || !viejo) {
+        lienzo_libre(nuevo);
+        lienzo_libre(viejo);
+        return;
+    }
+    // Triángulo grande e inclinado: cruza bloques interiores, de borde y vacíos.
+    static const double vertices[3][2] = {{10, 20}, {250, 40}, {60, 240}};
+    static const int colores[3][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}};
+    dibujar_triangulo(nuevo, vertices, colores);
+    // La referencia ve los vértices como los decodifica el lector (enteros
+    // exactos) y cada componente de color ya dividida por 255.
+    Punto p[3];
+    float c[3][3];
+    for (int i = 0; i < 3; i++) {
+        p[i] = (Punto){vertices[i][0], vertices[i][1]};
+        for (int k = 0; k < 3; k++) c[i][k] = (float)((double)colores[i][k] / 255.0);
+    }
+    referencia_triangulo(viejo, p[0], p[1], p[2], c[0], c[1], c[2], 3);
+    comparar_lienzos(nuevo, viejo, 1, "triángulo grande");
+
+    // Segundo caso con aritmética exacta (catetos de 128 px, área potencia de
+    // dos y colores primarios): la máscara no puede cambiar ni un nivel.
+    memset(nuevo->datos, 0, (size_t)nuevo->ancho * (size_t)nuevo->alto * (size_t)nuevo->canales);
+    memset(viejo->datos, 0, (size_t)viejo->ancho * (size_t)viejo->alto * (size_t)viejo->canales);
+    static const double vertices2[3][2] = {{0, 0}, {128, 0}, {0, 128}};
+    static const int colores2[3][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}};
+    dibujar_triangulo(nuevo, vertices2, colores2);
+    for (int i = 0; i < 3; i++) {
+        p[i] = (Punto){vertices2[i][0], vertices2[i][1]};
+        for (int k = 0; k < 3; k++) c[i][k] = (float)((double)colores2[i][k] / 255.0);
+    }
+    referencia_triangulo(viejo, p[0], p[1], p[2], c[0], c[1], c[2], 3);
+    comparar_lienzos(nuevo, viejo, 0, "triángulo exacto");
+
+    lienzo_libre(nuevo);
+    lienzo_libre(viejo);
 }
 
 // ---------------------------------------------------------------- tipos 6 y 7
@@ -631,7 +891,9 @@ int main(void) {
     prueba_tipo5();
     prueba_tipo5_16();
     prueba_tipo4();
+    prueba_tipo4_abanico();
     prueba_pliegue();
+    prueba_mascara();
     prueba_tipo6();
     prueba_tipo7();
     prueba_color();

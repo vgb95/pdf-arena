@@ -19,6 +19,7 @@
 #include "jit.h"
 #include "anacleto.h"
 
+#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -81,6 +82,7 @@ typedef struct {
 typedef struct {
     uint8_t *datos;
     size_t n, cap;
+    size_t margen;  // bytes ya reservados por delante de n (ver codigo_hueco)
     int error;
     int *pos_etiqueta;  // por etiqueta; -1 si aún no se ha colocado
     int netiquetas, capetiquetas;
@@ -106,20 +108,40 @@ static void codigo_reservar(Codigo *c, size_t extra) {
     c->cap = nuevo;
 }
 
+// Hueco de n bytes ya reservado: se escribe dentro sin volver a comprobar
+// capacidad. El margen son los bytes reservados por delante de c->n; cuando no
+// llega para n se reserva de una vez (al menos 64 bytes), no byte a byte.
+static uint8_t *codigo_hueco(Codigo *c, size_t n) {
+    if (c->error) return NULL;
+    if (c->margen < n) {
+        size_t reserva = n > 64 ? n : 64;
+        if (c->n + reserva > JIT_MAX_CODIGO) reserva = n;  // no pasarse del tope
+        codigo_reservar(c, reserva);
+        if (c->error) return NULL;
+        c->margen = reserva;
+    }
+    uint8_t *p = c->datos + c->n;
+    c->n += n;
+    c->margen -= n;
+    return p;
+}
+
 static void codigo8(Codigo *c, uint8_t v) {
-    if (c->error) return;
-    codigo_reservar(c, 1);
-    if (c->error) return;
-    c->datos[c->n++] = v;
+    uint8_t *p = codigo_hueco(c, 1);
+    if (p) *p = v;
 }
 
 static void codigo32(Codigo *c, uint32_t v) {
-    for (int i = 0; i < 4; i++) codigo8(c, (uint8_t)(v >> (8 * i)));
+    uint8_t *p = codigo_hueco(c, 4);
+    if (!p) return;
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
 
 #if defined(JIT_X86_64)
 static void codigo64(Codigo *c, uint64_t v) {
-    for (int i = 0; i < 8; i++) codigo8(c, (uint8_t)(v >> (8 * i)));
+    uint8_t *p = codigo_hueco(c, 8);
+    if (!p) return;
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
 }
 #endif
 
@@ -341,6 +363,9 @@ typedef struct {
     uint8_t op;
 } OpNombre;
 
+// Operadores por nombre. La tabla está ordenada alfabéticamente: al añadir o
+// quitar un operador hay que mantener el orden, porque op_por_nombre() la busca
+// por bisección.
 static const OpNombre TABLA_OPS[] = {
     {"abs", OP_ABS},       {"add", OP_ADD},         {"and", OP_AND},
     {"atan", OP_ATAN},     {"bitshift", OP_BITSHIFT}, {"ceiling", OP_CEILING},
@@ -358,8 +383,15 @@ static const OpNombre TABLA_OPS[] = {
 };
 
 static int op_por_nombre(const char *nombre) {
-    for (size_t i = 0; i < sizeof TABLA_OPS / sizeof TABLA_OPS[0]; i++)
-        if (!strcmp(nombre, TABLA_OPS[i].nombre)) return TABLA_OPS[i].op;
+    int lo = 0;
+    int hi = (int)(sizeof TABLA_OPS / sizeof TABLA_OPS[0]) - 1;
+    while (lo <= hi) {
+        int medio = lo + (hi - lo) / 2;
+        int orden = strcmp(nombre, TABLA_OPS[medio].nombre);
+        if (orden == 0) return TABLA_OPS[medio].op;
+        if (orden < 0) hi = medio - 1;
+        else lo = medio + 1;
+    }
     return -1;
 }
 
@@ -665,9 +697,13 @@ static void sombra_sacar(Sombra *s) {
 }
 
 // Exige la misma profundidad (mismas ranuras) y deja como conocidos solo los
-// valores en los que las dos ramas coinciden.
+// valores en los que las dos ramas coinciden. La profundidad máxima y mínima se
+// quedan con la peor de las dos: el guardián de entrada del código nativo usa ese
+// máximo.
 static int sombra_mezclar(Sombra *a, const Sombra *b) {
     if (a->d != b->d) return 0;
+    if (b->maximo > a->maximo) a->maximo = b->maximo;
+    if (b->minimo < a->minimo) a->minimo = b->minimo;
     int desde = a->d - JIT_SOMBRA_MAX;
     if (desde < 0) desde = 0;
     for (int r = desde; r < a->d; r++) {
@@ -786,8 +822,9 @@ static int sombra_op(const Item *it, Sombra *s) {
     }
     case OP_ROLL: {
         int64_t n, j;
-        if (!sombra_entero(s, s->d - 1, &n) || n < 0 || n > JIT_PILA_MAX) return 0;
-        if (!sombra_entero(s, s->d - 2, &j)) return 0;
+        // PostScript dice `n j roll` y j se apila al final: arriba está j.
+        if (!sombra_entero(s, s->d - 1, &j)) return 0;
+        if (!sombra_entero(s, s->d - 2, &n) || n < 0 || n > JIT_PILA_MAX) return 0;
         sombra_sacar(s);
         sombra_sacar(s);
         sombra_roll(s, n, j);
@@ -1061,6 +1098,11 @@ static int ejecutar_bloque(const Bloque *b, double *pila, int *prof) {
         default:
             return -1;
         }
+        // Aserción de la verificación: la sombra demuestra que la profundidad se
+        // queda en [0, JIT_PILA_MAX]. El código nativo ya no comprueba el
+        // desbordamiento en cada empuje (lo garantiza el guardián de entrada),
+        // así que un fallo de la sombra se ve aquí antes que en memoria.
+        assert(*prof >= 0 && *prof <= JIT_PILA_MAX);
     }
     return 0;
 }
@@ -1139,7 +1181,12 @@ static void escribir_codigo(void *dst, const uint8_t *src, size_t n);
 
 typedef struct {
     Codigo *c;
-    int cache;  // valores en F0/F1 sin volcar; siempre ≤ 2
+    // Caché de la pila: los `cache` valores de arriba viven en F0..F(cache-1)
+    // sin volcar, y la cima es F(cache-1) (F0 con cache 1, F1 con cache 2). La
+    // memoria guarda I_SP elementos por debajo. gen_volcar() deja cache = 0 y la
+    // profundidad total en I_SP; gen_desapilar() saca la cima; gen_apilar()
+    // mete una nueva.
+    int cache;
     int etiqueta_error;
     int nivel_bucle;
     int bucles;  // tramos repetidos compilados como bucle
@@ -1148,9 +1195,16 @@ typedef struct {
 static void gen_bloque(Gen *g, const Bloque *b);
 
 // Comprueba que la profundidad total (memoria + caché) no llega a JIT_PILA_MAX.
+// El guardián de entrada ya lo garantiza con el máximo de la sombra, así que en
+// compilación normal no se emite; JIT_COMPROBAR_PILA las recupera por operador
+// para depurar el generador.
 static void gen_comprobar_espacio(Gen *g) {
+#if defined(JIT_COMPROBAR_PILA)
     ar_cmp_i_imm(g->c, I_SP, JIT_PILA_MAX - g->cache);
     ar_salto_cond(g->c, CC_GE, g->etiqueta_error);
+#else
+    (void)g;
+#endif
 }
 
 // Apila el valor de un temporal (F4..F6). Nunca se le pasa F0 ni F1.
@@ -1161,13 +1215,12 @@ static void gen_apilar(Gen *g, int freg) {
         ar_mover_f(c, F0, freg);
         g->cache = 1;
     } else if (g->cache == 1) {
-        ar_mover_f(c, F1, F0);
-        ar_mover_f(c, F0, freg);
+        ar_mover_f(c, F1, freg);  // F0 era la cima y baja a segundo
         g->cache = 2;
     } else {
-        ar_guardar_f(c, DIR_INDICE, I_BASE, 0, F0);
+        ar_guardar_f(c, DIR_INDICE, I_BASE, 0, F0);  // el segundo va a memoria
         ar_sumar_i(c, I_SP, 1);
-        ar_mover_f(c, F0, F1);
+        ar_mover_f(c, F0, F1);  // la cima pasa a segundo
         ar_mover_f(c, F1, freg);
     }
 }
@@ -1194,6 +1247,13 @@ static void gen_volcar(Gen *g) {
 
 static void gen_binaria(Gen *g, int op) {
     Codigo *c = g->c;
+    if (g->cache == 2) {
+        // F0 es el izquierdo y F1 el derecho (la cima): el resultado se queda
+        // en F0, que pasa a ser la cima con cache = 1.
+        ar_op_f(c, op, F0, F0, F1);
+        g->cache = 1;
+        return;
+    }
     int der = gen_desapilar(g);
     if (der != F5) ar_mover_f(c, F5, der);
     int izq = gen_desapilar(g);
@@ -1204,6 +1264,12 @@ static void gen_binaria(Gen *g, int op) {
 
 static void gen_unaria(Gen *g, int op) {
     Codigo *c = g->c;
+    if (g->cache > 0) {
+        // La cima es F(cache-1): se opera en su sitio y la profundidad no cambia.
+        int r = g->cache - 1;
+        ar_op_f(c, op, r, r, r);
+        return;
+    }
     int a = gen_desapilar(g);
     if (a != F5) ar_mover_f(c, F5, a);
     ar_op_f(c, op, F4, F5, F5);
@@ -1212,6 +1278,12 @@ static void gen_unaria(Gen *g, int op) {
 
 static void gen_comparar(Gen *g, int op) {
     Codigo *c = g->c;
+    if (g->cache == 2) {
+        // Igual que gen_binaria: compara el izquierdo (F0) con el derecho (F1).
+        ar_cmp_f(c, op, F0, F0, F1);
+        g->cache = 1;
+        return;
+    }
     int der = gen_desapilar(g);
     if (der != F5) ar_mover_f(c, F5, der);
     int izq = gen_desapilar(g);
@@ -1395,7 +1467,7 @@ static void gen_bloque(Gen *g, const Bloque *b) {
     }
 }
 
-static JitFunc *generar_nativo(const Bloque *raiz) {
+static JitFunc *generar_nativo(const Bloque *raiz, int maximo_pila) {
     Codigo c;
     memset(&c, 0, sizeof c);
     Gen g;
@@ -1403,6 +1475,15 @@ static JitFunc *generar_nativo(const Bloque *raiz) {
     g.c = &c;
     g.etiqueta_error = etiqueta_nueva(&c);
     ar_prologo(&c);
+    // Guardián único de pila: la sombra demuestra que, sobre la profundidad de
+    // entrada, el programa no sube más de maximo_pila, así que basta con
+    // comprobar la de entrada una vez. Es conservador con las ramas (rechaza
+    // alguna entrada que no llegaría a desbordar por la rama tomada), pero nunca
+    // deja pasar un desbordamiento.
+    if (maximo_pila > 0) {
+        ar_cmp_i_imm(&c, I_SP, JIT_PILA_MAX - maximo_pila);
+        ar_salto_cond(&c, CC_GT, g.etiqueta_error);
+    }
     gen_bloque(&g, raiz);
     gen_volcar(&g);
     ar_retorno_prof(&c);
@@ -2155,7 +2236,7 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
         bloque_libre(raiz);
         return NULL;
     }
-    JitFunc *f = generar_nativo(raiz);
+    JitFunc *f = generar_nativo(raiz, s.maximo);
     if (!f) {
         bloque_libre(raiz);
         return NULL;

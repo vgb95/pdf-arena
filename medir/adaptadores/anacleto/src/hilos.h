@@ -41,15 +41,17 @@ int pool_nucleos(const Pool *p);
 
 // Ejecuta f(ctx, i, n) para todo i de [0, n) repartido entre los hilos y vuelve
 // cuando todos han terminado (barrera de fin de tarea). Los índices los
-// reservan los trabajadores con un atómico, así que el reparto no bloquea y se
-// equilibra solo. Con p NULL o con un solo núcleo se ejecuta en orden en el
-// hilo que llama. Un mismo pool no admite dos tareas a la vez.
+// reservan los trabajadores con un atómico, de uno en uno o por lotes cuando
+// hay muchos elementos, así que el reparto no bloquea y se equilibra solo. Con
+// p NULL o con un solo núcleo se ejecuta en orden en el hilo que llama. Un
+// mismo pool no admite dos tareas a la vez; llamada desde dentro de una tarea
+// se ejecuta en serie en ese hilo, sin anidar la barrera.
 void pool_paralelo(Pool *p, void (*f)(void *ctx, int i, int n), void *ctx, int n);
 
 // Índice del trabajador actual dentro de una tarea de pool_paralelo
 // (0..pool_nucleos-1): 0 es el que llama y cada trabajador conserva el suyo.
-// Fuera de una tarea vale 0. Sirve de ranura para el Acumulador o para estado
-// por hilo.
+// Fuera de una tarea vale 0. Una llamada anidada a pool_paralelo no lo cambia.
+// Sirve de ranura para el Acumulador o para estado por hilo.
 int pool_hilo(void);
 
 // Cierra y junta los hilos creados y libera el pool. Admite NULL. Solo se llama
@@ -121,6 +123,12 @@ static inline double atomico_doble_suma(AtomicoDoble *a, double d) {
 typedef struct Acumulador Acumulador;
 
 Acumulador *acumulador_nuevo(int hilos);
+
+// Ranura del hilo, ya comprobada y ajustada a [0, hilos): para sumar muchas
+// veces sin repetir la comprobación, *acumulador_ranura(a, hilo) += v equivale
+// a acumulador_suma(a, hilo, v). NULL si a es NULL.
+double *acumulador_ranura(Acumulador *a, int hilo);
+
 void acumulador_suma(Acumulador *a, int hilo, double v);
 double acumulador_total(const Acumulador *a);
 void acumulador_libre(Acumulador *a);

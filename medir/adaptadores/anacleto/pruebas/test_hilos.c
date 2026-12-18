@@ -1,8 +1,9 @@
 // test_hilos.c: pruebas del módulo de hilos de Anacleto.
 //
 // Cubre el reparto entre núcleos (10^6 valores sumados en paralelo), la
-// barrera de fin de tarea con tareas repetidas, los atómicos, el acumulador por
-// hilo y el reparto por franjas. Devuelve 0 si todo pasa.
+// barrera de fin de tarea con tareas repetidas, el anidamiento de tareas, los
+// lotes de reserva, los atómicos, el acumulador por hilo (y su ranura) y el
+// reparto por franjas. Devuelve 0 si todo pasa.
 //
 //   cc -std=c11 -Wall -Wextra -O2 -pthread -I include -I src \
 //      src/hilos.c pruebas/test_hilos.c -o test_hilos && ./test_hilos
@@ -18,6 +19,7 @@
 
 #include "hilos.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -345,6 +347,215 @@ static void prueba_pools_repetidos(void) {
     }
 }
 
+// -------------------------------------------------------------- anidamiento
+
+enum { ANIDADA_N = 97, ANIDADA_M = 7 };
+
+typedef struct {
+    Pool *pool;
+    Acumulador *acum;
+    int nucleos;
+    int *esperado;      // por hilo: próximo índice que debe dar la anidada
+    int *hechas;        // por hilo: llamadas de la anidada
+    int *desordenadas;  // por hilo: índices fuera de orden
+    AtomicoLargo fuera; // llamadas con hilo fuera de rango
+} CtxAnidada;
+
+static void anidada_interna(void *vc, int i, int n) {
+    (void)n;
+    CtxAnidada *c = vc;
+    int h = pool_hilo();
+    if (h < 0 || h >= c->nucleos) {
+        atomico_largo_suma(&c->fuera, 1);
+        return;
+    }
+    if (i != c->esperado[h]) c->desordenadas[h]++;
+    c->esperado[h] = i + 1;
+    c->hechas[h]++;
+}
+
+static void anidada_externa(void *vc, int i, int n) {
+    (void)i;
+    (void)n;
+    CtxAnidada *c = vc;
+    int h = pool_hilo();
+    if (h < 0 || h >= c->nucleos) {
+        atomico_largo_suma(&c->fuera, 1);
+        return;
+    }
+    // La ranura se resuelve una vez: la anidada no debe cambiarla.
+    double *ranura = acumulador_ranura(c->acum, h);
+    if (!ranura) {
+        atomico_largo_suma(&c->fuera, 1);
+        return;
+    }
+    *ranura += 1.0;
+    c->esperado[h] = 0;
+    pool_paralelo(c->pool, anidada_interna, c, ANIDADA_M);
+    if (c->esperado[h] != ANIDADA_M) c->desordenadas[h]++;
+    *ranura += 1.0;
+}
+
+static void prueba_anidamiento(void) {
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    if (!p) return;
+    CtxAnidada c;
+    memset(&c, 0, sizeof c);
+    c.pool = p;
+    c.nucleos = pool_nucleos(p);
+    c.acum = acumulador_nuevo(c.nucleos);
+    c.esperado = calloc((size_t)c.nucleos, sizeof *c.esperado);
+    c.hechas = calloc((size_t)c.nucleos, sizeof *c.hechas);
+    c.desordenadas = calloc((size_t)c.nucleos, sizeof *c.desordenadas);
+    atomico_largo_inicia(&c.fuera, 0);
+    COMPROBAR(c.acum != NULL && c.esperado && c.hechas && c.desordenadas);
+    if (c.acum && c.esperado && c.hechas && c.desordenadas) {
+        pool_paralelo(p, anidada_externa, &c, ANIDADA_N);
+        COMPROBAR(pool_hilo() == 0);
+        COMPROBAR(atomico_largo_carga(&c.fuera) == 0);
+        int hechas = 0, desordenadas = 0;
+        for (int h = 0; h < c.nucleos; h++) {
+            hechas += c.hechas[h];
+            desordenadas += c.desordenadas[h];
+        }
+        COMPROBAR(hechas == ANIDADA_N * ANIDADA_M);
+        COMPROBAR(desordenadas == 0);
+        COMPROBAR(acumulador_total(c.acum) == 2.0 * ANIDADA_N);
+    }
+    free(c.esperado);
+    free(c.hechas);
+    free(c.desordenadas);
+    acumulador_libre(c.acum);
+    pool_libre(p);
+}
+
+// ------------------------------------------------------------------- lotes
+
+typedef struct {
+    int n;
+    int nucleos;
+    int *visto;
+    int *anterior;   // por hilo: último índice que procesó
+    int *seguidos;   // por hilo: veces que el índice siguió al anterior
+    AtomicoLargo fuera;
+    AtomicoLargo mal_n;
+} CtxLotes;
+
+static void lote_callback(void *vc, int i, int n) {
+    CtxLotes *c = vc;
+    if (n != c->n) {
+        atomico_largo_suma(&c->mal_n, 1);
+        return;
+    }
+    if (i < 0 || i >= n) {
+        atomico_largo_suma(&c->fuera, 1);
+        return;
+    }
+    c->visto[i]++;
+    int h = pool_hilo();
+    if (h < 0 || h >= c->nucleos) {
+        atomico_largo_suma(&c->fuera, 1);
+        return;
+    }
+    if (c->anterior[h] == i - 1) c->seguidos[h]++;
+    c->anterior[h] = i;
+}
+
+static void lotes_con(Pool *p, int n) {
+    int nucleos = pool_nucleos(p);
+    CtxLotes c;
+    memset(&c, 0, sizeof c);
+    c.n = n;
+    c.nucleos = nucleos;
+    c.visto = calloc((size_t)n, sizeof *c.visto);
+    c.anterior = malloc((size_t)nucleos * sizeof *c.anterior);
+    c.seguidos = calloc((size_t)nucleos, sizeof *c.seguidos);
+    atomico_largo_inicia(&c.fuera, 0);
+    atomico_largo_inicia(&c.mal_n, 0);
+    COMPROBAR(c.visto != NULL && c.anterior != NULL && c.seguidos != NULL);
+    if (c.visto && c.anterior && c.seguidos) {
+        for (int h = 0; h < nucleos; h++) c.anterior[h] = -2;
+        pool_paralelo(p, lote_callback, &c, n);
+        COMPROBAR(atomico_largo_carga(&c.fuera) == 0);
+        COMPROBAR(atomico_largo_carga(&c.mal_n) == 0);
+        int perdidos = 0;
+        for (int i = 0; i < n; i++)
+            if (c.visto[i] != 1) perdidos++;
+        COMPROBAR(perdidos == 0);
+        // Con 4 o más elementos por reserva, un lote completo da índices
+        // consecutivos; n >= 32 * nucleos garantiza lote >= 4.
+        int seguidos = 0;
+        for (int h = 0; h < nucleos; h++) seguidos += c.seguidos[h];
+        if (n >= 32 * nucleos) COMPROBAR(seguidos > 0);
+    }
+    free(c.visto);
+    free(c.anterior);
+    free(c.seguidos);
+}
+
+static void prueba_lotes(void) {
+    // Tamaños alrededor de los cortes del lote y otros que no son múltiplos.
+    static const int tamanos[] = {1,  2,   3,   7,   8,   9,    15,   16,   17,
+                                  31, 33,  64,  100, 1000, 1003, 4097, 100003};
+    Pool *varios = pool_nuevo(0);
+    Pool *uno = pool_nuevo(1);
+    COMPROBAR(varios != NULL && uno != NULL);
+    for (size_t t = 0; t < sizeof tamanos / sizeof tamanos[0]; t++) {
+        if (varios) lotes_con(varios, tamanos[t]);
+        if (uno) lotes_con(uno, tamanos[t]);
+    }
+    pool_libre(varios);
+    pool_libre(uno);
+}
+
+// ------------------------------------------------------ ranura del acumulador
+
+static void suma_por_ranura(void *vc, int i, int n) {
+    (void)i;
+    (void)n;
+    Acumulador *a = vc;
+    // Resuelve la ranura una vez y suma muchas veces por ella.
+    double *ranura = acumulador_ranura(a, pool_hilo());
+    if (!ranura) return;
+    for (int k = 0; k < 100; k++) *ranura += 0.25;
+}
+
+static void prueba_acumulador_ranura(void) {
+    Acumulador *a = acumulador_nuevo(3);
+    COMPROBAR(a != NULL);
+    if (a) {
+        double *r0 = acumulador_ranura(a, 0);
+        double *r1 = acumulador_ranura(a, 1);
+        double *r2 = acumulador_ranura(a, 2);
+        COMPROBAR(r0 && r1 && r2);
+        COMPROBAR(r0 != r1 && r1 != r2 && r0 != r2);
+        // Las ranuras de dos hilos nunca comparten línea de caché.
+        COMPROBAR((uintptr_t)r0 % 64 == 0);
+        COMPROBAR((size_t)((char *)r1 - (char *)r0) >= 64);
+        COMPROBAR(acumulador_ranura(a, -5) == r0);
+        COMPROBAR(acumulador_ranura(a, 99) == r2);
+        for (int k = 0; k < 1000; k++) *r2 += 1.0;
+        acumulador_suma(a, 2, 0.5);
+        COMPROBAR(acumulador_total(a) == 1000.5);
+        COMPROBAR(acumulador_ranura(NULL, 0) == NULL);
+        acumulador_libre(a);
+    }
+
+    Pool *p = pool_nuevo(0);
+    COMPROBAR(p != NULL);
+    if (p) {
+        Acumulador *b = acumulador_nuevo(pool_nucleos(p));
+        COMPROBAR(b != NULL);
+        if (b) {
+            pool_paralelo(p, suma_por_ranura, b, 1000);
+            COMPROBAR(acumulador_total(b) == 1000 * 100 * 0.25);
+            acumulador_libre(b);
+        }
+        pool_libre(p);
+    }
+}
+
 int main(void) {
     COMPROBAR(pool_hilo() == 0);
     prueba_franjas();
@@ -357,6 +568,9 @@ int main(void) {
     prueba_hilo_actual();
     prueba_tareas_repetidas();
     prueba_pools_repetidos();
+    prueba_anidamiento();
+    prueba_lotes();
+    prueba_acumulador_ranura();
     if (fallos) {
         fprintf(stderr, "test_hilos: %d fallos\n", fallos);
         return 1;

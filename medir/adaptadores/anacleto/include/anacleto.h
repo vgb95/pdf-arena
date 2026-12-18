@@ -106,7 +106,7 @@ static inline void *a_realloc(void *p, size_t n) {
 
 static inline double ahora(void) {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    timespec_get(&t, TIME_UTC);  // C11: no necesita macros de POSIX y vale en macOS y Linux
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 

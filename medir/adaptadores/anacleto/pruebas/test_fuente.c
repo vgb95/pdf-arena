@@ -26,6 +26,21 @@ static void casi_igual(double a, double b, double tolerancia, const char *que) {
     }
 }
 
+static int misma_ruta(const RutaGlifo *a, const RutaGlifo *b) {
+    if (a->n != b->n) return 0;
+    for (size_t k = 0; k < a->n; k++) {
+        const GlifoSegmento *x = &a->segmentos[k];
+        const GlifoSegmento *y = &b->segmentos[k];
+        if (x->tipo != y->tipo) return 0;
+        if (fabs(x->destino.x - y->destino.x) > 1e-12 ||
+            fabs(x->destino.y - y->destino.y) > 1e-12 ||
+            fabs(x->c1.x - y->c1.x) > 1e-12 || fabs(x->c1.y - y->c1.y) > 1e-12 ||
+            fabs(x->c2.x - y->c2.x) > 1e-12 || fabs(x->c2.y - y->c2.y) > 1e-12)
+            return 0;
+    }
+    return 1;
+}
+
 static uint8_t *lee_fichero(const char *ruta, size_t *n) {
     FILE *f = fopen(ruta, "rb");
     if (!f) return NULL;
@@ -150,6 +165,152 @@ static void prueba_estandar14(void) {
     if (z) fuente_libre(z);
 }
 
+// La caché debe devolver lo mismo esté la consulta en un orden o en otro, y un
+// acierto debe coincidir con el cálculo desde cero de una fuente nueva.
+static void prueba_cache_orden(void) {
+    static const int codigos[] = {'A', 'B', 'C', 'a', 'g', 0xC1, 0x20AC, 0x2E};
+    static const double tamanos[] = {7.0, 12.5, 33.0};
+    enum { NC = (int)(sizeof codigos / sizeof codigos[0]),
+           NT = (int)(sizeof tamanos / sizeof tamanos[0]),
+           N = NC * NT };
+    Fuente *a = fuente_estandar14("Helvetica");
+    Fuente *b = fuente_estandar14("Helvetica");
+    comprueba(a != NULL && b != NULL, "dos Helvetica para la caché");
+    if (!a || !b) {
+        if (a) fuente_libre(a);
+        if (b) fuente_libre(b);
+        return;
+    }
+    RutaGlifo referencia[N];
+    Rect cajas[N];
+    int resultados[N];
+    int k = 0;
+    for (int t = 0; t < NT; t++)
+        for (int c = 0; c < NC; c++) {
+            resultados[k] = fuente_glifo_tam(a, codigos[c], tamanos[t], &referencia[k], &cajas[k]);
+            comprueba(resultados[k] >= 0, "glifo en orden directo");
+            k++;
+        }
+
+    // El mismo conjunto en orden inverso: todas son aciertos de caché.
+    k = N;
+    for (int t = 0; t < NT; t++)
+        for (int c = 0; c < NC; c++) {
+            k--;
+            RutaGlifo r;
+            Rect caja;
+            int res = fuente_glifo_tam(a, codigos[c], tamanos[t], &r, &caja);
+            comprueba(res == resultados[k], "la caché devuelve el mismo resultado");
+            comprueba(misma_ruta(&r, &referencia[k]), "la caché devuelve la misma ruta");
+            casi_igual(caja.x0, cajas[k].x0, 1e-12, "la caché devuelve la misma caja");
+            casi_igual(caja.y1, cajas[k].y1, 1e-12, "la caché devuelve la misma caja y1");
+            glifo_libre(&r);
+        }
+
+    // Y una fuente nueva, sin caché, calcula lo mismo en cualquier orden.
+    k = N;
+    for (int t = 0; t < NT; t++)
+        for (int c = 0; c < NC; c++) {
+            k--;
+            RutaGlifo r;
+            Rect caja;
+            int res = fuente_glifo_tam(b, codigos[c], tamanos[t], &r, &caja);
+            comprueba(res == resultados[k], "sin caché el resultado coincide");
+            comprueba(misma_ruta(&r, &referencia[k]), "sin caché la ruta coincide");
+            glifo_libre(&r);
+        }
+
+    for (k = 0; k < N; k++) glifo_libre(&referencia[k]);
+    fuente_libre(a);
+    fuente_libre(b);
+}
+
+// Más consultas que entradas: el anillo expulsa las más antiguas y el índice
+// hash debe seguir encontrando el resto y recalcular las expulsadas igual.
+static void prueba_cache_expulsion(void) {
+    enum { N = 1100, GUARDADAS = 8 };
+    Fuente *f = fuente_estandar14("Helvetica");
+    comprueba(f != NULL, "Helvetica para la expulsión");
+    if (!f) return;
+    RutaGlifo guardadas[GUARDADAS];
+    Rect cajas[GUARDADAS];
+    int resultados[GUARDADAS];
+    for (int k = 0; k < N; k++) {
+        RutaGlifo r;
+        Rect caja;
+        double tam = 1.0 + (double)k / 64.0;  // claves distintas al redondear
+        int res = fuente_glifo_tam(f, 'A', tam, &r, &caja);
+        comprueba(res >= 0, "glifo al llenar la caché");
+        if (k < GUARDADAS) {
+            guardadas[k] = r;
+            cajas[k] = caja;
+            resultados[k] = res;
+        } else {
+            glifo_libre(&r);
+        }
+    }
+    for (int k = 0; k < GUARDADAS; k++) {
+        RutaGlifo r;
+        Rect caja;
+        double tam = 1.0 + (double)k / 64.0;
+        int res = fuente_glifo_tam(f, 'A', tam, &r, &caja);
+        comprueba(res == resultados[k], "tras expulsar, mismo resultado");
+        comprueba(misma_ruta(&r, &guardadas[k]), "tras expulsar, misma ruta");
+        casi_igual(caja.x1, cajas[k].x1, 1e-12, "tras expulsar, misma caja");
+        glifo_libre(&r);
+        glifo_libre(&guardadas[k]);
+    }
+    fuente_libre(f);
+}
+
+// Dos Fuentes equivalentes comparten la sustituta: liberarlas en cualquier
+// orden no la libera dos veces (un doble free haría abortar a malloc).
+static void prueba_sustituta_compartida(void) {
+    Fuente *a = fuente_estandar14("Times-Roman");
+    Fuente *b = fuente_estandar14("Times-Roman");
+    Fuente *c = fuente_estandar14("Times-Bold");
+    comprueba(a != NULL && b != NULL && c != NULL, "tres fuentes estándar");
+    if (!a || !b || !c) {
+        if (a) fuente_libre(a);
+        if (b) fuente_libre(b);
+        if (c) fuente_libre(c);
+        return;
+    }
+    RutaGlifo ga, gb, gc, gd;
+    Rect ca, cb, cc, cd;
+    int ra = fuente_glifo(a, 'A', &ga, &ca);
+    int rb = fuente_glifo(b, 'A', &gb, &cb);
+    comprueba(ra == rb && ra >= 0, "la sustituta compartida dibuja lo mismo");
+    comprueba(misma_ruta(&ga, &gb), "misma ruta con la sustituta compartida");
+    casi_igual(ca.x0, cb.x0, 1e-12, "misma caja con la sustituta compartida");
+    casi_igual(ca.y1, cb.y1, 1e-12, "misma caja con la sustituta compartida");
+    glifo_libre(&ga);
+    glifo_libre(&gb);
+
+    int rc = fuente_glifo(b, 'B', &gc, &cc);
+    fuente_libre(b);  // suelta un uso: a sigue dibujando con la misma fuente
+    int rd = fuente_glifo(a, 'B', &gd, &cd);
+    comprueba(rc == rd && rc >= 0, "a dibuja tras soltar b");
+    comprueba(misma_ruta(&gc, &gd), "la sustituta sigue viva tras soltar b");
+    casi_igual(cc.x1, cd.x1, 1e-12, "misma caja tras soltar b");
+    glifo_libre(&gc);
+    glifo_libre(&gd);
+
+    fuente_libre(c);
+    fuente_libre(a);  // última: aquí se libera la compartida
+
+    // Sin usuarios la entrada se vacía y una fuente nueva la vuelve a cargar.
+    Fuente *d = fuente_estandar14("Times-Roman");
+    comprueba(d != NULL, "Times-Roman tras liberar las compartidas");
+    if (d) {
+        RutaGlifo ge;
+        Rect ce;
+        comprueba(fuente_glifo(d, 'A', &ge, &ce) >= 0, "vuelve a dibujar tras recargar");
+        glifo_libre(&ge);
+        fuente_libre(d);
+    }
+}
+
 static void prueba_incrustada(void) {
     static const char *const candidatas[] = {
         "/System/Library/Fonts/Supplemental/Arial.ttf",
@@ -205,6 +366,9 @@ int main(void) {
     prueba_rutas();
     prueba_codificaciones();
     prueba_estandar14();
+    prueba_cache_orden();
+    prueba_cache_expulsion();
+    prueba_sustituta_compartida();
     prueba_incrustada();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);

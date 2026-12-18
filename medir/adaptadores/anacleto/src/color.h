@@ -1,8 +1,8 @@
 // Espacios de color de PDF y conversión a RGB.
 //
 // Ataca al fractal, la malla y el abismo: allí se convierten millones de
-// muestras de color. Lo caro (Indexed, funciones de tinte, /Decode con
-// funciones) se evalúa una vez al crear el espacio y queda en tablas de 256
+// muestras de color. Lo caro (Indexed, funciones de tinte, gamma de CalGray y
+// CalRGB) se evalúa una vez al crear el espacio y queda en tablas de 256
 // entradas como mucho; después, convertir un píxel es multiplicar y buscar
 // (color_convertir_uno).
 //
@@ -42,8 +42,8 @@ typedef enum {
     CE_DEVICEN,     // DeviceN
 } ColorTipo;
 
-// Función de tinte (Separation/DeviceN) o de transferencia: recibe n_entrada
-// componentes, escribe n_salida y devuelve 1 si lo consiguió.
+// Función de tinte (Separation/DeviceN): recibe n_entrada componentes, escribe
+// n_salida y devuelve 1 si lo consiguió.
 typedef int (*ColorFuncion)(void *ctx, int n_entrada, const float *entrada,
                            int n_salida, float *salida);
 
@@ -51,18 +51,6 @@ typedef int (*ColorFuncion)(void *ctx, int n_entrada, const float *entrada,
 // color_funcion4() porque solo él sabe ejecutar el código de la función.
 typedef int (*ColorFunc4)(void *ctx, const PdfObj *funcion, int n_entrada,
                           const float *entrada, int n_salida, float *salida);
-
-// Transferencia de /Decode para n componentes: lineal (mínimo y máximo por
-// componente) o una tabla de 256 valores si la entrada es una función
-// (tipos 2 y 3 evaluados aquí; tipo 4 por callback).
-typedef struct {
-    int n;
-    float *min;     // n
-    float *max;     // n
-    float *dmin;    // n: dominio de la tabla
-    float *dmax;    // n
-    float **tabla;  // n tablas de 256 valores, o NULL por componente
-} Transferencia;
 
 typedef struct ColorEspacio ColorEspacio;
 
@@ -74,11 +62,13 @@ struct ColorEspacio {
     int n_base;         // componentes del espacio base o alternativo
     uint8_t *tabla1;    // 256 colores RGB cuando n == 1, o NULL
     float escala1;      // factor de la clave de tabla1: 255 salvo en Indexed (1)
+    float *tabla_cal;   // CalGray/CalRGB: n tablas de 256 valores (punto negro y gamma)
     float blanco[3];    // CalGray, CalRGB y Lab
     float negro[3];     // BlackPoint de CalGray y CalRGB
     float gamma[3];     // CalGray (gamma[0]) y CalRGB
     float matriz[9];    // CalRGB, por filas
-    float rango[2];     // Lab: rango de a y b
+    float rango[4];     // Lab: mínimo y máximo de a, luego de b
+    float adaptacion[9]; // Bradford del blanco del espacio a D65, por filas
     ColorEspacio *base; // Indexed, ICCBased, Separation y DeviceN
     int hival;          // Indexed
     uint8_t *consulta;  // Indexed: (hival + 1) * n_base componentes
@@ -144,6 +134,8 @@ ColorEspacio *color_calgray(const float blanco[3], const float negro[3], float g
 ColorEspacio *color_calrgb(const float blanco[3], const float negro[3],
                           const float gamma[3], const float matriz[9]);
 ColorEspacio *color_lab(const float blanco[3], float rmin, float rmax);
+// Como color_lab, pero con rango propio para a y b: {amin, amax, bmin, bmax}.
+ColorEspacio *color_lab_rango(const float blanco[3], const float rango[4]);
 ColorEspacio *color_indexado(ColorEspacio *base, int hival, const uint8_t *consulta,
                             size_t consulta_len);
 ColorEspacio *color_iccbased(ColorEspacio *alterno, int n);
@@ -154,13 +146,9 @@ ColorEspacio *color_devicen(ColorEspacio *alterno, int n, ColorFuncion tinte, vo
 int color_componentes(const ColorEspacio *cs);
 void color_espacio_libre(ColorEspacio *cs);
 
-// Lee un /Decode de n componentes (array de 2n números o de funciones).
-Transferencia *transferencia_pdf(PdfDoc *d, const PdfObj *decode, int n);
-void transferencia_aplicar(const Transferencia *t, const float *entrada, float *salida);
-void transferencia_libre(Transferencia *t);
-
 // Registra el evaluador de funciones tipo 4. Se llama una vez, antes de crear
-// espacios de color; sin él, las funciones tipo 4 se tratan como identidad.
+// espacios de color; sin él, las funciones tipo 4 se ignoran (el espacio se
+// queda sin tinte en vez de inventar uno lineal).
 void color_funcion4(ColorFunc4 fn, void *ctx);
 
 #endif // ANACLETO_COLOR_H

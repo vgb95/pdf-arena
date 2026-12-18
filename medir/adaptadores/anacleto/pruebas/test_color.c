@@ -6,6 +6,7 @@
 // coincide con la general.
 #include "color.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -124,7 +125,8 @@ static void prueba_lab(void) {
     ColorEspacio *cs = color_lab(d50, -100.0f, 100.0f);
     comprueba(color_componentes(cs) == 3, "Lab tiene 3 componentes");
     espera_rgb("Lab negro", cs, negro, 3, 0, 0, 0, 0);
-    espera_rgb("Lab blanco", cs, blanco, 3, 255, 249, 184, 3);
+    // El blanco D50 del espacio se adapta al D65 de sRGB: sale blanco puro.
+    espera_rgb("Lab blanco", cs, blanco, 3, 255, 255, 255, 1);
     color_convertir(cs, verde, 3, rgb);
     comprueba(rgb[1] > rgb[0], "Lab con a negativo saca más verde que rojo");
     color_espacio_libre(cs);
@@ -207,6 +209,230 @@ static void prueba_iccbased(void) {
     color_espacio_libre(cs);
 }
 
+// --- tablas de CalGray y CalRGB frente al cálculo directo, tolerancia 1/255 ---
+
+// Cuantiza a 8 bits como color_byte, en doble precisión.
+static int byte_directo(double x) {
+    if (!(x > 0.0)) return 0;
+    if (x >= 1.0) return 255;
+    return (int)(x * 255.0 + 0.5);
+}
+
+static void xyz_a_rgb_directo(const double xyz[3], int rgb[3]) {
+    double r[3];
+    r[0] = 3.2406 * xyz[0] - 1.5372 * xyz[1] - 0.4986 * xyz[2];
+    r[1] = -0.9689 * xyz[0] + 1.8758 * xyz[1] + 0.0415 * xyz[2];
+    r[2] = 0.0557 * xyz[0] - 0.2040 * xyz[1] + 1.0570 * xyz[2];
+    rgb[0] = byte_directo(r[0]);
+    rgb[1] = byte_directo(r[1]);
+    rgb[2] = byte_directo(r[2]);
+}
+
+static void calgray_directo(const float blanco[3], const float negro[3], float gamma, float x,
+                            int rgb[3]) {
+    double a = x;
+    double n = negro[0];
+    double xyz[3];
+    int i;
+    if (a < n) a = 0.0;
+    else if (n < 1.0) a = (a - n) / (1.0 - n);
+    a = a > 0.0 ? pow(a, gamma) : 0.0;
+    for (i = 0; i < 3; i++) xyz[i] = (double)blanco[i] * a;
+    xyz_a_rgb_directo(xyz, rgb);
+}
+
+static void calrgb_directo(const float blanco[3], const float negro[3], const float gamma[3],
+                           const float matriz[9], const float entrada[3], int rgb[3]) {
+    double comp[3];
+    double xyz[3];
+    int i;
+    for (i = 0; i < 3; i++) {
+        double v = entrada[i];
+        double n = negro[i];
+        if (!(v > 0.0)) v = 0.0;
+        else if (v > 1.0) v = 1.0;
+        if (v < n) v = 0.0;
+        else if (n < 1.0) v = (v - n) / (1.0 - n);
+        comp[i] = pow(v, gamma[i]);
+    }
+    for (i = 0; i < 3; i++)
+        xyz[i] = matriz[3 * i] * comp[0] + matriz[3 * i + 1] * comp[1] +
+                 matriz[3 * i + 2] * comp[2];
+    for (i = 0; i < 3; i++) xyz[i] *= blanco[i];
+    xyz_a_rgb_directo(xyz, rgb);
+}
+
+// Compara la conversión tabulada con el cálculo directo (tolerancia 1/255).
+static void espera_tabla(const char *que, const ColorEspacio *cs, const float *entrada, int n,
+                         const int esperado[3]) {
+    uint8_t rgb[3];
+    color_convertir(cs, entrada, n, rgb);
+    comprobaciones++;
+    if (abs((int)rgb[0] - esperado[0]) > 1 || abs((int)rgb[1] - esperado[1]) > 1 ||
+        abs((int)rgb[2] - esperado[2]) > 1) {
+        fallos++;
+        printf("FALLO: %s: %d,%d,%d; cálculo directo %d,%d,%d\n", que, (int)rgb[0], (int)rgb[1],
+               (int)rgb[2], esperado[0], esperado[1], esperado[2]);
+    }
+}
+
+static void prueba_tabla_calgray(void) {
+    const float d65[3] = {0.9505f, 1.0f, 1.089f};
+    const float negro[3] = {0.1f, 0.1f, 0.1f};
+    ColorEspacio *cs = color_calgray(d65, negro, 2.2f);
+    int k;
+    comprueba(cs != NULL, "CalGray con tabla se crea");
+    // k = 256 queda fuera de 0..1: comprueba también el camino directo.
+    for (k = 0; k <= 256; k++) {
+        float x = (float)k / 255.0f;
+        int esperado[3];
+        char que[64];
+        calgray_directo(d65, negro, 2.2f, x, esperado);
+        snprintf(que, sizeof que, "tabla CalGray %d/255", k);
+        espera_tabla(que, cs, &x, 1, esperado);
+    }
+    color_espacio_libre(cs);
+}
+
+static void prueba_tabla_calrgb(void) {
+    const float d65[3] = {0.9505f, 1.0f, 1.089f};
+    const float negro[3] = {0.05f, 0.1f, 0.2f};
+    const float gamma[3] = {1.8f, 2.2f, 2.6f};
+    const float matriz[9] = {0.4124f, 0.3576f, 0.1805f,
+                            0.2126f, 0.7152f, 0.0722f,
+                            0.0193f, 0.1192f, 0.9505f};
+    ColorEspacio *cs = color_calrgb(d65, negro, gamma, matriz);
+    int r, g, b;
+    comprueba(cs != NULL, "CalRGB con tabla se crea");
+    for (r = 0; r <= 255; r += 15) {
+        for (g = 0; g <= 255; g += 17) {
+            for (b = 0; b <= 255; b += 19) {
+                float entrada[3];
+                int esperado[3];
+                char que[64];
+                entrada[0] = (float)r / 255.0f;
+                entrada[1] = (float)g / 255.0f;
+                entrada[2] = (float)b / 255.0f;
+                calrgb_directo(d65, negro, gamma, matriz, entrada, esperado);
+                snprintf(que, sizeof que, "tabla CalRGB %d,%d,%d", r, g, b);
+                espera_tabla(que, cs, entrada, 3, esperado);
+            }
+        }
+    }
+    {
+        const float fuera[3] = {-0.5f, 1.5f, 0.5f};
+        int esperado[3];
+        calrgb_directo(d65, negro, gamma, matriz, fuera, esperado);
+        espera_tabla("tabla CalRGB fuera de 0..1", cs, fuera, 3, esperado);
+    }
+    color_espacio_libre(cs);
+}
+
+static void prueba_adaptacion(void) {
+    const float d50[3] = {0.9642f, 1.0f, 0.8249f};
+    const float negro[3] = {0.0f, 0.0f, 0.0f};
+    const float gamma[3] = {1.0f, 1.0f, 1.0f};
+    const float matriz[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    const float blanco[3] = {1.0f, 1.0f, 1.0f};
+    const float uno[1] = {1.0f};
+    ColorEspacio *cs = color_calrgb(d50, negro, gamma, matriz);
+    espera_rgb("CalRGB blanco D50 se adapta a blanco", cs, blanco, 3, 255, 255, 255, 1);
+    color_espacio_libre(cs);
+    cs = color_calgray(d50, negro, 1.0f);
+    espera_rgb("CalGray blanco D50 se adapta a blanco", cs, uno, 1, 255, 255, 255, 1);
+    color_espacio_libre(cs);
+}
+
+static int rgb_igual(const uint8_t a[3], const uint8_t b[3]) {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+}
+
+static void prueba_lab_rango(void) {
+    const float d50[3] = {0.9642f, 1.0f, 0.8249f};
+    const float rango[4] = {-50.0f, 50.0f, -20.0f, 20.0f};
+    const float a_fuera[3] = {50.0f, 80.0f, 0.0f};
+    const float a_tope[3] = {50.0f, 50.0f, 0.0f};
+    const float b_fuera[3] = {50.0f, 0.0f, 80.0f};
+    const float b_tope[3] = {50.0f, 0.0f, 20.0f};
+    const float a_medio[3] = {50.0f, 30.0f, 0.0f};
+    const float a_en_rango_b[3] = {50.0f, 20.0f, 0.0f};
+    uint8_t r80[3], r50[3], b80[3], b20[3], a30[3], a20[3];
+    ColorEspacio *cs = color_lab_rango(d50, rango);
+    comprueba(cs != NULL, "color_lab_rango crea el espacio");
+    color_convertir(cs, a_fuera, 3, r80);
+    color_convertir(cs, a_tope, 3, r50);
+    color_convertir(cs, b_fuera, 3, b80);
+    color_convertir(cs, b_tope, 3, b20);
+    color_convertir(cs, a_medio, 3, a30);
+    color_convertir(cs, a_en_rango_b, 3, a20);
+    comprueba(rgb_igual(r80, r50), "Lab recorta a con su rango");
+    comprueba(rgb_igual(b80, b20), "Lab recorta b con su rango");
+    comprueba(!rgb_igual(a30, a20), "el rango de b no recorta a");
+    color_espacio_libre(cs);
+}
+
+static void prueba_indexado_hival_grande(void) {
+    const int hival = 300;
+    const float i255[1] = {255.0f};
+    const float i256[1] = {256.0f};
+    const float i300[1] = {300.0f};
+    uint8_t *consulta = calloc((size_t)hival + 1, 3);
+    ColorEspacio *cs;
+    comprueba(consulta != NULL, "hay memoria para la consulta de 300 colores");
+    if (!consulta) return;
+    consulta[255 * 3] = 255;      // índice 255: rojo
+    consulta[256 * 3 + 1] = 255;  // índice 256: verde
+    consulta[300 * 3 + 2] = 255;  // índice 300: azul
+    cs = color_indexado(color_rgb(), hival, consulta, ((size_t)hival + 1) * 3);
+    comprueba(cs != NULL, "color_indexado con hival 300 se crea");
+    // Con hival > 255 no hay tabla rápida: la ruta por píxel no puede
+    // recortar el índice y los tres colores deben salir distintos.
+    espera_rgb("Indexed hival 300, 255", cs, i255, 1, 255, 0, 0, 0);
+    espera_rgb("Indexed hival 300, 256", cs, i256, 1, 0, 255, 0, 0);
+    espera_rgb("Indexed hival 300, 300", cs, i300, 1, 0, 0, 255, 0);
+    color_espacio_libre(cs);
+    free(consulta);
+}
+
+static void prueba_indexado_hival_maximo(void) {
+    const int hival = 65535;
+    const float i65535[1] = {65535.0f};
+    uint8_t *consulta = calloc((size_t)hival + 1, 3);
+    ColorEspacio *cs;
+    comprueba(consulta != NULL, "hay memoria para la consulta de 65536 colores");
+    if (!consulta) return;
+    consulta[(size_t)hival * 3 + 2] = 255;  // el último índice: azul
+    cs = color_indexado(color_rgb(), hival, consulta, ((size_t)hival + 1) * 3);
+    comprueba(cs != NULL, "color_indexado con hival 65535 se crea");
+    // El índice se multiplica por n_base en size_t: el último color no puede
+    // salir de otra entrada de la consulta.
+    espera_rgb("Indexed hival 65535", cs, i65535, 1, 0, 0, 255, 0);
+    color_espacio_libre(cs);
+    free(consulta);
+}
+
+static void prueba_indexado_base_mas_ancha(void) {
+    static const uint8_t consulta[2] = {255, 0};
+    const float cero[1] = {0.0f};
+    const float uno[1] = {1.0f};
+    ColorEspacio *base = color_iccbased(color_rgb(), 1);  // /N 1, alternativo RGB
+    ColorEspacio *cs = color_indexado(base, 1, consulta, sizeof consulta);
+    comprueba(cs != NULL, "color_indexado con base más ancha se crea");
+    espera_rgb("Indexed base ancha 0", cs, cero, 1, 255, 0, 0, 0);
+    espera_rgb("Indexed base ancha 1", cs, uno, 1, 0, 0, 0, 0);
+    color_espacio_libre(cs);
+}
+
+static void prueba_iccbased_menos_componentes(void) {
+    const float rojo[1] = {1.0f};
+    uint8_t rgb[3];
+    ColorEspacio *cs = color_iccbased(color_rgb(), 1);
+    color_convertir(cs, rojo, 1, rgb);
+    comprueba(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0,
+              "ICCBased con /N 1 y alternativo RGB rellena con 0 lo que no llega");
+    color_espacio_libre(cs);
+}
+
 static void prueba_componentes_que_faltan(void) {
     const float solo_rojo[1] = {1.0f};
     uint8_t rgb[3];
@@ -236,6 +462,14 @@ int main(void) {
     prueba_separation();
     prueba_devicen();
     prueba_iccbased();
+    prueba_tabla_calgray();
+    prueba_tabla_calrgb();
+    prueba_adaptacion();
+    prueba_lab_rango();
+    prueba_indexado_hival_grande();
+    prueba_indexado_hival_maximo();
+    prueba_indexado_base_mas_ancha();
+    prueba_iccbased_menos_componentes();
     prueba_componentes_que_faltan();
     prueba_sin_espacio();
     if (fallos == 0) {

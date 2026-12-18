@@ -119,7 +119,7 @@ void lienzof_limpia(LienzoF *l);
 int lienzof_valido(const LienzoF *l);
 
 // Convierte la zona común de origen a destino: 8 bits -> float, o float -> 8
-// bits redondeando y recortando a 0..255.
+// bits redondeando y recortando a 0..255. En AArch64 van por NEON.
 void lienzo_a_f(const LienzoTrans *origen, LienzoF *destino);
 void lienzof_a_8(const LienzoF *origen, LienzoTrans *destino);
 
@@ -175,7 +175,8 @@ void trans_mezcla_f(LienzoF *destino, const LienzoF *fuente, int x, int y,
 
 // Abre un grupo de transparencia aislado (/I true): un lienzo propio
 // transparente de ancho x alto que se compondrá sobre el fondo con `modo` y
-// `alfa` al cerrarlo. Devuelve NULL si no hay memoria.
+// `alfa` al cerrarlo. Devuelve NULL si no hay memoria. El lienzo sale de la
+// lista libre del hilo si hay uno del mismo tamaño (ya limpio).
 EntrePaso *trans_nuevo(int ancho, int alto, ModoFusion modo, float alfa);
 
 // Fija la máscara suave del grupo. No se copia: debe seguir viva hasta
@@ -192,7 +193,8 @@ void trans_componer_f(LienzoF *destino, const EntrePaso *paso, int x, int y);
 // Compone y libera el grupo.
 void trans_cerrar(LienzoTrans *destino, EntrePaso *paso, int x, int y);
 
-// Libera el grupo y su lienzo.
+// Libera el grupo. Su lienzo queda aparcado en la lista libre del hilo para el
+// siguiente grupo del mismo tamaño; la lista se acota y vive mientras el hilo.
 void trans_libre(EntrePaso *paso);
 
 // Solo con -DTRANS_PRUEBAS: fuerza la ruta NEON (1) o la escalar (0) para

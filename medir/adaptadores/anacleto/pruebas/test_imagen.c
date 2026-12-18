@@ -350,11 +350,37 @@ static void prueba_decode(void) {
     static const double invertir[2] = {1.0, 0.0};
     FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_GRAY, 1, datos, 2);
     f.decodifica = invertir;
+    f.n_decodifica = 2;
     ImagenReducida im;
     COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
     if (im.rgb) {
         COMPROBAR_IGUAL(im.rgb[0], 255);
         COMPROBAR_IGUAL(im.rgb[3], 0);
+    }
+    imagen_reducida_liberar(&im);
+
+    // RGB con /Decode identidad: las muestras valen igual (ruta rápida).
+    static const uint8_t rgb3[3] = {10, 20, 30};
+    static const double identidad[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 1.0};
+    f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, rgb3, 3);
+    f.decodifica = identidad;
+    f.n_decodifica = 6;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 10);
+        COMPROBAR_IGUAL(im.rgb[1], 20);
+        COMPROBAR_IGUAL(im.rgb[2], 30);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Y con un /Decode no identidad: la LUT de 8 bits invierte cada canal.
+    static const double inverso_rgb[6] = {1.0, 0.0, 1.0, 0.0, 1.0, 0.0};
+    f.decodifica = inverso_rgb;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 245);
+        COMPROBAR_IGUAL(im.rgb[1], 235);
+        COMPROBAR_IGUAL(im.rgb[2], 225);
     }
     imagen_reducida_liberar(&im);
 }
@@ -366,6 +392,7 @@ static void prueba_indexed(void) {
     f.indexed = 1;
     f.n_entradas = 2;
     f.paleta = paleta;
+    f.n_paleta = sizeof paleta;
     ImagenReducida im;
     COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
     if (im.rgb) {
@@ -394,6 +421,18 @@ static void prueba_mascara(void) {
     } else {
         COMPROBAR(im.rgb != NULL);
         COMPROBAR(im.alfa != NULL);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Opacidad del relleno (/ca): viene premultiplicada en el alfa del color;
+    // el color se des-premultiplica y el alfa del esténcil es su alfa.
+    f.relleno = (Color){0.5f, 0.0f, 0.0f, 0.5f};
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb && im.alfa) {
+        COMPROBAR_IGUAL(im.rgb[0], 255);  // 0,5 / 0,5: rojo pleno
+        COMPROBAR_IGUAL(im.rgb[1], 0);
+        COMPROBAR_IGUAL(im.alfa[0], 128);  // 0,5 * 255 = 127,5
+        COMPROBAR_IGUAL(im.alfa[1], 0);
     }
     imagen_reducida_liberar(&im);
 }
@@ -459,6 +498,49 @@ static void prueba_cajas_46(void) {
     }
     imagen_reducida_liberar(&im);
     free(datos);
+}
+
+// Formato común (RGB de 8 bits): las cajas se suman directamente desde la
+// fila de muestras, sin fila RGB intermedia; las medias son conocidas.
+static void prueba_rgb_reduccion(void) {
+    static const uint8_t datos[2 * 4 * 3] = {
+        10, 20, 30, 30, 40, 50, 50, 60, 70, 70, 80, 90,
+        20, 30, 40, 40, 50, 60, 60, 70, 80, 80, 90, 100,
+    };
+    FuenteImagen f = fuente(4, 2, 8, IM_ESPACIO_RGB, 3, datos, sizeof datos);
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 25);
+        COMPROBAR_IGUAL(im.rgb[1], 35);
+        COMPROBAR_IGUAL(im.rgb[2], 45);
+        COMPROBAR_IGUAL(im.rgb[3], 65);
+        COMPROBAR_IGUAL(im.rgb[4], 75);
+        COMPROBAR_IGUAL(im.rgb[5], 85);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Una única caja con toda la imagen.
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 45);
+        COMPROBAR_IGUAL(im.rgb[1], 55);
+        COMPROBAR_IGUAL(im.rgb[2], 65);
+    }
+    imagen_reducida_liberar(&im);
+
+    // Un /Decode identidad no cambia nada: se conserva la ruta rápida.
+    static const double identidad[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 1.0};
+    FuenteImagen g = f;
+    g.decodifica = identidad;
+    g.n_decodifica = 6;
+    COMPROBAR(imagen_decodificar(&g, 2, 1, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 25);
+        COMPROBAR_IGUAL(im.rgb[1], 35);
+        COMPROBAR_IGUAL(im.rgb[2], 45);
+    }
+    imagen_reducida_liberar(&im);
 }
 
 static void prueba_predictor_png(void) {
@@ -638,6 +720,76 @@ static void prueba_dibujo(void) {
     lienzo_libre(l);
 }
 
+// Dibujo con alfa: la interpolación es premultiplicada y no arrastra color de
+// los píxeles transparentes (sin halo).
+static void prueba_dibujo_alfa(void) {
+    // 2x1: rojo opaco y blanco transparente.
+    static uint8_t pix[6] = {255, 0, 0, 255, 255, 255};
+    static uint8_t alfa[2] = {255, 0};
+    ImagenReducida im = {2, 1, pix, alfa};
+    Lienzo *l = lienzo_nuevo(1, 1);
+    COMPROBAR(l != NULL);
+    if (!l) return;
+    Matriz m = {1, 0, 0, 1, 0, 0};
+    COMPROBAR(imagen_dibujar_reducida(&im, l, m, rect_vacio()) == A_OK);
+    const uint8_t *d = lienzo_datos(l);
+    // Mitad de cada píxel: alfa 128 y rojo puro premultiplicado (128, 0, 0),
+    // no la media ingenua del color (255, 128, 128).
+    COMPROBAR_IGUAL(d[0], 128);
+    COMPROBAR_IGUAL(d[1], 0);
+    COMPROBAR_IGUAL(d[2], 0);
+    COMPROBAR_IGUAL(d[3], 128);
+    lienzo_libre(l);
+}
+
+#ifdef ANACLETO_PRUEBAS
+// La ruta NEON de la suma de cajas frente a la escalar, con un ancho que no es
+// múltiplo del bloque de 16 píxeles y una caja que obliga a volcar los
+// acumuladores de 16 bits.
+static void prueba_neon_escalar(void) {
+    enum { ANCHO = 37, ALTO = 2 };
+    uint8_t datos[ANCHO * ALTO * 3];
+    for (int i = 0; i < (int)sizeof datos; i++) datos[i] = (uint8_t)(i * 37 + 11);
+    FuenteImagen f = fuente(ANCHO, ALTO, 8, IM_ESPACIO_RGB, 3, datos, sizeof datos);
+    ImagenReducida escalar, neon;
+
+    // Cajas de 18 y 19 px: hay bloque NEON y sobra una cola que no lo es.
+    imagen_ruta_neon(0);
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &escalar) == A_OK);
+    imagen_ruta_neon(1);
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &neon) == A_OK);
+    int iguales = escalar.rgb != NULL && neon.rgb != NULL &&
+                  escalar.ancho == neon.ancho && escalar.alto == neon.alto;
+    if (iguales)
+        for (int i = 0; i < escalar.ancho * escalar.alto * 3; i++)
+            iguales = iguales && escalar.rgb[i] == neon.rgb[i];
+    COMPROBAR(iguales);
+    imagen_reducida_liberar(&escalar);
+    imagen_reducida_liberar(&neon);
+
+    // Caja de más de 2048 píxeles: el acumulador NEON de 16 bits se vuelca.
+    enum { GRANDE = 4099 };
+    uint8_t *ancha = a_malloc(GRANDE * 3);
+    if (!ancha) {
+        COMPROBAR(ancha != NULL);
+        imagen_ruta_neon(1);
+        return;
+    }
+    for (int i = 0; i < GRANDE * 3; i++) ancha[i] = (uint8_t)(i % 251);
+    FuenteImagen g = fuente(GRANDE, 1, 8, IM_ESPACIO_RGB, 3, ancha, GRANDE * 3);
+    imagen_ruta_neon(0);
+    COMPROBAR(imagen_decodificar(&g, 1, 1, &escalar) == A_OK);
+    imagen_ruta_neon(1);
+    COMPROBAR(imagen_decodificar(&g, 1, 1, &neon) == A_OK);
+    COMPROBAR(escalar.rgb && neon.rgb && escalar.rgb[0] == neon.rgb[0] &&
+              escalar.rgb[1] == neon.rgb[1] && escalar.rgb[2] == neon.rgb[2]);
+    imagen_reducida_liberar(&escalar);
+    imagen_reducida_liberar(&neon);
+    free(ancha);
+    imagen_ruta_neon(1);
+}
+#endif
+
 static void prueba_medir(void) {
     FuenteImagen f = fuente(46341, 46341, 8, IM_ESPACIO_RGB, 3, NULL, 0);
     CuentaImagen c;
@@ -663,6 +815,24 @@ static void prueba_rechazos(void) {
     f = fuente(4, 2, 8, IM_ESPACIO_GRAY, 1, datos, 1);  // faltan 7 bytes
     COMPROBAR(imagen_decodificar(&f, 4, 2, &im) == A_ERR_FORMATO);
     imagen_reducida_liberar(&im);
+
+    // Paleta declarada más corta de lo que se va a leer (2 entradas x RGB).
+    static const uint8_t pal2[6] = {0, 0, 0, 0, 0, 0};
+    f = fuente(1, 1, 8, IM_ESPACIO_RGB, 1, datos, 1);
+    f.indexed = 1;
+    f.n_entradas = 2;
+    f.paleta = pal2;
+    f.n_paleta = 5;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_FORMATO);
+    imagen_reducida_liberar(&im);
+
+    // /Decode sin los dos valores de su única componente.
+    static const double d2[2] = {0.0, 1.0};
+    f = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, datos, 1);
+    f.decodifica = d2;
+    f.n_decodifica = 1;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_ERR_FORMATO);
+    imagen_reducida_liberar(&im);
 }
 
 int main(void) {
@@ -676,6 +846,7 @@ int main(void) {
     prueba_smask();
     prueba_reduccion();
     prueba_cajas_46();
+    prueba_rgb_reduccion();
     prueba_predictor_png();
     prueba_predictor_tiff();
     prueba_asciihex();
@@ -684,6 +855,10 @@ int main(void) {
     prueba_lzw();
     prueba_flate();
     prueba_dibujo();
+    prueba_dibujo_alfa();
+#ifdef ANACLETO_PRUEBAS
+    prueba_neon_escalar();
+#endif
     prueba_medir();
     prueba_rechazos();
     printf("%d comprobaciones, %d fallos\n", comprobaciones, fallos);

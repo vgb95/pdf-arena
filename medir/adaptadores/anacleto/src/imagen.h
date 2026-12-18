@@ -42,6 +42,11 @@ typedef enum {
 
 // Imagen PDF ya desreferenciada del diccionario; la rellena el puente con el
 // analizador (pdf_imagen_fuente). Todo lo que puede ser enorme es de 64 bits.
+//
+// Propiedad de la memoria: datos, paleta, decodifica y smask apuntan a lo que
+// reserva el puente. El módulo no las libera ni las copia, y deben seguir vivas
+// durante toda la decodificación. n_paleta y n_decodifica declaran cuántos
+// bytes/valores válidos hay en cada una para poder validarlas.
 typedef struct FuenteImagen {
     int64_t ancho, alto;       // píxeles; se admite hasta 2^31-1 por lado
     int bpc;                   // bits por componente: 1, 2, 4 u 8
@@ -50,9 +55,11 @@ typedef struct FuenteImagen {
     int indexed;               // 1 si cada muestra es un índice de paleta
     int n_entradas;            // Indexed: entradas de la paleta (1..256)
     const uint8_t *paleta;     // Indexed: n_entradas * componentes(espacio) bytes
+    size_t n_paleta;           // bytes válidos de paleta
     const double *decodifica;  // /Decode: 2 valores por componente, o NULL
+    int n_decodifica;          // valores válidos de decodifica (2 por componente)
     int mascara;               // /ImageMask: esténcil de 1 bit
-    Color relleno;             // /ImageMask: color con que se pinta
+    Color relleno;             // /ImageMask: color premultiplicado (su alfa es /ca)
     const uint8_t *datos;      // flujo tal cual llega (sin desescapar)
     size_t n_datos;
     ImFiltro filtros[4];       // en el orden en que se decodifican
@@ -87,6 +94,13 @@ AEstado imagen_decodificar(const FuenteImagen *f, int ancho, int alto, ImagenRed
 AEstado imagen_decodificar_con(const FuenteImagen *f, int ancho, int alto,
                                ImagenReducida *salida, CuentaImagen *cuenta);
 void imagen_reducida_liberar(ImagenReducida *im);
+
+// Solo con -DANACLETO_PRUEBAS: fuerza la ruta NEON (1) o la escalar (0) de la
+// suma de cajas para compararlas en las pruebas. Sin NEON en el destino no
+// hace nada.
+#ifdef ANACLETO_PRUEBAS
+void imagen_ruta_neon(int activo);
+#endif
 
 // Dibuja una imagen ya reducida con interpolación bilineal, transformada por m
 // y recortada a clip (coordenadas del lienzo; rect_vacio() = sin recorte).
