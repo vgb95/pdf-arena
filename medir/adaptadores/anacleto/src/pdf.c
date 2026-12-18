@@ -1552,6 +1552,31 @@ static int xref_asegurar(PdfDoc *d, size_t minimo) {
     return 1;
 }
 
+static int xref_reservar_exacto(PdfDoc *d, size_t exacto) {
+    if (exacto <= d->xref_n) return 1;
+    if (exacto > PDF_OBJETOS_MAX) return 0;
+    XrefEntrada *xe = a_realloc(d->xref, exacto * sizeof *xe);
+    if (!xe) return 0;
+    d->xref = xe;
+    PdfObj **ob = a_realloc(d->objetos, exacto * sizeof *ob);
+    if (!ob) return 0;
+    d->objetos = ob;
+    uint8_t *re = a_realloc(d->resolviendo, exacto);
+    if (!re) return 0;
+    d->resolviendo = re;
+    for (size_t i = d->xref_n; i < exacto; i++) {
+        d->xref[i].desplazamiento = 0;
+        d->xref[i].objstm = 0;
+        d->xref[i].indice = 0;
+        d->xref[i].generacion = 0;
+        d->xref[i].tipo = 0xFF;
+    }
+    memset(d->objetos + d->xref_n, 0, (exacto - d->xref_n) * sizeof *d->objetos);
+    memset(d->resolviendo + d->xref_n, 0, exacto - d->xref_n);
+    d->xref_n = exacto;
+    return 1;
+}
+
 // Fija una entrada solo si aún no la fijó una sección más nueva.
 static void xref_poner(PdfDoc *d, size_t num, uint8_t tipo, uint64_t off, uint32_t objstm,
                        uint32_t indice, uint16_t generacion) {
@@ -1672,10 +1697,36 @@ static int leer_xref_stream(PdfDoc *d, size_t off, PdfObj **trailer) {
             free(datos);
             return 0;
         }
-        for (long long j = 0; j < tam && k < filas; j++) {
-            if ((uint64_t)j >= (uint64_t)PDF_OBJETOS_MAX) break;
-            aplicar_entrada_xref(d, datos + k * fila, ancho, (size_t)j);
-            k++;
+        size_t n_lim = (size_t)tam < filas ? (size_t)tam : filas;
+        if (n_lim > (size_t)PDF_OBJETOS_MAX) n_lim = (size_t)PDF_OBJETOS_MAX;
+        if (n_lim > d->xref_n && !xref_reservar_exacto(d, n_lim)) {
+            free(datos);
+            return 0;
+        }
+        if (ancho[0] == 1 && ancho[1] == 6 && ancho[2] == 2 && fila == 9) {
+            for (size_t j = 0; j < n_lim; j++) {
+                XrefEntrada *e = &d->xref[j];
+                if (e->tipo != 0xFF && !(d->xref_permite_libre && e->tipo == 0)) continue;
+                const uint8_t *p = datos + j * 9;
+                uint8_t tp = p[0];
+                uint64_t f1 = ((uint64_t)p[1] << 40) | ((uint64_t)p[2] << 32) |
+                              ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 16) |
+                              ((uint64_t)p[5] << 8) | (uint64_t)p[6];
+                uint32_t f2 = ((uint32_t)p[7] << 8) | (uint32_t)p[8];
+                if (tp == 0) {
+                    e->tipo = 0; e->desplazamiento = 0; e->objstm = 0; e->indice = 0; e->generacion = 0;
+                } else if (tp == 1) {
+                    e->tipo = 1; e->desplazamiento = f1; e->objstm = 0; e->indice = 0; e->generacion = (uint16_t)f2;
+                } else if (tp == 2 && f1 <= UINT32_MAX) {
+                    e->tipo = 2; e->desplazamiento = 0; e->objstm = (uint32_t)f1; e->indice = f2; e->generacion = 0;
+                }
+            }
+            k = n_lim;
+        } else {
+            for (size_t j = 0; j < n_lim; j++) {
+                aplicar_entrada_xref(d, datos + j * fila, ancho, j);
+            }
+            k = n_lim;
         }
     }
     free(datos);
@@ -2214,8 +2265,12 @@ static int crudo_agregar_hijo(NodoCrudo *nc, uint32_t num) {
 // Consume un valor completo sin construir PdfObj: solo apunta si el objeto es
 // un diccionario con /Kids (nodo /Pages) y cuáles son sus hijos. Así se puede
 // mirar dentro de un object stream sin llenar la arena con todos sus objetos.
-static int analizar_nodo_crudo(Lector *l, NodoCrudo *nc) {
+static int analizar_nodo_crudo(Lector *l, NodoCrudo *nc, uint32_t **buf_hijos, uint32_t *cap_hijos) {
     memset(nc, 0, sizeof *nc);
+    if (buf_hijos && cap_hijos) {
+        nc->hijos = *buf_hijos;
+        nc->cap_hijos = *cap_hijos;
+    }
     int prof = 0;
     int clave = 0;  // 1 mientras el valor en curso es /Kids
     int prof_kids = 0;
@@ -2350,34 +2405,34 @@ static int indice_escanear(PdfDoc *d, Esqueleto *e, uint32_t numstm, uint8_t *cl
     if (!datos) return 0;
     if ((uint64_t)first > (uint64_t)n) return 0;
     Lector l = {d, datos, n, 0};
+    uint32_t *buf_hijos = NULL;
+    uint32_t cap_hijos = 0;
+    int ok_scan = 1;
     for (long long i = 0; i < n_n; i++) {
         Token t1, t2;
-        if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) return 0;
-        if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) return 0;
-        if (t1.ent <= 0 || (uint64_t)t1.ent >= (uint64_t)d->xref_n) return 0;
-        if (t2.ent < 0 || (uint64_t)t2.ent > (uint64_t)n - (uint64_t)first) return 0;
+        if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) { ok_scan = 0; break; }
+        if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) { ok_scan = 0; break; }
+        if (t1.ent <= 0 || (uint64_t)t1.ent >= (uint64_t)d->xref_n) { ok_scan = 0; break; }
+        if (t2.ent < 0 || (uint64_t)t2.ent > (uint64_t)n - (uint64_t)first) { ok_scan = 0; break; }
         uint32_t num = (uint32_t)t1.ent;
         // Validación contra la xref activa: el objeto debe ser el que la xref
         // sitúa en este stream.
-        if (d->xref[num].tipo != 2 || d->xref[num].objstm != numstm) return 0;
+        if (d->xref[num].tipo != 2 || d->xref[num].objstm != numstm) { ok_scan = 0; break; }
         Lector lv = {d, datos, n, (size_t)first + (size_t)t2.ent};
-        NodoCrudo nc = {0};
-        if (!analizar_nodo_crudo(&lv, &nc)) {
-            free(nc.hijos);
-            return 0;
-        }
+        NodoCrudo nc;
+        int parsed = analizar_nodo_crudo(&lv, &nc, &buf_hijos, &cap_hijos);
+        buf_hijos = nc.hijos;
+        cap_hijos = nc.cap_hijos;
+        if (!parsed) { ok_scan = 0; break; }
         clase_marcar(clase, num, nc.es_dict);
-        int ok = 1;
         if (nc.es_dict && nc.tiene_kids) {
-            if (nc.raro) ok = 0;
-            else if (!esqueleto_agregar(e, num, &nc)) ok = 0;
+            if (nc.raro || !esqueleto_agregar(e, num, &nc)) { ok_scan = 0; break; }
         } else if (nc.es_ref && nc.referencia) {
-            if (!esqueleto_agregar_ref(e, num, nc.referencia)) ok = 0;
+            if (!esqueleto_agregar_ref(e, num, nc.referencia)) { ok_scan = 0; break; }
         }
-        free(nc.hijos);
-        if (!ok) return 0;
     }
-    return 1;
+    free(buf_hijos);
+    return ok_scan;
 }
 
 // Números distintos de object stream según la xref activa, en orden.

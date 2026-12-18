@@ -185,6 +185,95 @@ jobs:
         timeout-minutes: 30
         run: python medir/test_anacleto.py --referencia calculada --lado 1000 --pdfs babel,oraculo,guiones,ovillo --limite 300
 
+      # Diagnostico rapido a 1000 px de los demas monstruos: tiempo, abrir, RSS
+      # y comprobacion de pagina en blanco / exactitud en firmamento.
+      - name: Diagnostico 1000 px (fractal, malla, abismo, firmamento, gigapixel, infinito)
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          python - <<'EOF'
+          import math, os, subprocess, sys, time, zlib
+          import numpy as np
+          sys.path.insert(0, os.getcwd())
+          import generar as g
+
+          os.makedirs('out/diag', exist_ok=True)
+          bin_a = './lectores/bin/anacleto'
+
+          def medir(nombre, pdf, pag, lado=1000):
+              pref = f'out/diag/{nombre}'
+              cmd = ['/usr/bin/time', '-f', 'RSS_KB=%M CPU_U=%U CPU_S=%S',
+                     bin_a, pdf, str(lado), pref, str(pag)]
+              t0 = time.monotonic()
+              p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+              dt = time.monotonic() - t0
+              rss = cpu = '?'
+              for ln in p.stderr.splitlines():
+                  if ln.startswith('RSS_KB='):
+                      parts = dict(kv.split('=') for kv in ln.split())
+                      rss = f"{int(parts['RSS_KB'])/1024:.1f}MB"
+                      cpu = f"{float(parts['CPU_U'])+float(parts['CPU_S']):.3f}s"
+              ppm = f'{pref}_p{pag}.ppm'
+              unif = '?'
+              if os.path.exists(ppm):
+                  raw = open(ppm, 'rb').read()
+                  i = 0; toks = []
+                  while len(toks) < 4:
+                      while raw[i:i+1].isspace(): i += 1
+                      j = i
+                      while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                      toks.append(raw[i:j]); i = j
+                  arr = np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(-1, 3)
+                  unif = f"unif={bool((arr == arr[0]).all())} mean={tuple(round(float(x),1) for x in arr.mean(axis=0))}"
+              print(f"[{nombre:12s}] rc={p.returncode} wall={dt:.3f}s cpu={cpu} rss={rss} {unif}")
+              for ln in p.stdout.splitlines():
+                  print("  ", ln)
+              if p.returncode != 0:
+                  print("  ERR:", p.stderr[-400:])
+
+          g.gen_fractal('out/diag/fractal.pdf', 11, 300)
+          medir('fractal11', 'out/diag/fractal.pdf', 1)
+
+          g.gen_malla('out/diag/malla.pdf', 3000)
+          medir('malla3000', 'out/diag/malla.pdf', 1)
+
+          g.gen_abismo('out/diag/abismo.pdf', 10, 32)
+          medir('abismo10', 'out/diag/abismo.pdf', 1)
+
+          g.gen_gigapixel('out/diag/gigapixel.pdf', 12000)
+          medir('gigapx12k', 'out/diag/gigapixel.pdf', 1)
+
+          # Firmamento (oraculo en cardioide con trampa sin(K x)*sin(K y) > U desde iter 400)
+          dom = (-0.8, 0.4, -0.6, 0.6)
+          K, U, DESDE, ITERS = 16000, 0.85, 400, 10000
+          trampa = f"2 copy {K} mul sin exch {K} mul sin mul {U} gt {{exch pop 100 exch}} if\n"
+          p_f = g.PDF('out/diag/firmamento.pdf')
+          cat, pgs, pg = p_f.ids(3)
+          fn = p_f.alloc()
+          def cod():
+              yield "{ 0 0 0\n"
+              for _ in range(DESDE): yield g.ORACULO_PASO
+              for _ in range(ITERS - DESDE): yield g.ORACULO_PASO + trampa
+              yield (f"pop pop 3 1 roll pop pop dup {ITERS} ge {{pop 0 0 0}} "
+                     "{sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch "
+                     "110 add sin 1 add 2 div} ifelse }")
+          p_f.stream(fn, f"/FunctionType 4 /Domain [{dom[0]} {dom[1]} {dom[2]} {dom[3]}] /Range [0 1 0 1 0 1]", cod())
+          sh = p_f.alloc()
+          p_f.obj(sh, f"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [{dom[0]} {dom[1]} {dom[2]} {dom[3]}] "
+                      f"/Matrix [{1000/(dom[1]-dom[0]):.10f} 0 0 {1000/(dom[3]-dom[2]):.10f} {-1000*dom[0]/(dom[1]-dom[0]):.10f} {-1000*dom[2]/(dom[3]-dom[2]):.10f}] /Function {fn} 0 R >>")
+          ct = p_f.alloc()
+          p_f.small_stream(ct, "", "/Sh sh")
+          p_f.obj(pg, f"<< /Type /Page /Parent {pgs} 0 R /MediaBox [0 0 1000 1000] /Resources << /Shading << /Sh {sh} 0 R >> >> /Contents {ct} 0 R >>")
+          p_f.obj(pgs, f"<< /Type /Pages /Kids [{pg} 0 R] /Count 1 >>")
+          p_f.obj(cat, f"<< /Type /Catalog /Pages {pgs} 0 R >>")
+          p_f.close(cat)
+          medir('firmamento', 'out/diag/firmamento.pdf', 1)
+
+          g.gen_infinito('out/diag/infinito.pdf', paginas=100_000, fractal_pagina=5, objstm=2000)
+          medir('infinito_1', 'out/diag/infinito.pdf', 1)
+          medir('infinito_98k', 'out/diag/infinito.pdf', 98233)
+          EOF
+
       # always(): los pasos con continue-on-error no marcan el job como
       # fallido; interesan las referencias y los logs se haya fallado algo o no.
       - name: Subir out/medidas y out/logs
