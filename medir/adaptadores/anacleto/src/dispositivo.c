@@ -3216,10 +3216,27 @@ static void grupo_fin(void *base) {
         // lienzo: la próxima vez se compone en vez de reinterpretarse.
         if (g.cacheable && g.usos >= TEXTURA_USOS_MIN && !rect_vacio_p(sucio_grupo))
             textura_guardar(d, &g);
-        if (getenv("ANACLETO_TRAZA") != NULL && g.profundidad <= 12 && d->n_grupos == 0)
-            fprintf(stderr, "grupo0: bw=%d bh=%d sucio=(%.0f,%.0f..%.0f,%.0f) area=(%.0f,%.0f..%.0f,%.0f) sin_rotar=%d tex=%d\n",
-                    g.bw, g.bh, sucio_grupo.x0, sucio_grupo.y0, sucio_grupo.x1, sucio_grupo.y1,
-                    g.area.x0, g.area.y0, g.area.x1, g.area.y1, g.sin_rotar, d->n_texturas);
+        if (getenv("ANACLETO_TRAZA") != NULL && g.profundidad <= 12) {
+            const uint8_t *px_d = lienzo_datos_const(g.lienzo);
+            int p_d = lienzo_paso(g.lienzo);
+            int ww = g.sin_rotar ? g.bw : pixeles_de(g.area.x1 - g.area.x0);
+            int hh = g.sin_rotar ? g.bh : pixeles_de(g.area.y1 - g.area.y0);
+            if (ww > lienzo_ancho(g.lienzo)) ww = lienzo_ancho(g.lienzo);
+            if (hh > lienzo_alto(g.lienzo)) hh = lienzo_alto(g.lienzo);
+            unsigned amax = 0;
+            if (px_d && lienzo_formato(g.lienzo) == LIENZO_U8) {
+                for (int yy = 0; yy < hh; yy++) {
+                    const uint8_t *row = px_d + (size_t)yy * (size_t)p_d;
+                    for (int xx = 0; xx < ww; xx++)
+                        if (row[xx * 4 + 3] > amax) amax = row[xx * 4 + 3];
+                }
+            }
+            if (g.profundidad <= 1 || amax == 0 || d->n_grupos == 0)
+                fprintf(stderr, "grupo[%d]: bw=%d bh=%d amax=%u sucio=(%.0f,%.0f..%.0f,%.0f) sin_rotar=%d masc=%d obj=%p tex=%d\n",
+                        g.profundidad, g.bw, g.bh, amax,
+                        sucio_grupo.x0, sucio_grupo.y0, sucio_grupo.x1, sucio_grupo.y1,
+                        g.sin_rotar, g.tiene_mascara, (const void *)g.objeto, d->n_texturas);
+        }
         lienzo_devolver(d, g.lienzo, sucio_grupo, pincel_grupo);
     }
     if (g.lienzo_mascara)

@@ -3992,23 +3992,29 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
     // superior con detección de ciclos de Brent exacta (cierra órbitas periódicas
     // y bucles multifase en decenas de iteraciones en lugar de miles).
     {
-        int idxs[JIT_PLAN_TRAMOS_MAX], n_bucles = 0, todos_early = 1;
+        int idxs[JIT_PLAN_TRAMOS_MAX], n_bucles = 0;
         for (int i = 0; i < raiz->n; i++) {
             if (raiz->items[i].tipo == IT_BUCLE) {
                 if (n_bucles < JIT_PLAN_TRAMOS_MAX) idxs[n_bucles] = i;
                 n_bucles++;
-                if (!raiz->items[i].salida_temprana || !raiz->items[i].a) todos_early = 0;
             }
         }
         if (traza)
-            fprintf(stderr, "jit: bytes=%zu raiz_n=%d n_bucles=%d todos_early=%d\n",
-                    n, raiz->n, n_bucles, todos_early);
-        if (n_bucles >= 1 && n_bucles <= JIT_PLAN_TRAMOS_MAX && todos_early) {
+            fprintf(stderr, "jit: bytes=%zu raiz_n=%d n_bucles=%d\n",
+                    n, raiz->n, n_bucles);
+        if (n_bucles >= 1 && n_bucles <= JIT_PLAN_TRAMOS_MAX) {
             SimbPlan *planes[JIT_PLAN_TRAMOS_MAX] = {0};
             int ok_planes = 1;
             for (int k = 0; k < n_bucles; k++) {
                 planes[k] = a_malloc(sizeof *planes[k]);
-                if (!planes[k] || !construir_simb_plan(raiz->items[idxs[k]].a, planes[k])) {
+                int ok_k = planes[k] && construir_simb_plan(raiz->items[idxs[k]].a, planes[k]);
+                if (traza)
+                    fprintf(stderr, "jit: bucle[%d] idx=%d reps=%d ok=%d ns=%d ins=%d st=%d\n",
+                            k, idxs[k], raiz->items[idxs[k]].repeticiones, ok_k,
+                            planes[k] ? planes[k]->n_slots : -1,
+                            planes[k] ? planes[k]->n_ins : -1,
+                            raiz->items[idxs[k]].salida_temprana);
+                if (!ok_k) {
                     ok_planes = 0;
                     break;
                 }

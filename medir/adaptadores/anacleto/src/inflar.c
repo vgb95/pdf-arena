@@ -592,6 +592,10 @@ static inline uint8_t *emisor_reserva(Emisor *e, size_t n) {
     if (s->anillo) {
         if (n > s->anillo_cap || n > s->limite - e->pos) return NULL;
         if (n > (size_t)(e->fin - e->out)) {
+            size_t usado = (size_t)(e->out - (s->anillo + 32768));
+            if (s->consumir && usado)
+                s->consumir(s->consumir_ctx, s->anillo + 32768, usado,
+                            s->base + e->pos - usado);
             // conservar los últimos 32 KB delante del área de trabajo
             memmove(s->anillo, e->out - 32768, 32768);
             e->out = s->anillo + 32768;
