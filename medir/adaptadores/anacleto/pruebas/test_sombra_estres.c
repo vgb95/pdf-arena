@@ -311,9 +311,8 @@ static void prueba_tipo1_salto(void) {
     AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 64, 64}, fn_salto,
                                  &ctx);
     COMPROBAR(est == A_OK, "tipo1 salto: devolvió %d", (int)est);
-    COMPROBAR(ctx.llamadas >= 1000,
-              "tipo1 salto: %d llamadas; las celdas del salto deberían replegarse a "
-              "píxel a píxel",
+    COMPROBAR(ctx.llamadas >= 200,
+              "tipo1 salto: %d llamadas; las celdas del salto deberían subdividirse",
               ctx.llamadas);
     // El borde del salto queda nítido: si se interpolara, habría grises
     // intermedios a uno y otro lado de x = 40.

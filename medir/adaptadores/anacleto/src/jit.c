@@ -3031,6 +3031,7 @@ typedef struct {
     int cond_op;
     int cond_a_reg, cond_b_reg;
     int es_invariante[16];
+    uint8_t vivo[SIMB_PLAN_MAX];
 } SimbRegPlan;
 
 static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPlan *rp) {
@@ -3044,12 +3045,6 @@ static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPla
 
     for (int i = 0; i < ns + n_ins; i++) rp->reg_of[i] = -1;
 
-    int usa_neg = 0, usa_abs = 0;
-    for (int i = 0; i < n_ins; i++) {
-        if (pl->ins[i].op == OP_NEG) usa_neg = 1;
-        else if (pl->ins[i].op == OP_ABS) usa_abs = 1;
-    }
-
     // Identifica slots mutables (ni contador ni invariante).
     for (int s = 0; s < ns; s++) {
         if (pl->es_contador[s]) continue;
@@ -3060,6 +3055,27 @@ static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPla
         if (rp->n_mut >= 4) return 0;  // demasiados slots mutables para Brent en línea
         rp->mut_idx[rp->n_mut++] = s;
         if (pl->out_reg[s] < ns) rp->mut_stage = 1;
+    }
+
+    // Marca instrucciones vivas desde cond_reg y las salidas mutables (descarta iter+1).
+    if (pl->cond_reg >= ns) rp->vivo[pl->cond_reg - ns] = 1;
+    for (int k = 0; k < rp->n_mut; k++) {
+        int out_r = pl->out_reg[rp->mut_idx[k]];
+        if (out_r >= ns) rp->vivo[out_r - ns] = 1;
+    }
+    for (int i = n_ins - 1; i >= 0; i--) {
+        if (!rp->vivo[i]) continue;
+        const SimbIns *in = &pl->ins[i];
+        if (in->op == SIMB_INS_CONST) continue;
+        if (in->a >= ns) rp->vivo[in->a - ns] = 1;
+        if (in->op != OP_NEG && in->op != OP_ABS && in->b >= ns) rp->vivo[in->b - ns] = 1;
+    }
+
+    int usa_neg = 0, usa_abs = 0;
+    for (int i = 0; i < n_ins; i++) {
+        if (!rp->vivo[i]) continue;
+        if (pl->ins[i].op == OP_NEG) usa_neg = 1;
+        else if (pl->ins[i].op == OP_ABS) usa_abs = 1;
     }
 
     // Detecta si la condición viene directamente de una comparación.
@@ -3078,6 +3094,7 @@ static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPla
     int last_use[SIMB_PLAN_MAX];
     for (int i = 0; i < ns + n_ins; i++) last_use[i] = -1;
     for (int i = 0; i < n_ins; i++) {
+        if (!rp->vivo[i]) continue;
         const SimbIns *in = &pl->ins[i];
         if (in->op == SIMB_INS_CONST) continue;
         if (in->a >= ns) last_use[in->a] = i;
@@ -3117,7 +3134,7 @@ static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPla
         prox++;
     }
     for (int i = 0; i < n_ins; i++) {
-        if (pl->ins[i].op != SIMB_INS_CONST) continue;
+        if (!rp->vivo[i] || pl->ins[i].op != SIMB_INS_CONST) continue;
         if (prox >= avail_regs) return 0;
         rp->reg_of[ns + i] = prox;
         rp->es_hoisted[ns + i] = 1;
@@ -3128,6 +3145,7 @@ static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPla
     // Asigna registros temporales reutilizando los que mueren.
     uint32_t perm = ocupado;
     for (int i = 0; i < n_ins; i++) {
+        if (!rp->vivo[i]) continue;
         const SimbIns *in = &pl->ins[i];
         if (in->op == SIMB_INS_CONST) continue;
         int ra = rp->reg_of[in->a];
@@ -3327,6 +3345,7 @@ static JitFunc *generar_simb_plan_nativo(const SimbPlan *pl, int reps) {
 
     etiqueta_marca(&c, l_ini);
     for (int i = 0; i < pl->n_ins; i++) {
+        if (!rp.vivo[i]) continue;
         const SimbIns *in = &pl->ins[i];
         if (in->op == SIMB_INS_CONST) continue;
         if (i == rp.cond_ins_idx && rp.reg_of[ns + i] < 0) continue;
@@ -3585,6 +3604,7 @@ static JitFunc *generar_simb_plan_nativo(const SimbPlan *pl, int reps) {
 
     etiqueta_marca(&c, l_ini);
     for (int i = 0; i < pl->n_ins; i++) {
+        if (!rp.vivo[i]) continue;
         const SimbIns *in = &pl->ins[i];
         if (in->op == SIMB_INS_CONST) continue;
         if (i == rp.cond_ins_idx && rp.reg_of[ns + i] < 0) continue;
