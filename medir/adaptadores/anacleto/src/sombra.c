@@ -20,12 +20,12 @@
 
 // ---------------------------------------------------------------- lienzo
 
-static inline int lienzo_valido(const Lienzo *l) {
+static inline int lienzo_valido(const LienzoSombra *l) {
     return l && l->datos && l->ancho > 0 && l->alto > 0 &&
            (l->canales == 1 || l->canales == 3 || l->canales == 4);
 }
 
-static inline unsigned char *lienzo_pixel(const Lienzo *l, int x, int y) {
+static inline unsigned char *lienzo_pixel(const LienzoSombra *l, int x, int y) {
     return l->datos + ((size_t)y * (size_t)l->ancho + (size_t)x) * (size_t)l->canales;
 }
 
@@ -35,7 +35,7 @@ static inline unsigned char a_byte(float v) {
     return (unsigned char)(v * 255.0f + 0.5f);
 }
 
-static inline void lienzo_poner(Lienzo *l, int x, int y, const float rgb[3]) {
+static inline void lienzo_poner(LienzoSombra *l, int x, int y, const float rgb[3]) {
     unsigned char *p = lienzo_pixel(l, x, y);
     if (l->canales == 1) {
         p[0] = a_byte(0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]);
@@ -47,7 +47,7 @@ static inline void lienzo_poner(Lienzo *l, int x, int y, const float rgb[3]) {
     }
 }
 
-static inline void lienzo_leer(const Lienzo *l, int x, int y, float rgb[3]) {
+static inline void lienzo_leer(const LienzoSombra *l, int x, int y, float rgb[3]) {
     const unsigned char *p = lienzo_pixel(l, x, y);
     if (l->canales == 1) {
         rgb[0] = rgb[1] = rgb[2] = p[0] / 255.0f;
@@ -58,7 +58,7 @@ static inline void lienzo_leer(const Lienzo *l, int x, int y, float rgb[3]) {
     }
 }
 
-static inline void lienzo_mezclar(Lienzo *l, int x, int y, const float rgb[3], float c) {
+static inline void lienzo_mezclar(LienzoSombra *l, int x, int y, const float rgb[3], float c) {
     if (!(c > 0.0f)) return;
     if (c >= 0.999f) {
         lienzo_poner(l, x, y, rgb);
@@ -217,7 +217,7 @@ static int leer_vertice(LectorBits *lb, const SombraDef *def, float *dst) {
 // El búfer de peso hace de z-búfer: donde un píxel ya está cubierto, lo nuevo
 // se compone encima.
 typedef struct {
-    Lienzo *l;
+    LienzoSombra *l;
     const SombraDef *def;
     float *acum;  // 4 floats por píxel: r, g, b premultiplicados y peso
     int x0, y0, ancho, alto;
@@ -226,7 +226,7 @@ typedef struct {
     int puede_pesar; // cabe en memoria si llega a hacer falta
 } Malla;
 
-static void malla_iniciar(Malla *m, Lienzo *l, const SombraDef *def,
+static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def,
                           int x0, int y0, int x1, int y1) {
     m->l = l;
     m->def = def;
@@ -399,7 +399,7 @@ static void malla_triangulo(Malla *m, const Punto *pa, const Punto *pb, const Pu
 
 // ---------------------------------------------------------------- tipo 1
 
-static inline void tipo1_pixel(Lienzo *l, const SombraDef *def, Matriz inv,
+static inline void tipo1_pixel(LienzoSombra *l, const SombraDef *def, Matriz inv,
                                FuncEval fn, void *fnctx, int x, int y,
                                double xmin, double xmax, double ymin, double ymax,
                                double *comp, float rgb[3]) {
@@ -411,7 +411,7 @@ static inline void tipo1_pixel(Lienzo *l, const SombraDef *def, Matriz inv,
     lienzo_poner(l, x, y, rgb);
 }
 
-static AEstado pintar_tipo1(Lienzo *l, const SombraDef *def, Matriz inv,
+static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
                             FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
     if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
     int ncomp = def->ncomp;
@@ -485,7 +485,7 @@ static AEstado pintar_tipo1(Lienzo *l, const SombraDef *def, Matriz inv,
 
 // ---------------------------------------------------------------- tipos 2 y 3
 
-static AEstado pintar_tipo2(Lienzo *l, const SombraDef *def, Matriz inv,
+static AEstado pintar_tipo2(LienzoSombra *l, const SombraDef *def, Matriz inv,
                             FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
     if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
     double px0 = def->coords[0], py0 = def->coords[1];
@@ -551,7 +551,7 @@ static int raiz_radial(double A, double B, double C, double r0, double dr, doubl
     return 0;
 }
 
-static AEstado pintar_tipo3(Lienzo *l, const SombraDef *def, Matriz inv,
+static AEstado pintar_tipo3(LienzoSombra *l, const SombraDef *def, Matriz inv,
                             FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
     if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
     double x0 = def->coords[0], y0 = def->coords[1], r0 = def->coords[2];
@@ -816,7 +816,7 @@ static int tipo_valido(int t) {
     return t >= (int)SOMBRA_FUNCION && t <= (int)SOMBRA_PARCHE_TENSOR;
 }
 
-static AEstado pintar_def(Lienzo *l, const SombraDef *def, Matriz m, Rect clip,
+static AEstado pintar_def(LienzoSombra *l, const SombraDef *def, Matriz m, Rect clip,
                           FuncEval fn, void *fnctx) {
     if (!def || !lienzo_valido(l) || !tipo_valido((int)def->tipo)) return A_ERR_FORMATO;
     int ix0, iy0, ix1, iy1;
@@ -855,7 +855,7 @@ Sombra *sombra_preparar(const SombraDef *def) {
     return s;
 }
 
-AEstado sombra_pintar(Lienzo *l, const Sombra *s, Matriz m, Rect clip,
+AEstado sombra_pintar(LienzoSombra *l, const Sombra *s, Matriz m, Rect clip,
                       FuncEval fn, void *fnctx) {
     if (!s) return A_ERR_FORMATO;
     return pintar_def(l, &s->def, m, clip, fn, fnctx);
@@ -865,7 +865,7 @@ void sombra_destruir(Sombra *s) {
     free(s);
 }
 
-AEstado sombra_dibujar(Lienzo *l, const SombraDef *def, Matriz m, Rect clip,
+AEstado sombra_dibujar(LienzoSombra *l, const SombraDef *def, Matriz m, Rect clip,
                        FuncEval fn, void *fnctx) {
     if (!def) return A_ERR_FORMATO;
     return pintar_def(l, def, m, clip, fn, fnctx);

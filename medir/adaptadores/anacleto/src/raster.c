@@ -91,12 +91,6 @@ static inline int64_t limita_x(int64_t x) {
 
 // ------------------------------------------------------------------ lienzo
 
-struct Lienzo {
-    int ancho, alto, paso;
-    LienzoFormato formato;
-    void *datos;
-};
-
 static Lienzo *lienzo_crea(int ancho, int alto, int paso, LienzoFormato formato) {
     if (ancho <= 0 || alto <= 0) return NULL;
     int bytes = formato == LIENZO_U8 ? 4 : 16;
@@ -154,6 +148,21 @@ uint8_t *lienzo_datos(Lienzo *l) { return l ? (uint8_t *)l->datos : NULL; }
 const uint8_t *lienzo_datos_const(const Lienzo *l) { return l ? (const uint8_t *)l->datos : NULL; }
 float *lienzo_datos_float(Lienzo *l) { return l ? (float *)l->datos : NULL; }
 
+void lienzo_limpiar_zona(Lienzo *l, Rect r) {
+    if (!l || !l->datos || rect_vacio_p(r)) return;
+    int x0 = (int)floor(r.x0), y0 = (int)floor(r.y0);
+    int x1 = (int)ceil(r.x1), y1 = (int)ceil(r.y1);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > l->ancho) x1 = l->ancho;
+    if (y1 > l->alto) y1 = l->alto;
+    if (x0 >= x1 || y0 >= y1) return;
+    size_t bytes = l->formato == LIENZO_U8 ? 4 : 16;
+    for (int y = y0; y < y1; y++)
+        memset((uint8_t *)l->datos + (size_t)y * (size_t)l->paso + (size_t)x0 * bytes, 0,
+               (size_t)(x1 - x0) * bytes);
+}
+
 void lienzo_a_rgb(const Lienzo *l, uint8_t *destino) {
     if (!l || !destino) return;
     for (int y = 0; y < l->alto; y++) {
@@ -198,6 +207,8 @@ struct Pintor {
     Matriz m;
     Rect clip;
     int hay_clip;
+    struct { Rect r; int hay; } *pila_clip;
+    int n_clip, cap_clip;
     const uint8_t *mascara;
     int paso_mascara;
     Color relleno, trazo;
@@ -1426,6 +1437,7 @@ Pintor *pintor_nuevo(Lienzo *l) {
 void pintor_libre(Pintor *p) {
     if (!p) return;
     free(p->guion);
+    free(p->pila_clip);
     free(p);
 }
 
@@ -1446,6 +1458,27 @@ void pintor_clip_rect(Pintor *p, Rect r) {
 
 void pintor_clip_reiniciar(Pintor *p) {
     if (p) p->hay_clip = 0;
+}
+
+void pintor_clip_guardar(Pintor *p) {
+    if (!p) return;
+    if (p->n_clip == p->cap_clip) {
+        int cap = p->cap_clip ? p->cap_clip * 2 : 16;
+        void *q = a_realloc(p->pila_clip, (size_t)cap * sizeof *p->pila_clip);
+        if (!q) return;  // sin memoria: se pierde el guardado, no la corrección del dibujo actual
+        p->pila_clip = q;
+        p->cap_clip = cap;
+    }
+    p->pila_clip[p->n_clip].r = p->clip;
+    p->pila_clip[p->n_clip].hay = p->hay_clip;
+    p->n_clip++;
+}
+
+void pintor_clip_restaurar(Pintor *p) {
+    if (!p || p->n_clip <= 0) return;
+    p->n_clip--;
+    p->clip = p->pila_clip[p->n_clip].r;
+    p->hay_clip = p->pila_clip[p->n_clip].hay;
 }
 
 void pintor_clip_mascara(Pintor *p, const uint8_t *mascara, int paso) {

@@ -435,7 +435,9 @@ static void bloque_ac_primera(BitLector *b, const TablaHuff *ac, int16_t *bloque
                 k += 16;
                 continue;
             }
-            *eobrun = (1 << r) + (r ? (int)bit_lee(b, r) : 0);
+            // EOBn: el valor leído cuenta también el bloque actual; el resto
+            // de la tirada se descuenta al empezar cada uno de los siguientes.
+            *eobrun = (1 << r) + (r ? (int)bit_lee(b, r) : 0) - 1;
             break;
         }
         k += r;
@@ -469,7 +471,8 @@ static void bloque_ac_refina(BitLector *b, const TablaHuff *ac, int16_t *bloque,
 
         if (s == 0) {
             if (r < 15) {
-                *eobrun = (1 << r) + (r ? (int)bit_lee(b, r) : 0);
+                // Igual que en la primera pasada: el bloque actual ya cuenta.
+                *eobrun = (1 << r) + (r ? (int)bit_lee(b, r) : 0) - 1;
                 for (; k <= se; k++) {
                     int16_t *c = &bloque[zigzag[k]];
                     if (*c != 0 && bit_lee(b, 1) && (*c & p1) == 0)
@@ -535,8 +538,13 @@ static void decodifica_escaneo(Jpeg *j, const Escaneo *e) {
     b.marcador = 0;
 
     if (ns == 1) {
-        mx_total = j->comp[e->comps[0]].bloques_x;
-        my_total = j->comp[e->comps[0]].bloques_y;
+        // En un escaneo no intercalado el MCU es un bloque y la rejilla es la
+        // del componente, ceil(X_i/8) x ceil(Y_i/8), que puede ser menor que
+        // la acolchada de los escaneos intercalados si la imagen no es
+        // múltiplo del MCU. El índice usa el paso de la rejilla acolchada.
+        const Componente *co = &j->comp[e->comps[0]];
+        mx_total = (co->ancho_muestras + 7) / 8;
+        my_total = (co->alto_muestras + 7) / 8;
     } else {
         mx_total = j->mcu_x;
         my_total = j->mcu_y;

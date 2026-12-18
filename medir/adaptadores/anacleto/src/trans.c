@@ -415,12 +415,12 @@ static void procesa_fila_8(uint8_t *d, const uint8_t *s, int ancho, unsigned k,
 
 // ------------------------------------------------------------------ lienzos
 
-int lienzo_valido(const Lienzo *l) {
+int lienzo_valido(const LienzoTrans *l) {
     return l != NULL && l->datos != NULL && l->ancho > 0 && l->alto > 0 &&
            l->zancada >= (ptrdiff_t)l->ancho * 4;
 }
 
-int lienzo_inicia(Lienzo *l, int ancho, int alto) {
+int lienzo_inicia(LienzoTrans *l, int ancho, int alto) {
     if (l == NULL) return 0;
     memset(l, 0, sizeof *l);
     if (ancho <= 0 || alto <= 0) return 0;
@@ -435,13 +435,13 @@ int lienzo_inicia(Lienzo *l, int ancho, int alto) {
     return 1;
 }
 
-void lienzo_libera(Lienzo *l) {
+void lienzo_libera(LienzoTrans *l) {
     if (l == NULL) return;
     free(l->datos);
     memset(l, 0, sizeof *l);
 }
 
-void lienzo_limpia(Lienzo *l) {
+void lienzo_limpia(LienzoTrans *l) {
     if (!lienzo_valido(l)) return;
     memset(l->datos, 0, (size_t)l->zancada * (size_t)l->alto);
 }
@@ -479,7 +479,7 @@ void lienzof_limpia(LienzoF *l) {
     memset(l->datos, 0, (size_t)l->zancada * (size_t)l->alto * sizeof(float));
 }
 
-void lienzo_a_f(const Lienzo *origen, LienzoF *destino) {
+void lienzo_a_f(const LienzoTrans *origen, LienzoF *destino) {
     if (!lienzo_valido(origen) || !lienzof_valido(destino)) return;
     int ancho = origen->ancho < destino->ancho ? origen->ancho : destino->ancho;
     int alto = origen->alto < destino->alto ? origen->alto : destino->alto;
@@ -492,7 +492,7 @@ void lienzo_a_f(const Lienzo *origen, LienzoF *destino) {
     }
 }
 
-void lienzof_a_8(const LienzoF *origen, Lienzo *destino) {
+void lienzof_a_8(const LienzoF *origen, LienzoTrans *destino) {
     if (!lienzof_valido(origen) || !lienzo_valido(destino)) return;
     int ancho = origen->ancho < destino->ancho ? origen->ancho : destino->ancho;
     int alto = origen->alto < destino->alto ? origen->alto : destino->alto;
@@ -517,7 +517,7 @@ uint8_t trans_luminancia(uint8_t r, uint8_t g, uint8_t b) {
                       127u) / 255u);
 }
 
-void trans_opacidad(Lienzo *l, float alfa) {
+void trans_opacidad(LienzoTrans *l, float alfa) {
     if (!lienzo_valido(l)) return;
     if (alfa >= 1.f) return;
     if (!(alfa > 0.f)) {
@@ -537,7 +537,7 @@ void trans_opacidad(Lienzo *l, float alfa) {
     }
 }
 
-void trans_mascara_suave(Lienzo *l, const MascaraSuave *m) {
+void trans_mascara_suave(LienzoTrans *l, const MascaraSuave *m) {
     if (!lienzo_valido(l)) return;
     if (m == NULL || m->datos == NULL) return;
     int ancho = l->ancho < m->ancho ? l->ancho : m->ancho;
@@ -590,7 +590,7 @@ static void tramo_mascara(const MascaraSuave *m, ptrdiff_t mx, ptrdiff_t my, int
 
 // ------------------------------------------------------------------ composición 8 bits
 
-void trans_mezcla(Lienzo *destino, const Lienzo *fuente, int x, int y,
+void trans_mezcla(LienzoTrans *destino, const LienzoTrans *fuente, int x, int y,
                   ModoFusion modo, float alfa, const MascaraSuave *mascara) {
     if (!lienzo_valido(destino) || !lienzo_valido(fuente)) return;
     if ((unsigned)modo >= (unsigned)TRANS_MODO_N) modo = TRANS_NORMAL;
@@ -747,7 +747,7 @@ void trans_pon_mascara(EntrePaso *paso, const MascaraSuave *mascara) {
     if (paso != NULL) paso->mascara = mascara;
 }
 
-void trans_componer(Lienzo *destino, const EntrePaso *paso, int x, int y) {
+void trans_componer(LienzoTrans *destino, const EntrePaso *paso, int x, int y) {
     if (paso == NULL) return;
     trans_mezcla(destino, &paso->lienzo, x, y, paso->modo, paso->alfa, paso->mascara);
 }
@@ -761,7 +761,7 @@ void trans_componer_f(LienzoF *destino, const EntrePaso *paso, int x, int y) {
     lienzof_libera(&tmp);
 }
 
-void trans_cerrar(Lienzo *destino, EntrePaso *paso, int x, int y) {
+void trans_cerrar(LienzoTrans *destino, EntrePaso *paso, int x, int y) {
     if (paso == NULL) return;
     trans_componer(destino, paso, x, y);
     trans_libre(paso);

@@ -33,7 +33,12 @@ typedef enum {
     LIENZO_F32,  // RGBA en coma flotante, alfa premultiplicado (grupos de transparencia)
 } LienzoFormato;
 
-typedef struct Lienzo Lienzo;
+// Lienzo de dibujo: píxeles RGBA premultiplicados con paso de fila.
+typedef struct Lienzo {
+    int ancho, alto, paso;
+    LienzoFormato formato;
+    void *datos;
+} Lienzo;
 
 Lienzo *lienzo_nuevo(int ancho, int alto);
 Lienzo *lienzo_nuevo_paso(int ancho, int alto, int paso);
@@ -50,6 +55,8 @@ const uint8_t *lienzo_datos_const(const Lienzo *l);
 float *lienzo_datos_float(Lienzo *l);
 // Compone el lienzo sobre blanco y escribe RGB de 8 bits (ancho*alto*3).
 void lienzo_a_rgb(const Lienzo *l, uint8_t *destino);
+// Pone a cero (transparente) la zona indicada, en píxeles y recortada al lienzo.
+void lienzo_limpiar_zona(Lienzo *l, Rect r);
 
 // ------------------------------------------------------------------ rutas
 
@@ -96,6 +103,9 @@ Matriz pintor_matriz_actual(const Pintor *p);
 // Recorte en píxeles de dispositivo; cada llamada interseca con la anterior.
 void pintor_clip_rect(Pintor *p, Rect r);
 void pintor_clip_reiniciar(Pintor *p);
+// Pila del recorte: guarda el actual y lo restaura (q/Q del contenido).
+void pintor_clip_guardar(Pintor *p);
+void pintor_clip_restaurar(Pintor *p);
 // Máscara de recorte de 8 bits (un byte por píxel, paso de fila en bytes).
 // Se multiplica por la cobertura; NULL la quita.
 void pintor_clip_mascara(Pintor *p, const uint8_t *mascara, int paso);

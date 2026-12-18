@@ -209,11 +209,32 @@ static const uint8_t DIST_EXTRA[30] = {
     6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
 };
 
-static void esc_match(Escritor *e, unsigned largo, unsigned dist) {
+// Cabecera de un bloque dinámico con tablas fijas: 286 símbolos de 9 bits
+// (literales, longitudes y fin de bloque) y 30 distancias de 5 bits. La tabla
+// de longitudes usa solo dos símbolos, {5:1, 9:1}, y es completa.
+static void esc_dinamico_inicio(Escritor *e) {
+    static const uint8_t triples[10] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1};  // 9→1, 5→1
+    int i;
+    esc_bits(e, 0, 1);   // BFINAL
+    esc_bits(e, 2, 2);   // BTYPE = 10
+    esc_bits(e, 29, 5);  // HLIT = 286 - 257
+    esc_bits(e, 29, 5);  // HDIST = 30 - 1
+    esc_bits(e, 6, 4);   // HCLEN = 10 - 4
+    for (i = 0; i < 10; i++) esc_bits(e, triples[i], 3);
+    for (i = 0; i < 286; i++) esc_huff(e, 1, 1);  // longitud 9
+    for (i = 0; i < 30; i++) esc_huff(e, 0, 1);   // longitud 5
+}
+
+// Símbolo con la tabla dinámica anterior: literal o longitud, 9 bits.
+static void esc_literal_din(Escritor *e, unsigned s) {
+    esc_huff(e, s, 9);
+}
+
+static void esc_match_din(Escritor *e, unsigned largo, unsigned dist) {
     int i;
     for (i = 28; i >= 0; i--)
         if ((unsigned)LARGO_BASE[i] <= largo) break;
-    esc_literal_fijo(e, 257 + (unsigned)i);
+    esc_literal_din(e, 257 + (unsigned)i);
     if (LARGO_EXTRA[i]) esc_bits(e, largo - LARGO_BASE[i], LARGO_EXTRA[i]);
     for (i = 29; i >= 0; i--)
         if ((unsigned)DIST_BASE[i] <= dist) break;
@@ -226,7 +247,7 @@ static uint32_t hash3(const uint8_t *p) {
     return (v * 2654435761u) >> 16;
 }
 
-// Comprime 'src' con bloques fijos (copias LZ77 por hash de 3 bytes) y un
+// Comprime 'src' con bloques dinámicos (copias LZ77 por hash de 3 bytes) y un
 // bloque almacenado cada 32 KB: así el stream grande tiene fronteras fuertes
 // y copias que cruzan los tramos.
 static size_t comprimir_prueba(const uint8_t *src, size_t n, uint8_t *dst, size_t cap) {
@@ -252,8 +273,7 @@ static size_t comprimir_prueba(const uint8_t *src, size_t n, uint8_t *dst, size_
         {
             size_t fin = i + 32768;
             if (fin > n) fin = n;
-            esc_bits(&e, 0, 1);
-            esc_bits(&e, 1, 2);
+            esc_dinamico_inicio(&e);
             while (i < fin) {
                 size_t mejor = 0;
                 unsigned mejor_dist = 0;
@@ -264,25 +284,25 @@ static size_t comprimir_prueba(const uint8_t *src, size_t n, uint8_t *dst, size_
                         size_t max = n - i < 258 ? n - i : 258;
                         size_t k = 0;
                         while (k < max && src[(size_t)cand + k] == src[i + k]) k++;
-                        if (k >= 3) {
+                        if (k >= (size_t)3) {
                             mejor = k;
                             mejor_dist = (unsigned)(i - (size_t)cand);
                         }
                     }
                     cabeza[h] = (int32_t)i;
                 }
-                if (mejor >= 3) {
+                if (mejor >= (size_t)3) {
                     size_t k;
-                    esc_match(&e, (unsigned)mejor, mejor_dist);
+                    esc_match_din(&e, (unsigned)mejor, mejor_dist);
                     for (k = 1; k < mejor && i + k + 3 <= n; k++)
                         cabeza[hash3(src + i + k)] = (int32_t)(i + k);
                     i += mejor;
                 } else {
-                    esc_literal_fijo(&e, src[i]);
+                    esc_literal_din(&e, src[i]);
                     i++;
                 }
             }
-            esc_literal_fijo(&e, 256);
+            esc_literal_din(&e, 256);
         }
     }
     // Bloque final vacío.
@@ -299,7 +319,7 @@ static size_t comprimir_almacenado(const uint8_t *src, size_t n, uint8_t *dst, s
     size_t i = 0, o = 0;
     while (i < n) {
         size_t m = n - i > 65535 ? 65535 : n - i;
-        int final = i + m == n;
+        int final = (i + m == n);
         if (o + 5 + m > cap) return 0;
         dst[o++] = final ? 1 : 0;
         dst[o++] = (uint8_t)m;

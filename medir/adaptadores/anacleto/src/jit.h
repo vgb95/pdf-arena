@@ -32,6 +32,9 @@ int jit_disponible(void);
 // misma convención de resultado que jit_eval.
 int jit_interpretar(const uint8_t *codigo, size_t n, const double *entrada, int nin,
                     double *salida, int nout);
+
+// Solo para las pruebas: número de tramos repetidos que se compilaron como bucle.
+int jit_bucles(const JitFunc *f);
 #endif
 
 #endif  // ANACLETO_JIT_H

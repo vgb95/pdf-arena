@@ -166,7 +166,7 @@ static void escribe_cabecera(Buf *b, const Caso *c) {
     for (i = 0; i < 64; i++) pone_byte(b, 1);
 
     pone_byte(b, 0xFF);
-    pone_byte(b, 0xC0);  // SOF0
+    pone_byte(b, c->progresivo ? 0xC2 : 0xC0);  // SOF2 progresivo / SOF0 línea base
     pone_be16(b, 8 + 3 * c->ncomp);
     pone_byte(b, 8);
     pone_be16(b, c->alto);
@@ -345,9 +345,13 @@ static uint8_t pixel(const Salida *s, int x, int y, int canal) {
 
 static void ycbcr_a_rgb(int y, int cb, int cr, int *r, int *g, int *b) {
     double dcb = cb - 128, dcr = cr - 128;
-    *r = (int)(y + 1.402 * dcr + 0.5);
-    *g = (int)(y - 0.344136 * dcb - 0.714136 * dcr + 0.5);
-    *b = (int)(y + 1.772 * dcb + 0.5);
+    int rr = (int)(y + 1.402 * dcr + 0.5);
+    int gg = (int)(y - 0.344136 * dcb - 0.714136 * dcr + 0.5);
+    int bb = (int)(y + 1.772 * dcb + 0.5);
+    // La conversión real acota a 8 bits; el esperado debe hacer lo mismo.
+    *r = rr < 0 ? 0 : (rr > 255 ? 255 : rr);
+    *g = gg < 0 ? 0 : (gg > 255 ? 255 : gg);
+    *b = bb < 0 ? 0 : (bb > 255 ? 255 : bb);
 }
 
 static int mul255(int a, int b) {

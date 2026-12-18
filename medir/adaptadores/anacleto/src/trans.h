@@ -28,18 +28,13 @@
 
 // ------------------------------------------------------------------ lienzos
 
-// Lienzo de 8 bits premultiplicado, RGBA en ese orden (el alfa en el cuarto
-// byte). Es el formato que rellenará el rasterizador.
-//
-// Provisional mientras no exista raster.h: se declara aquí lo mínimo y se
-// borrará cuando raster.h defina el lienzo definitivo.
-#ifndef ANACLETO_RASTER_H
+// LienzoTrans de 8 bits premultiplicado, RGBA en ese orden (el alfa en el cuarto
+// byte). Es la vista local del lienzo del rasterizador que este módulo compone.
 typedef struct {
     int ancho, alto;
     ptrdiff_t zancada;  // bytes por fila; al menos ancho*4
     uint8_t *datos;
-} Lienzo;
-#endif
+} LienzoTrans;
 
 // El mismo lienzo en coma flotante 0..1, premultiplicado, para acumular
 // composiciones sin perder precisión.
@@ -93,7 +88,7 @@ typedef struct {
 // cerrarlo, y la máscara suave opcional.
 typedef struct EntrePaso EntrePaso;
 struct EntrePaso {
-    Lienzo lienzo;
+    LienzoTrans lienzo;
     ModoFusion modo;
     float alfa;
     const MascaraSuave *mascara;
@@ -106,17 +101,17 @@ struct EntrePaso {
 // Inicia un lienzo transparente de ancho x alto (zancada = ancho*4). Devuelve 0
 // si no hay memoria o las medidas no valen. Se llama sobre un lienzo vacío o
 // ya liberado: no libera el anterior.
-int lienzo_inicia(Lienzo *l, int ancho, int alto);
+int lienzo_inicia(LienzoTrans *l, int ancho, int alto);
 
 // Libera el lienzo y lo deja a cero.
-void lienzo_libera(Lienzo *l);
+void lienzo_libera(LienzoTrans *l);
 
 // Deja todo el lienzo transparente.
-void lienzo_limpia(Lienzo *l);
+void lienzo_limpia(LienzoTrans *l);
 
 // 1 si el lienzo se puede recorrer: datos no nulos, medidas positivas y
 // zancada suficiente.
-int lienzo_valido(const Lienzo *l);
+int lienzo_valido(const LienzoTrans *l);
 
 int lienzof_inicia(LienzoF *l, int ancho, int alto);
 void lienzof_libera(LienzoF *l);
@@ -125,8 +120,8 @@ int lienzof_valido(const LienzoF *l);
 
 // Convierte la zona común de origen a destino: 8 bits -> float, o float -> 8
 // bits redondeando y recortando a 0..255.
-void lienzo_a_f(const Lienzo *origen, LienzoF *destino);
-void lienzof_a_8(const LienzoF *origen, Lienzo *destino);
+void lienzo_a_f(const LienzoTrans *origen, LienzoF *destino);
+void lienzof_a_8(const LienzoF *origen, LienzoTrans *destino);
 
 // ------------------------------------------------------------------ modos
 
@@ -157,19 +152,19 @@ uint8_t trans_luminancia(uint8_t r, uint8_t g, uint8_t b);
 
 // Multiplica el lienzo por `alfa` (0..1): lo que hacen /ca o /CA sobre lo ya
 // dibujado. Con alfa <= 0 lo deja transparente.
-void trans_opacidad(Lienzo *l, float alfa);
+void trans_opacidad(LienzoTrans *l, float alfa);
 
 // Aplica una máscara suave de luminancia al lienzo, alineada con su origen:
 // cada píxel se multiplica por el gris de la máscara y lo que queda fuera de
 // ella se hace transparente.
-void trans_mascara_suave(Lienzo *l, const MascaraSuave *mascara);
+void trans_mascara_suave(LienzoTrans *l, const MascaraSuave *mascara);
 
 // ------------------------------------------------------------------ composición
 
 // Funde `fuente` sobre `destino` (los dos premultiplicados) con el modo, la
 // opacidad de la fuente (0..1) y la máscara suave opcional. La fuente se coloca
 // con su esquina superior izquierda en (x, y), recortada al destino.
-void trans_mezcla(Lienzo *destino, const Lienzo *fuente, int x, int y,
+void trans_mezcla(LienzoTrans *destino, const LienzoTrans *fuente, int x, int y,
                   ModoFusion modo, float alfa, const MascaraSuave *mascara);
 
 // Lo mismo con lienzos en coma flotante.
@@ -188,14 +183,14 @@ EntrePaso *trans_nuevo(int ancho, int alto, ModoFusion modo, float alfa);
 void trans_pon_mascara(EntrePaso *paso, const MascaraSuave *mascara);
 
 // Compone el grupo sobre `destino` en (x, y), sin liberarlo.
-void trans_componer(Lienzo *destino, const EntrePaso *paso, int x, int y);
+void trans_componer(LienzoTrans *destino, const EntrePaso *paso, int x, int y);
 
 // Lo mismo con un destino en coma flotante, a través de un lienzo temporal en
 // coma flotante.
 void trans_componer_f(LienzoF *destino, const EntrePaso *paso, int x, int y);
 
 // Compone y libera el grupo.
-void trans_cerrar(Lienzo *destino, EntrePaso *paso, int x, int y);
+void trans_cerrar(LienzoTrans *destino, EntrePaso *paso, int x, int y);
 
 // Libera el grupo y su lienzo.
 void trans_libre(EntrePaso *paso);

@@ -13,17 +13,12 @@
 #include "anacleto.h"
 
 // ------------------------------------------------------------------ lienzo
-// raster.h aún no existe (lo escribe otro módulo en paralelo). Mientras tanto
-// aquí se declara lo mínimo que el sombreado necesita del lienzo de destino,
-// protegido por un guardia para que no choque si el coordinador lo enlaza.
-// Cuando raster.h exista, se incluye desde aquí y se borra este bloque.
-#ifndef ANACLETO_RASTER_H
+// Vista mínima del lienzo que el sombreado necesita: tamaño, canales y datos.
 typedef struct {
     int ancho, alto;        // tamaño en píxeles
     int canales;            // 1 = gris, 3 = RGB, 4 = RGBA
     unsigned char *datos;   // ancho*alto*canales, sRGB de 8 bits, fila a fila
-} Lienzo;
-#endif
+} LienzoSombra;
 
 // ------------------------------------------------------------------ funciones
 
@@ -92,12 +87,12 @@ typedef struct Sombra Sombra;
 //   clip  recorte en píxeles del lienzo, semirrectángulo [x0, x1) x [y0, y1).
 //   fn    evaluador de la función de color; obligatorio en los tipos 1, 2 y 3,
 //         ignorado en las mallas (el color va en los vértices).
-AEstado sombra_dibujar(Lienzo *l, const SombraDef *def, Matriz m, Rect clip,
+AEstado sombra_dibujar(LienzoSombra *l, const SombraDef *def, Matriz m, Rect clip,
                        FuncEval fn, void *fnctx);
 
 // Las mismas piezas por separado, para reutilizar un sombreado preparado.
 Sombra *sombra_preparar(const SombraDef *def);
-AEstado sombra_pintar(Lienzo *l, const Sombra *s, Matriz m, Rect clip,
+AEstado sombra_pintar(LienzoSombra *l, const Sombra *s, Matriz m, Rect clip,
                       FuncEval fn, void *fnctx);
 void sombra_destruir(Sombra *s);
 

@@ -17,6 +17,7 @@
 // jit_compilar() devuelve NULL y el llamador usa el intérprete.
 
 #include "jit.h"
+#include "anacleto.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -56,6 +57,17 @@
 #define JIT_MAX_ITEMS 4000000     // nodos del árbol (el oráculo ronda el millón)
 #define JIT_MAX_ANIDAMIENTO 64    // llaves anidadas
 #define JIT_MAX_CODIGO (64u << 20)  // bytes de código generado
+
+// Firma del código nativo: recibe la pila de valores y su profundidad inicial
+// (en elementos) y devuelve la profundidad final, o -1 si la pila falla.
+typedef int64_t (*FnNativa)(double *pila, int64_t prof);
+
+struct JitFunc {
+    FnNativa fn;
+    void *memoria;  // región ejecutable
+    size_t tam;
+    int bucles;     // tramos repetidos compilados como bucle (solo informativo)
+};
 
 #if defined(JIT_NATIVO)
 // ------------------------------------------------------------------ emisión
@@ -105,14 +117,18 @@ static void codigo32(Codigo *c, uint32_t v) {
     for (int i = 0; i < 4; i++) codigo8(c, (uint8_t)(v >> (8 * i)));
 }
 
+#if defined(JIT_X86_64)
 static void codigo64(Codigo *c, uint64_t v) {
     for (int i = 0; i < 8; i++) codigo8(c, (uint8_t)(v >> (8 * i)));
 }
+#endif
 
+#if defined(JIT_ARM64)
 static void codigo_leer32(Codigo *c, size_t pos, uint32_t *v) {
     *v = (uint32_t)c->datos[pos] | ((uint32_t)c->datos[pos + 1] << 8) |
          ((uint32_t)c->datos[pos + 2] << 16) | ((uint32_t)c->datos[pos + 3] << 24);
 }
+#endif
 
 static void codigo_escribir32(Codigo *c, size_t pos, uint32_t v) {
     for (int i = 0; i < 4; i++) c->datos[pos + i] = (uint8_t)(v >> (8 * i));
@@ -348,7 +364,7 @@ static int op_por_nombre(const char *nombre) {
 }
 
 static int bloque_anade(Analizador *a, Bloque *b, Item it) {
-    if (a->items >= JIT_MAX_ITEMS) {
+    if (a->items >= (size_t)JIT_MAX_ITEMS) {
         a->error = 1;
         return -1;
     }
@@ -492,8 +508,7 @@ static Bloque *analizar(const uint8_t *codigo, size_t n) {
         bloque_libre(raiz);
         return NULL;
     }
-    while (a.pos < a.n && es_espacio(a.datos[a.pos])) a.pos++;
-    if (a.pos != a.n) {
+    if (leer_token(&a).tipo != TK_FIN) {  // basura (o una llave suelta) al final
         bloque_libre(raiz);
         return NULL;
     }
@@ -649,7 +664,9 @@ static void sombra_sacar(Sombra *s) {
     if (s->d < s->minimo) s->minimo = s->d;
 }
 
-static int sombra_igual(const Sombra *a, const Sombra *b) {
+// Exige la misma profundidad (mismas ranuras) y deja como conocidos solo los
+// valores en los que las dos ramas coinciden.
+static int sombra_mezclar(Sombra *a, const Sombra *b) {
     if (a->d != b->d) return 0;
     int desde = a->d - JIT_SOMBRA_MAX;
     if (desde < 0) desde = 0;
@@ -657,8 +674,7 @@ static int sombra_igual(const Sombra *a, const Sombra *b) {
         double va = 0, vb = 0;
         int ka = sombra_leer(a, r, &va);
         int kb = sombra_leer(b, r, &vb);
-        if (ka != kb) return 0;
-        if (ka && memcmp(&va, &vb, sizeof va) != 0) return 0;
+        if (!ka || !kb || memcmp(&va, &vb, sizeof va) != 0) sombra_poner(a, r, 0, 0);
     }
     return 1;
 }
@@ -666,7 +682,7 @@ static int sombra_igual(const Sombra *a, const Sombra *b) {
 static int sombra_entero(const Sombra *s, int r, int64_t *v) {
     double x;
     if (!sombra_leer(s, r, &x)) return 0;
-    if (!(x >= (double)INT64_MIN && x <= (double)INT64_MAX)) return 0;
+    if (!(x >= -9.0e18 && x <= 9.0e18)) return 0;  // también descarta NaN
     if (x != floor(x)) return 0;
     *v = (int64_t)x;
     return 1;
@@ -675,12 +691,15 @@ static int sombra_entero(const Sombra *s, int r, int64_t *v) {
 static void sombra_copy(Sombra *s, int64_t n) {
     if (n <= 0) return;
     if (n > JIT_SOMBRA_MAX / 2) {
-        for (int64_t i = 0; i < n && i < JIT_SOMBRA_MAX; i++) sombra_empujar(s, 0, 0);
+        for (int64_t i = 0; i < n; i++) sombra_empujar(s, 0, 0);
         return;
     }
     int kk[JIT_SOMBRA_MAX];
     double vv[JIT_SOMBRA_MAX];
-    for (int i = 0; i < (int)n; i++) kk[i] = sombra_leer(s, s->d - (int)n + i, &vv[i]);
+    for (int i = 0; i < (int)n; i++) {
+        vv[i] = 0;
+        kk[i] = sombra_leer(s, s->d - (int)n + i, &vv[i]);
+    }
     for (int i = 0; i < (int)n; i++) sombra_empujar(s, kk[i], vv[i]);
 }
 
@@ -696,7 +715,10 @@ static void sombra_roll(Sombra *s, int64_t n, int64_t j) {
     if (cuantos <= 0) return;
     int kk[JIT_SOMBRA_MAX];
     double vv[JIT_SOMBRA_MAX];
-    for (int i = 0; i < cuantos; i++) kk[i] = sombra_leer(s, desde + i, &vv[i]);
+    for (int i = 0; i < cuantos; i++) {
+        vv[i] = 0;
+        kk[i] = sombra_leer(s, desde + i, &vv[i]);
+    }
     for (int r = desde; r < s->d; r++) sombra_poner(s, r, 0, 0);
     for (int i = 0; i < cuantos; i++) {
         int64_t destino = (int64_t)s->d - n + (int64_t)(((i + j) % n + n) % n);
@@ -730,7 +752,7 @@ static int sombra_op(const Item *it, Sombra *s) {
         sombra_empujar(s, 1, 0.0);
         return 1;
     case OP_DUP: {
-        double v;
+        double v = 0;
         int k = sombra_leer(s, s->d - 1, &v);
         sombra_empujar(s, k, v);
         return 1;
@@ -790,7 +812,7 @@ static int sombra_bloque(const Bloque *b, Sombra *s) {
             sombra_sacar(s);  // la condición
             Sombra rama = *s;
             if (!sombra_bloque(it->a, &rama)) return 0;
-            if (!sombra_igual(&rama, s)) return 0;
+            if (!sombra_mezclar(s, &rama)) return 0;
             break;
         }
         case IT_IFELSE: {
@@ -798,14 +820,21 @@ static int sombra_bloque(const Bloque *b, Sombra *s) {
             Sombra si = *s, no = *s;
             if (!sombra_bloque(it->a, &si)) return 0;
             if (!sombra_bloque(it->b, &no)) return 0;
-            if (!sombra_igual(&si, &no)) return 0;
+            if (!sombra_mezclar(&si, &no)) return 0;
             *s = si;
             break;
         }
         case IT_BUCLE: {
             Sombra antes = *s;
             if (!sombra_bloque(it->a, s)) return 0;
-            if (!sombra_igual(s, &antes)) {
+            if (s->d == antes.d) {
+                int maximo = s->maximo, minimo = s->minimo;
+                Sombra fin = *s;
+                *s = antes;
+                if (!sombra_mezclar(s, &fin)) return 0;
+                s->maximo = maximo;
+                s->minimo = minimo;
+            } else {
                 int64_t k = it->repeticiones;
                 int paso = s->d - antes.d;
                 int64_t pico = (int64_t)s->maximo + (paso > 0 ? (k - 1) * paso : 0);
@@ -1060,4 +1089,1114 @@ int jit_interpretar(const uint8_t *codigo, size_t n, const double *entrada, int 
 
 #endif  // JIT_INTERPRETE
 
-// [[CONTINUAR]]
+#if defined(JIT_NATIVO)
+
+// ------------------------------------------------------------------ generación común
+//
+// La misma lógica para las dos arquitecturas: el backend solo aporta las
+// instrucciones. Registros abstractos:
+//   F0, F1   caché de la pila (los dos valores de arriba)
+//   F2, F3   reservados para el backend
+//   F4..F6   temporales de las operaciones
+//   I_BASE   puntero al inicio de la pila de valores
+//   I_SP     profundidad de la parte volcada a memoria (en elementos)
+//   I_TMP    temporal entero
+//   I_TMP2   segundo temporal entero
+//   I_RET    valor de retorno
+//   I_ARG0, I_ARG1  argumentos de las llamadas a los ayudantes
+enum { F0 = 0, F1, F2, F3, F4, F5, F6 };
+enum { I_BASE = 0, I_SP, I_TMP, I_TMP2, I_RET, I_ARG0, I_ARG1 };
+enum { DIR_BASE = 0, DIR_INDICE };
+enum { F_ADD = 1, F_SUB, F_MUL, F_DIV, F_SQRT, F_NEG, F_ABS };
+enum { C_EQ = 1, C_NE, C_GT, C_GE, C_LT, C_LE };
+enum { CC_EQ = 1, CC_NE, CC_LT, CC_GE, CC_GT, CC_LE };
+
+static void ar_prologo(Codigo *c);
+static void ar_epilogo(Codigo *c);
+static void ar_retorno_prof(Codigo *c);
+static void ar_retorno_error(Codigo *c);
+static void ar_cargar_f(Codigo *c, int freg, int tipo, int base, int desp);
+static void ar_guardar_f(Codigo *c, int tipo, int base, int desp, int freg);
+static void ar_cargar_i(Codigo *c, int ireg, int base, int desp);
+static void ar_guardar_i(Codigo *c, int base, int desp, int ireg);
+static void ar_mover_f(Codigo *c, int dst, int src);
+static void ar_const_f(Codigo *c, int freg, double v);
+static void ar_mover_i(Codigo *c, int dst, int src);
+static void ar_const_i(Codigo *c, int ireg, int64_t v);
+static void ar_sumar_i(Codigo *c, int dst, int64_t k);
+static void ar_restar_i(Codigo *c, int dst, int64_t k);
+static void ar_cmp_i_imm(Codigo *c, int ireg, int64_t v);
+static void ar_op_f(Codigo *c, int op, int dst, int a, int b);
+static void ar_cmp_f(Codigo *c, int op, int dst, int a, int b);
+static void ar_llamar(Codigo *c, void *fn);
+static void ar_salto(Codigo *c, int etiqueta);
+static void ar_salto_cond(Codigo *c, int cond, int etiqueta);
+static void ar_salto_si_falso(Codigo *c, int freg, int etiqueta);
+static void ar_bucle_fin(Codigo *c, int desp, int etiqueta);
+
+static void *memoria_ejecutable(size_t tam);
+static void escribir_codigo(void *dst, const uint8_t *src, size_t n);
+
+typedef struct {
+    Codigo *c;
+    int cache;  // valores en F0/F1 sin volcar; siempre ≤ 2
+    int etiqueta_error;
+    int nivel_bucle;
+    int bucles;  // tramos repetidos compilados como bucle
+} Gen;
+
+static void gen_bloque(Gen *g, const Bloque *b);
+
+// Comprueba que la profundidad total (memoria + caché) no llega a JIT_PILA_MAX.
+static void gen_comprobar_espacio(Gen *g) {
+    ar_cmp_i_imm(g->c, I_SP, JIT_PILA_MAX - g->cache);
+    ar_salto_cond(g->c, CC_GE, g->etiqueta_error);
+}
+
+// Apila el valor de un temporal (F4..F6). Nunca se le pasa F0 ni F1.
+static void gen_apilar(Gen *g, int freg) {
+    Codigo *c = g->c;
+    gen_comprobar_espacio(g);
+    if (g->cache == 0) {
+        ar_mover_f(c, F0, freg);
+        g->cache = 1;
+    } else if (g->cache == 1) {
+        ar_mover_f(c, F1, F0);
+        ar_mover_f(c, F0, freg);
+        g->cache = 2;
+    } else {
+        ar_guardar_f(c, DIR_INDICE, I_BASE, 0, F0);
+        ar_sumar_i(c, I_SP, 1);
+        ar_mover_f(c, F0, F1);
+        ar_mover_f(c, F1, freg);
+    }
+}
+
+// Saca el valor de arriba y devuelve el registro que lo tiene (F0 o F1).
+static int gen_desapilar(Gen *g) {
+    Codigo *c = g->c;
+    if (g->cache > 0) return --g->cache;
+    ar_cmp_i_imm(c, I_SP, 0);
+    ar_salto_cond(c, CC_EQ, g->etiqueta_error);
+    ar_restar_i(c, I_SP, 1);
+    ar_cargar_f(c, F0, DIR_INDICE, I_BASE, 0);
+    return F0;
+}
+
+// Vuelca la caché a memoria: al terminar, la profundidad en I_SP es la total.
+static void gen_volcar(Gen *g) {
+    Codigo *c = g->c;
+    if (g->cache >= 1) ar_guardar_f(c, DIR_INDICE, I_BASE, 0, F0);
+    if (g->cache >= 2) ar_guardar_f(c, DIR_INDICE, I_BASE, 8, F1);
+    if (g->cache) ar_sumar_i(c, I_SP, g->cache);
+    g->cache = 0;
+}
+
+static void gen_binaria(Gen *g, int op) {
+    Codigo *c = g->c;
+    int der = gen_desapilar(g);
+    if (der != F5) ar_mover_f(c, F5, der);
+    int izq = gen_desapilar(g);
+    if (izq != F6) ar_mover_f(c, F6, izq);
+    ar_op_f(c, op, F4, F6, F5);
+    gen_apilar(g, F4);
+}
+
+static void gen_unaria(Gen *g, int op) {
+    Codigo *c = g->c;
+    int a = gen_desapilar(g);
+    if (a != F5) ar_mover_f(c, F5, a);
+    ar_op_f(c, op, F4, F5, F5);
+    gen_apilar(g, F4);
+}
+
+static void gen_comparar(Gen *g, int op) {
+    Codigo *c = g->c;
+    int der = gen_desapilar(g);
+    if (der != F5) ar_mover_f(c, F5, der);
+    int izq = gen_desapilar(g);
+    if (izq != F6) ar_mover_f(c, F6, izq);
+    ar_cmp_f(c, op, F4, F6, F5);
+    gen_apilar(g, F4);
+}
+
+// Llama a un ayudante C con nargs valores de la pila y deja el resultado encima.
+static void gen_ayudante(Gen *g, void *fn, int nargs) {
+    Codigo *c = g->c;
+    gen_volcar(g);
+    ar_cmp_i_imm(c, I_SP, nargs);
+    ar_salto_cond(c, CC_LT, g->etiqueta_error);
+    for (int i = 0; i < nargs; i++)
+        ar_cargar_f(c, i, DIR_INDICE, I_BASE, (i - nargs) * 8);
+    ar_llamar(c, fn);
+    ar_guardar_f(c, DIR_INDICE, I_BASE, -nargs * 8, F0);
+    ar_restar_i(c, I_SP, nargs - 1);
+}
+
+// Ayudante de copy/index/roll: recibe (pila, profundidad) y devuelve la nueva
+// profundidad o -1.
+static void gen_ayudante_pila(Gen *g, void *fn) {
+    Codigo *c = g->c;
+    gen_volcar(g);
+    ar_cmp_i_imm(c, I_SP, 1);
+    ar_salto_cond(c, CC_LT, g->etiqueta_error);
+    ar_mover_i(c, I_ARG0, I_BASE);
+    ar_mover_i(c, I_ARG1, I_SP);
+    ar_llamar(c, fn);
+    ar_cmp_i_imm(c, I_RET, 0);
+    ar_salto_cond(c, CC_LT, g->etiqueta_error);
+    ar_mover_i(c, I_SP, I_RET);
+}
+
+static void gen_if(Gen *g, const Bloque *rama) {
+    Codigo *c = g->c;
+    int t = gen_desapilar(g);
+    if (t != F4) ar_mover_f(c, F4, t);
+    gen_volcar(g);
+    int fin = etiqueta_nueva(c);
+    ar_salto_si_falso(c, F4, fin);
+    gen_bloque(g, rama);
+    gen_volcar(g);
+    etiqueta_marca(c, fin);
+}
+
+static void gen_ifelse(Gen *g, const Bloque *si, const Bloque *no) {
+    Codigo *c = g->c;
+    int t = gen_desapilar(g);
+    if (t != F4) ar_mover_f(c, F4, t);
+    gen_volcar(g);
+    int l_no = etiqueta_nueva(c);
+    int fin = etiqueta_nueva(c);
+    ar_salto_si_falso(c, F4, l_no);
+    gen_bloque(g, si);
+    gen_volcar(g);
+    ar_salto(c, fin);
+    etiqueta_marca(c, l_no);
+    gen_bloque(g, no);
+    gen_volcar(g);
+    etiqueta_marca(c, fin);
+}
+
+static void gen_bucle(Gen *g, const Item *it) {
+    Codigo *c = g->c;
+    if (g->nivel_bucle >= JIT_CONTADORES) {
+        c->error = 1;
+        return;
+    }
+    gen_volcar(g);
+    int nivel = g->nivel_bucle++;
+    g->bucles++;
+    int desp = (JIT_PILA_MAX + nivel) * 8;
+    ar_const_i(c, I_TMP, it->repeticiones);
+    ar_guardar_i(c, I_BASE, desp, I_TMP);
+    int ini = etiqueta_nueva(c);
+    etiqueta_marca(c, ini);
+    gen_bloque(g, it->a);
+    gen_volcar(g);
+    ar_bucle_fin(c, desp, ini);
+    g->nivel_bucle--;
+}
+
+static void gen_op(Gen *g, uint8_t op) {
+    Codigo *c = g->c;
+    switch (op) {
+    case OP_ADD: gen_binaria(g, F_ADD); break;
+    case OP_SUB: gen_binaria(g, F_SUB); break;
+    case OP_MUL: gen_binaria(g, F_MUL); break;
+    case OP_DIV: gen_binaria(g, F_DIV); break;
+    case OP_NEG: gen_unaria(g, F_NEG); break;
+    case OP_ABS: gen_unaria(g, F_ABS); break;
+    case OP_SQRT: gen_unaria(g, F_SQRT); break;
+    case OP_EQ: gen_comparar(g, C_EQ); break;
+    case OP_NE: gen_comparar(g, C_NE); break;
+    case OP_GT: gen_comparar(g, C_GT); break;
+    case OP_GE: gen_comparar(g, C_GE); break;
+    case OP_LT: gen_comparar(g, C_LT); break;
+    case OP_LE: gen_comparar(g, C_LE); break;
+    case OP_IDIV: gen_ayudante(g, (void *)ay_idiv, 2); break;
+    case OP_MOD: gen_ayudante(g, (void *)ay_mod, 2); break;
+    case OP_AND: gen_ayudante(g, (void *)ay_and, 2); break;
+    case OP_OR: gen_ayudante(g, (void *)ay_or, 2); break;
+    case OP_XOR: gen_ayudante(g, (void *)ay_xor, 2); break;
+    case OP_BITSHIFT: gen_ayudante(g, (void *)ay_bitshift, 2); break;
+    case OP_ATAN: gen_ayudante(g, (void *)ay_atan, 2); break;
+    case OP_EXP: gen_ayudante(g, (void *)ay_exp, 2); break;
+    case OP_NOT: gen_ayudante(g, (void *)ay_not, 1); break;
+    case OP_SIN: gen_ayudante(g, (void *)ay_seno, 1); break;
+    case OP_COS: gen_ayudante(g, (void *)ay_coseno, 1); break;
+    case OP_LN: gen_ayudante(g, (void *)ay_ln, 1); break;
+    case OP_LOG: gen_ayudante(g, (void *)ay_log, 1); break;
+    case OP_CEILING: gen_ayudante(g, (void *)ay_techo, 1); break;
+    case OP_FLOOR: gen_ayudante(g, (void *)ay_suelo, 1); break;
+    case OP_ROUND: gen_ayudante(g, (void *)ay_redondeo, 1); break;
+    case OP_TRUNCATE: gen_ayudante(g, (void *)ay_truncar, 1); break;
+    case OP_CVI: gen_ayudante(g, (void *)ay_truncar, 1); break;
+    case OP_CVR: break;  // todo es doble
+    case OP_TRUE:
+        ar_const_f(c, F4, 1.0);
+        gen_apilar(g, F4);
+        break;
+    case OP_FALSE:
+        ar_const_f(c, F4, 0.0);
+        gen_apilar(g, F4);
+        break;
+    case OP_DUP: {
+        int a = gen_desapilar(g);
+        if (a != F5) ar_mover_f(c, F5, a);
+        gen_apilar(g, F5);
+        gen_apilar(g, F5);
+        break;
+    }
+    case OP_EXCH: {
+        int a = gen_desapilar(g);
+        if (a != F5) ar_mover_f(c, F5, a);
+        int b = gen_desapilar(g);
+        if (b != F6) ar_mover_f(c, F6, b);
+        gen_apilar(g, F5);
+        gen_apilar(g, F6);
+        break;
+    }
+    case OP_POP:
+        (void)gen_desapilar(g);
+        break;
+    case OP_COPY: gen_ayudante_pila(g, (void *)ay_copy); break;
+    case OP_INDEX: gen_ayudante_pila(g, (void *)ay_index); break;
+    case OP_ROLL: gen_ayudante_pila(g, (void *)ay_roll); break;
+    default:
+        c->error = 1;
+        break;
+    }
+}
+
+static void gen_bloque(Gen *g, const Bloque *b) {
+    for (int i = 0; i < b->n && !g->c->error; i++) {
+        const Item *it = &b->items[i];
+        switch (it->tipo) {
+        case IT_NUM:
+            ar_const_f(g->c, F4, it->num);
+            gen_apilar(g, F4);
+            break;
+        case IT_OP:
+            gen_op(g, it->op);
+            break;
+        case IT_IF:
+            gen_if(g, it->a);
+            break;
+        case IT_IFELSE:
+            gen_ifelse(g, it->a, it->b);
+            break;
+        case IT_BUCLE:
+            gen_bucle(g, it);
+            break;
+        default:
+            g->c->error = 1;
+            break;
+        }
+    }
+}
+
+static JitFunc *generar_nativo(const Bloque *raiz) {
+    Codigo c;
+    memset(&c, 0, sizeof c);
+    Gen g;
+    memset(&g, 0, sizeof g);
+    g.c = &c;
+    g.etiqueta_error = etiqueta_nueva(&c);
+    ar_prologo(&c);
+    gen_bloque(&g, raiz);
+    gen_volcar(&g);
+    ar_retorno_prof(&c);
+    int fin = etiqueta_nueva(&c);
+    ar_salto(&c, fin);
+    etiqueta_marca(&c, g.etiqueta_error);
+    ar_retorno_error(&c);
+    etiqueta_marca(&c, fin);
+    ar_epilogo(&c);
+    parches_resolver(&c);
+    if (c.error || c.n == 0) {
+        codigo_libre(&c);
+        return NULL;
+    }
+    size_t tam = (c.n + 15) & ~(size_t)15;
+    void *mem = memoria_ejecutable(tam);
+    if (!mem) {
+        codigo_libre(&c);
+        return NULL;
+    }
+    escribir_codigo(mem, c.datos, c.n);
+    JitFunc *f = a_malloc(sizeof *f);
+    if (!f) {
+        munmap(mem, tam);
+        codigo_libre(&c);
+        return NULL;
+    }
+    f->fn = (FnNativa)mem;
+    f->memoria = mem;
+    f->tam = tam;
+    f->bucles = g.bucles;
+    codigo_libre(&c);
+    return f;
+}
+
+#endif  // JIT_NATIVO
+
+// ------------------------------------------------------------------ backend ARM64
+
+#if defined(JIT_ARM64)
+
+// Registros reales:
+//   d0, d1     caché de pila        d4..d6  temporales
+//   x19        pila                x20     profundidad (elementos)
+//   x21, x22   temporales          x16     rascador
+enum { X_BASE = 19, X_SP = 20, X_TMP = 21, X_TMP2 = 22, X_RASCADOR = 16 };
+
+static int arm_reg_i(int ireg) {
+    switch (ireg) {
+    case I_BASE: return X_BASE;
+    case I_SP: return X_SP;
+    case I_TMP: return X_TMP;
+    case I_TMP2: return X_TMP2;
+    case I_ARG0:
+    case I_RET: return 0;
+    case I_ARG1: return 1;
+    default: return 0;
+    }
+}
+
+static void arm(Codigo *c, uint32_t v) { codigo32(c, v); }
+
+// Prepara el registro de índice [x_sp + desp/8] y lo devuelve: x20 si no hay
+// desplazamiento, o x16 (desp en bytes; x20 cuenta elementos y la dirección se
+// escala por 8 al indexar).
+static int arm_indice(Codigo *c, int desp) {
+    if (desp == 0) return X_SP;
+    int el = desp / 8;
+    if (el > 0) arm(c, 0x91000000u | ((uint32_t)el << 10) | ((uint32_t)X_SP << 5) | X_RASCADOR);
+    else arm(c, 0xD1000000u | ((uint32_t)(-el) << 10) | ((uint32_t)X_SP << 5) | X_RASCADOR);
+    return X_RASCADOR;
+}
+
+static void ar_cargar_f(Codigo *c, int freg, int tipo, int base, int desp) {
+    if (tipo == DIR_BASE) {
+        int r = arm_reg_i(base);
+        arm(c, 0xFD400000u | (((uint32_t)(desp / 8) & 0xFFFu) << 10) | ((uint32_t)r << 5) | (uint32_t)freg);
+    } else {
+        int indice = arm_indice(c, desp);
+        arm(c, 0xFC600000u | ((uint32_t)indice << 16) | 0x7800u | ((uint32_t)X_BASE << 5) | (uint32_t)freg);
+    }
+}
+
+static void ar_guardar_f(Codigo *c, int tipo, int base, int desp, int freg) {
+    if (tipo == DIR_BASE) {
+        int r = arm_reg_i(base);
+        arm(c, 0xFD000000u | (((uint32_t)(desp / 8) & 0xFFFu) << 10) | ((uint32_t)r << 5) | (uint32_t)freg);
+    } else {
+        int indice = arm_indice(c, desp);
+        arm(c, 0xFC200000u | ((uint32_t)indice << 16) | 0x7800u | ((uint32_t)X_BASE << 5) | (uint32_t)freg);
+    }
+}
+
+static void ar_cargar_i(Codigo *c, int ireg, int base, int desp) {
+    int t = arm_reg_i(ireg), r = arm_reg_i(base);
+    arm(c, 0xF9400000u | (((uint32_t)(desp / 8) & 0xFFFu) << 10) | ((uint32_t)r << 5) | (uint32_t)t);
+}
+
+static void ar_guardar_i(Codigo *c, int base, int desp, int ireg) {
+    int t = arm_reg_i(ireg), r = arm_reg_i(base);
+    arm(c, 0xF9000000u | (((uint32_t)(desp / 8) & 0xFFFu) << 10) | ((uint32_t)r << 5) | (uint32_t)t);
+}
+
+static void ar_mover_f(Codigo *c, int dst, int src) {
+    if (dst == src) return;
+    arm(c, 0x1E604000u | ((uint32_t)src << 5) | (uint32_t)dst);  // fmov dd, dn
+}
+
+static void ar_mover_i(Codigo *c, int dst, int src) {
+    int d = arm_reg_i(dst), s = arm_reg_i(src);
+    if (d == s) return;
+    arm(c, 0xAA0003E0u | ((uint32_t)s << 16) | (uint32_t)d);  // orr xd, xzr, xs
+}
+
+// Carga un valor de 64 bits con movz/movk (los trozos nulos no hacen falta).
+static void arm_mov_ancho(Codigo *c, int xd, uint64_t v) {
+    arm(c, 0xD2800000u | ((uint32_t)(v & 0xFFFF) << 5) | (uint32_t)xd);
+    for (int hw = 1; hw < 4; hw++) {
+        uint32_t trozo = (uint32_t)((v >> (16 * hw)) & 0xFFFF);
+        if (trozo) arm(c, 0xF2800000u | ((uint32_t)hw << 21) | (trozo << 5) | (uint32_t)xd);
+    }
+}
+
+static void ar_const_i(Codigo *c, int ireg, int64_t v) { arm_mov_ancho(c, arm_reg_i(ireg), (uint64_t)v); }
+
+static void ar_const_f(Codigo *c, int freg, double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    arm_mov_ancho(c, X_RASCADOR, bits);
+    arm(c, 0x9E670000u | ((uint32_t)X_RASCADOR << 5) | (uint32_t)freg);  // fmov d, x16
+}
+
+static void ar_sumar_i(Codigo *c, int dst, int64_t k) {
+    int d = arm_reg_i(dst);
+    while (k > 0) {
+        uint32_t paso = k > 4095 ? 4095 : (uint32_t)k;
+        arm(c, 0x91000000u | (paso << 10) | ((uint32_t)d << 5) | (uint32_t)d);
+        k -= paso;
+    }
+    while (k < 0) {
+        uint32_t paso = -k > 4095 ? 4095 : (uint32_t)(-k);
+        arm(c, 0xD1000000u | (paso << 10) | ((uint32_t)d << 5) | (uint32_t)d);
+        k += paso;
+    }
+}
+
+static void ar_restar_i(Codigo *c, int dst, int64_t k) { ar_sumar_i(c, dst, -k); }
+
+static void ar_cmp_i_imm(Codigo *c, int ireg, int64_t v) {
+    int r = arm_reg_i(ireg);
+    if (v >= 0 && v <= 4095) {
+        arm(c, 0xF1000000u | ((uint32_t)v << 10) | ((uint32_t)r << 5) | 31);  // subs xzr, xr, #v
+    } else {
+        arm_mov_ancho(c, X_RASCADOR, (uint64_t)v);
+        arm(c, 0xEB00001Fu | ((uint32_t)X_RASCADOR << 16) | ((uint32_t)r << 5));  // subs xzr, xr, x16
+    }
+}
+
+static void ar_op_f(Codigo *c, int op, int dst, int a, int b) {
+    uint32_t base;
+    switch (op) {
+    case F_ADD: base = 0x1E602800u; break;
+    case F_SUB: base = 0x1E603800u; break;
+    case F_MUL: base = 0x1E600800u; break;
+    case F_DIV: base = 0x1E601800u; break;
+    case F_SQRT:
+        arm(c, 0x1E61C000u | ((uint32_t)a << 5) | (uint32_t)dst);
+        return;
+    case F_NEG:
+        arm(c, 0x1E614000u | ((uint32_t)a << 5) | (uint32_t)dst);
+        return;
+    case F_ABS:
+        arm(c, 0x1E60C000u | ((uint32_t)a << 5) | (uint32_t)dst);
+        return;
+    default:
+        return;
+    }
+    arm(c, base | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)dst);
+}
+
+static void arm_salto_bruto(Codigo *c, uint32_t instr, int tipo, int etiqueta) {
+    size_t pos = c->n;
+    arm(c, instr);
+    parche_anota(c, pos, tipo, etiqueta);
+}
+
+static void ar_cmp_f(Codigo *c, int op, int dst, int a, int b) {
+    arm(c, 0x1E602000u | ((uint32_t)b << 16) | ((uint32_t)a << 5));  // fcmp da, db
+    int cond;
+    switch (op) {
+    case C_EQ: cond = 0; break;   // EQ
+    case C_NE: cond = 1; break;   // NE
+    case C_GT: cond = 12; break;  // GT
+    case C_GE: cond = 10; break;  // GE
+    case C_LT: cond = 4; break;   // MI (en desordenado N=0: falso)
+    case C_LE: cond = 9; break;   // LS (en desordenado C=1, Z=0: falso)
+    default: cond = 0; break;
+    }
+    arm(c, 0x9A9F07E0u | ((uint32_t)(cond ^ 1) << 12) | (uint32_t)X_TMP2);  // cset x22, cond
+    arm(c, 0x9E620000u | ((uint32_t)X_TMP2 << 5) | (uint32_t)dst);          // scvtf dd, x22
+}
+
+static void ar_llamar(Codigo *c, void *fn) {
+    arm_mov_ancho(c, X_RASCADOR, (uint64_t)(uintptr_t)fn);
+    arm(c, 0xD63F0000u | ((uint32_t)X_RASCADOR << 5));  // blr x16
+}
+
+static void ar_salto(Codigo *c, int etiqueta) { arm_salto_bruto(c, 0x14000000u, PARCHE_ARM_B, etiqueta); }
+
+static void ar_salto_cond(Codigo *c, int cond, int etiqueta) {
+    int cc;
+    switch (cond) {
+    case CC_EQ: cc = 0; break;
+    case CC_NE: cc = 1; break;
+    case CC_LT: cc = 11; break;
+    case CC_GE: cc = 10; break;
+    case CC_GT: cc = 12; break;
+    case CC_LE: cc = 13; break;
+    default: cc = 0; break;
+    }
+    arm_salto_bruto(c, 0x54000000u | (uint32_t)cc, PARCHE_ARM_COND, etiqueta);
+}
+
+static void ar_salto_si_falso(Codigo *c, int freg, int etiqueta) {
+    arm(c, 0x1E602008u | ((uint32_t)freg << 5));  // fcmp dn, #0.0
+    arm_salto_bruto(c, 0x54000000u, PARCHE_ARM_COND, etiqueta);       // b.eq (cero)
+    arm_salto_bruto(c, 0x54000000u | 6u, PARCHE_ARM_COND, etiqueta);  // b.vs (NaN)
+}
+
+static void ar_bucle_fin(Codigo *c, int desp, int etiqueta) {
+    uint32_t inm = ((uint32_t)(desp / 8) & 0xFFFu) << 10;
+    arm(c, 0xF9400000u | inm | ((uint32_t)X_BASE << 5) | (uint32_t)X_TMP);   // ldr x21, [x19, #desp]
+    arm(c, 0xF1000000u | (1u << 10) | ((uint32_t)X_TMP << 5) | (uint32_t)X_TMP);  // subs x21, x21, #1
+    arm(c, 0xF9000000u | inm | ((uint32_t)X_BASE << 5) | (uint32_t)X_TMP);   // str x21, [x19, #desp]
+    arm_salto_bruto(c, 0xB5000000u | (uint32_t)X_TMP, PARCHE_ARM_CBNZ, etiqueta);  // cbnz x21
+}
+
+static void ar_prologo(Codigo *c) {
+    arm(c, 0xA9BD7BFDu);  // stp x29, x30, [sp, #-48]!
+    arm(c, 0x910003FDu);  // mov x29, sp
+    arm(c, 0xA90153F3u);  // stp x19, x20, [sp, #16]
+    arm(c, 0xA9025BF5u);  // stp x21, x22, [sp, #32]
+    arm(c, 0xAA0003F3u);  // mov x19, x0
+    arm(c, 0xAA0103F4u);  // mov x20, x1
+}
+
+static void ar_epilogo(Codigo *c) {
+    arm(c, 0xA94153F3u);  // ldp x19, x20, [sp, #16]
+    arm(c, 0xA9425BF5u);  // ldp x21, x22, [sp, #32]
+    arm(c, 0xA8C37BFDu);  // ldp x29, x30, [sp], #48
+    arm(c, 0xD65F03C0u);  // ret
+}
+
+static void ar_retorno_prof(Codigo *c) { arm(c, 0xAA1403E0u); }  // mov x0, x20
+
+static void ar_retorno_error(Codigo *c) { arm(c, 0x92800000u); }  // movn x0, #0 (-1)
+
+static void ar_parchear(Codigo *c, size_t pos, int tipo, int64_t desp) {
+    uint32_t w;
+    codigo_leer32(c, pos, &w);
+    switch (tipo) {
+    case PARCHE_ARM_B:
+        w |= ((uint32_t)(desp >> 2)) & 0x03FFFFFFu;
+        break;
+    case PARCHE_ARM_COND:
+    case PARCHE_ARM_CBNZ:
+        w |= (((uint32_t)(desp >> 2)) & 0x7FFFFu) << 5;
+        break;
+    default:
+        break;
+    }
+    codigo_escribir32(c, pos, w);
+}
+
+#endif  // JIT_ARM64
+
+// ------------------------------------------------------------------ backend x86-64
+
+#if defined(JIT_X86_64)
+
+// Registros reales:
+//   xmm0, xmm1  caché            xmm2, xmm3  reservados
+//   xmm4..xmm6  temporales
+//   rbx         pila             r12         profundidad (elementos)
+//   r13, r14    temporales       rax         retorno / rascador
+//   rdi, rsi    argumentos
+enum { X_AX = 0, X_CX = 1, X_DX = 2, X_BX = 3, X_SP = 4, X_BP = 5, X_SI = 6, X_DI = 7, X_R12 = 12, X_R13 = 13, X_R14 = 14 };
+
+static int x64_reg_i(int ireg) {
+    switch (ireg) {
+    case I_BASE: return X_BX;
+    case I_SP: return X_R12;
+    case I_TMP: return X_R13;
+    case I_TMP2: return X_R14;
+    case I_RET: return X_AX;
+    case I_ARG0: return X_DI;
+    case I_ARG1: return X_SI;
+    default: return X_AX;
+    }
+}
+
+static void x64_rex(Codigo *c, int w, int r, int x, int b) {
+    uint8_t v = (uint8_t)(0x40 | (w ? 8 : 0) | (r ? 4 : 0) | (x ? 2 : 0) | (b ? 1 : 0));
+    if (v != 0x40) codigo8(c, v);
+}
+
+static void x64_modrm(Codigo *c, int mod, int reg, int rm) {
+    codigo8(c, (uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7)));
+}
+
+// [base + desp]; base es rbx, r13 o r14 (nunca rsp/r12, que exigirían SIB).
+static void x64_mem(Codigo *c, int reg, int base, int32_t desp) {
+    int b = base & 7;
+    int mod;
+    if (desp == 0 && b != 5) mod = 0;
+    else if (desp >= -128 && desp <= 127) mod = 1;
+    else mod = 2;
+    x64_modrm(c, mod, reg, b);
+    if (mod == 1) codigo8(c, (uint8_t)desp);
+    else if (mod == 2) codigo32(c, (uint32_t)desp);
+}
+
+// [rbx + r12*8 + desp]
+static void x64_mem_indice(Codigo *c, int reg, int32_t desp) {
+    int mod = desp == 0 ? 0 : (desp >= -128 && desp <= 127) ? 1 : 2;
+    x64_modrm(c, mod, reg, 4);
+    codigo8(c, 0xE3);  // escala 8, índice r12, base rbx
+    if (mod == 1) codigo8(c, (uint8_t)desp);
+    else if (mod == 2) codigo32(c, (uint32_t)desp);
+}
+
+static void x64_movsd_mem(Codigo *c, int xmm, int cargar, int tipo, int base, int32_t desp) {
+    codigo8(c, 0xF2);
+    x64_rex(c, 0, xmm >= 8, tipo == DIR_INDICE, tipo == DIR_BASE && base >= 8);
+    codigo8(c, 0x0F);
+    codigo8(c, cargar ? 0x10 : 0x11);
+    if (tipo == DIR_INDICE) x64_mem_indice(c, xmm & 7, desp);
+    else x64_mem(c, xmm & 7, base, desp);
+}
+
+static void ar_cargar_f(Codigo *c, int freg, int tipo, int base, int desp) {
+    x64_movsd_mem(c, freg, 1, tipo, base, desp);
+}
+
+static void ar_guardar_f(Codigo *c, int tipo, int base, int desp, int freg) {
+    x64_movsd_mem(c, freg, 0, tipo, base, desp);
+}
+
+static void x64_cargar_i(Codigo *c, int dst, int base, int32_t desp) {
+    x64_rex(c, 1, dst >= 8, 0, base >= 8);
+    codigo8(c, 0x8B);
+    x64_mem(c, dst & 7, base, desp);
+}
+
+static void x64_guardar_i(Codigo *c, int base, int32_t desp, int src) {
+    x64_rex(c, 1, src >= 8, 0, base >= 8);
+    codigo8(c, 0x89);
+    x64_mem(c, src & 7, base, desp);
+}
+
+static void ar_cargar_i(Codigo *c, int ireg, int base, int desp) {
+    x64_cargar_i(c, x64_reg_i(ireg), x64_reg_i(base), desp);
+}
+
+static void ar_guardar_i(Codigo *c, int base, int desp, int ireg) {
+    x64_guardar_i(c, x64_reg_i(base), desp, x64_reg_i(ireg));
+}
+
+static void x64_movsd_rr(Codigo *c, int dst, int src) {
+    if (dst == src) return;
+    codigo8(c, 0xF2);
+    x64_rex(c, 0, dst >= 8, 0, src >= 8);
+    codigo8(c, 0x0F);
+    codigo8(c, 0x10);
+    x64_modrm(c, 3, dst & 7, src & 7);
+}
+
+static void ar_mover_f(Codigo *c, int dst, int src) { x64_movsd_rr(c, dst, src); }
+
+static void x64_mov_i(Codigo *c, int dst, int src) {
+    if (dst == src) return;
+    x64_rex(c, 1, src >= 8, 0, dst >= 8);
+    codigo8(c, 0x89);
+    x64_modrm(c, 3, src & 7, dst & 7);
+}
+
+static void ar_mover_i(Codigo *c, int dst, int src) {
+    x64_mov_i(c, x64_reg_i(dst), x64_reg_i(src));
+}
+
+static void x64_mov_i_imm(Codigo *c, int dst, int64_t v) {
+    if (v >= INT32_MIN && v <= INT32_MAX) {
+        x64_rex(c, 1, 0, 0, dst >= 8);
+        codigo8(c, 0xC7);  // mov r/m64, imm32 (con extensión de signo)
+        x64_modrm(c, 3, 0, dst & 7);
+        codigo32(c, (uint32_t)(int32_t)v);
+    } else {
+        x64_rex(c, 1, 0, 0, dst >= 8);
+        codigo8(c, (uint8_t)(0xB8 + (dst & 7)));
+        codigo64(c, (uint64_t)v);
+    }
+}
+
+static void ar_const_i(Codigo *c, int ireg, int64_t v) { x64_mov_i_imm(c, x64_reg_i(ireg), v); }
+
+static void ar_const_f(Codigo *c, int freg, double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    x64_rex(c, 1, 0, 0, 0);
+    codigo8(c, 0xB8);  // movabs rax, bits
+    codigo64(c, bits);
+    codigo8(c, 0x66);
+    x64_rex(c, 1, freg >= 8, 0, 0);
+    codigo8(c, 0x0F);
+    codigo8(c, 0x6E);
+    x64_modrm(c, 3, freg & 7, 0);  // movq xmm, rax
+}
+
+static void x64_addsub_i_imm(Codigo *c, int dst, int64_t k) {
+    int resta = k < 0;
+    uint64_t m = resta ? (uint64_t)(-k) : (uint64_t)k;
+    while (m > 0) {
+        uint64_t paso = m > 0x7FFFFFFFull ? 0x7FFFFFFFull : m;
+        if (paso <= 127) {
+            x64_rex(c, 1, 0, 0, dst >= 8);
+            codigo8(c, 0x83);
+            x64_modrm(c, 3, resta ? 5 : 0, dst & 7);
+            codigo8(c, (uint8_t)paso);
+        } else {
+            x64_rex(c, 1, 0, 0, dst >= 8);
+            codigo8(c, 0x81);
+            x64_modrm(c, 3, resta ? 5 : 0, dst & 7);
+            codigo32(c, (uint32_t)paso);
+        }
+        m -= paso;
+    }
+}
+
+static void ar_sumar_i(Codigo *c, int dst, int64_t k) { x64_addsub_i_imm(c, x64_reg_i(dst), k); }
+
+static void ar_restar_i(Codigo *c, int dst, int64_t k) { x64_addsub_i_imm(c, x64_reg_i(dst), -k); }
+
+static void ar_cmp_i_imm(Codigo *c, int ireg, int64_t v) {
+    int r = x64_reg_i(ireg);
+    if (v >= -128 && v <= 127) {
+        x64_rex(c, 1, 0, 0, r >= 8);
+        codigo8(c, 0x83);
+        x64_modrm(c, 3, 7, r & 7);
+        codigo8(c, (uint8_t)(int8_t)v);
+    } else if (v >= INT32_MIN && v <= INT32_MAX) {
+        x64_rex(c, 1, 0, 0, r >= 8);
+        codigo8(c, 0x81);
+        x64_modrm(c, 3, 7, r & 7);
+        codigo32(c, (uint32_t)(int32_t)v);
+    } else {
+        x64_mov_i_imm(c, X_AX, v);
+        x64_rex(c, 1, 0, 0, r >= 8);
+        codigo8(c, 0x39);  // cmp r, rax
+        x64_modrm(c, 3, X_AX, r & 7);
+    }
+}
+
+static void x64_ss(Codigo *c, uint8_t op, int dst, int src) {
+    codigo8(c, 0xF2);
+    x64_rex(c, 0, dst >= 8, 0, src >= 8);
+    codigo8(c, 0x0F);
+    codigo8(c, op);
+    x64_modrm(c, 3, dst & 7, src & 7);
+}
+
+static void ar_op_f(Codigo *c, int op, int dst, int a, int b) {
+    switch (op) {
+    case F_ADD: if (dst != a) x64_movsd_rr(c, dst, a); x64_ss(c, 0x58, dst, b); break;
+    case F_SUB: if (dst != a) x64_movsd_rr(c, dst, a); x64_ss(c, 0x5C, dst, b); break;
+    case F_MUL: if (dst != a) x64_movsd_rr(c, dst, a); x64_ss(c, 0x59, dst, b); break;
+    case F_DIV: if (dst != a) x64_movsd_rr(c, dst, a); x64_ss(c, 0x5E, dst, b); break;
+    case F_SQRT:
+        if (dst != a) x64_movsd_rr(c, dst, a);
+        x64_ss(c, 0x51, dst, dst);
+        break;
+    case F_ABS:
+    case F_NEG:
+        if (dst != a) x64_movsd_rr(c, dst, a);
+        codigo8(c, 0x66);
+        x64_rex(c, 1, dst >= 8, 0, 0);
+        codigo8(c, 0x0F);
+        codigo8(c, 0x7E);
+        x64_modrm(c, 3, dst & 7, X_AX);  // movq rax, xmm
+        codigo8(c, 0x48);
+        codigo8(c, 0x0F);
+        codigo8(c, 0xBA);
+        codigo8(c, op == F_ABS ? 0xF0 : 0xF8);  // btr/btc rax, 63
+        codigo8(c, 63);
+        codigo8(c, 0x66);
+        x64_rex(c, 1, dst >= 8, 0, 0);
+        codigo8(c, 0x0F);
+        codigo8(c, 0x6E);
+        x64_modrm(c, 3, dst & 7, X_AX);  // movq xmm, rax
+        break;
+    default:
+        break;
+    }
+}
+
+static void x64_ucomisd(Codigo *c, int a, int b) {
+    codigo8(c, 0x66);
+    x64_rex(c, 0, a >= 8, 0, b >= 8);
+    codigo8(c, 0x0F);
+    codigo8(c, 0x2E);
+    x64_modrm(c, 3, a & 7, b & 7);
+}
+
+static void ar_cmp_f(Codigo *c, int op, int dst, int a, int b) {
+    switch (op) {
+    case C_EQ:
+        x64_ucomisd(c, a, b);
+        codigo8(c, 0x0F); codigo8(c, 0x94); codigo8(c, 0xC0);  // sete al
+        codigo8(c, 0x0F); codigo8(c, 0x9B); codigo8(c, 0xC1);  // setnp cl
+        codigo8(c, 0x20); codigo8(c, 0xC8);                    // and al, cl
+        break;
+    case C_NE:
+        x64_ucomisd(c, a, b);
+        codigo8(c, 0x0F); codigo8(c, 0x95); codigo8(c, 0xC0);  // setne al
+        codigo8(c, 0x0F); codigo8(c, 0x9A); codigo8(c, 0xC1);  // setp cl
+        codigo8(c, 0x08); codigo8(c, 0xC8);                    // or al, cl
+        break;
+    case C_GT:
+        x64_ucomisd(c, a, b);
+        codigo8(c, 0x0F); codigo8(c, 0x97); codigo8(c, 0xC0);  // seta al
+        break;
+    case C_GE:
+        x64_ucomisd(c, a, b);
+        codigo8(c, 0x0F); codigo8(c, 0x93); codigo8(c, 0xC0);  // setae al
+        break;
+    case C_LT:
+        x64_ucomisd(c, b, a);
+        codigo8(c, 0x0F); codigo8(c, 0x97); codigo8(c, 0xC0);
+        break;
+    case C_LE:
+        x64_ucomisd(c, b, a);
+        codigo8(c, 0x0F); codigo8(c, 0x93); codigo8(c, 0xC0);
+        break;
+    default:
+        break;
+    }
+    codigo8(c, 0x0F); codigo8(c, 0xB6); codigo8(c, 0xC0);  // movzx eax, al
+    codigo8(c, 0xF2);
+    x64_rex(c, 0, dst >= 8, 0, 0);
+    codigo8(c, 0x0F);
+    codigo8(c, 0x2A);
+    x64_modrm(c, 3, dst & 7, X_AX);  // cvtsi2sd xmm, eax
+}
+
+static void ar_llamar(Codigo *c, void *fn) {
+    x64_rex(c, 1, 0, 0, 0);
+    codigo8(c, 0xB8);  // movabs rax, fn
+    codigo64(c, (uint64_t)(uintptr_t)fn);
+    codigo8(c, 0xFF);
+    codigo8(c, 0xD0);  // call rax
+}
+
+static void x64_jcc(Codigo *c, uint8_t op, int etiqueta) {
+    codigo8(c, 0x0F);
+    codigo8(c, op);
+    size_t pos = c->n;
+    codigo32(c, 0);
+    parche_anota(c, pos, PARCHE_X64_REL32, etiqueta);
+}
+
+static void ar_salto(Codigo *c, int etiqueta) {
+    codigo8(c, 0xE9);
+    size_t pos = c->n;
+    codigo32(c, 0);
+    parche_anota(c, pos, PARCHE_X64_REL32, etiqueta);
+}
+
+static void ar_salto_cond(Codigo *c, int cond, int etiqueta) {
+    uint8_t op;
+    switch (cond) {
+    case CC_EQ: op = 0x84; break;
+    case CC_NE: op = 0x85; break;
+    case CC_LT: op = 0x8C; break;
+    case CC_GE: op = 0x8D; break;
+    case CC_GT: op = 0x8F; break;
+    case CC_LE: op = 0x8E; break;
+    default: op = 0x84; break;
+    }
+    x64_jcc(c, op, etiqueta);
+}
+
+static void ar_salto_si_falso(Codigo *c, int freg, int etiqueta) {
+    // xorpd xmm2, xmm2 ; ucomisd freg, xmm2 ; je etiqueta ; jp etiqueta
+    codigo8(c, 0x66);
+    codigo8(c, 0x0F);
+    codigo8(c, 0x57);
+    x64_modrm(c, 3, F2, F2);
+    x64_ucomisd(c, freg, F2);
+    x64_jcc(c, 0x84, etiqueta);
+    x64_jcc(c, 0x8A, etiqueta);
+}
+
+static void ar_bucle_fin(Codigo *c, int desp, int etiqueta) {
+    x64_cargar_i(c, X_R13, X_BX, desp);
+    x64_addsub_i_imm(c, X_R13, -1);
+    x64_guardar_i(c, X_BX, desp, X_R13);
+    x64_rex(c, 1, X_R13 >= 8, 0, X_R13 >= 8);
+    codigo8(c, 0x85);  // test r13, r13
+    x64_modrm(c, 3, X_R13 & 7, X_R13 & 7);
+    x64_jcc(c, 0x85, etiqueta);  // jne
+}
+
+static void ar_prologo(Codigo *c) {
+    codigo8(c, 0x55);                                      // push rbp
+    codigo8(c, 0x48); codigo8(c, 0x89); codigo8(c, 0xE5);  // mov rbp, rsp
+    codigo8(c, 0x53);                                      // push rbx
+    codigo8(c, 0x41); codigo8(c, 0x54);                    // push r12
+    codigo8(c, 0x41); codigo8(c, 0x55);                    // push r13
+    codigo8(c, 0x41); codigo8(c, 0x56);                    // push r14
+    x64_mov_i(c, X_BX, X_DI);                              // mov rbx, rdi
+    x64_mov_i(c, X_R12, X_SI);                             // mov r12, rsi
+}
+
+static void ar_epilogo(Codigo *c) {
+    codigo8(c, 0x41); codigo8(c, 0x5E);  // pop r14
+    codigo8(c, 0x41); codigo8(c, 0x5D);  // pop r13
+    codigo8(c, 0x41); codigo8(c, 0x5C);  // pop r12
+    codigo8(c, 0x5B);                    // pop rbx
+    codigo8(c, 0x5D);                    // pop rbp
+    codigo8(c, 0xC3);                    // ret
+}
+
+static void ar_retorno_prof(Codigo *c) { x64_mov_i(c, X_AX, X_R12); }
+
+static void ar_retorno_error(Codigo *c) { x64_mov_i_imm(c, X_AX, -1); }
+
+static void ar_parchear(Codigo *c, size_t pos, int tipo, int64_t desp) {
+    (void)tipo;
+    codigo_escribir32(c, pos, (uint32_t)(int32_t)(desp - 4));
+}
+
+#endif  // JIT_X86_64
+
+// ------------------------------------------------------------------ memoria ejecutable
+
+static void *memoria_ejecutable(size_t tam) {
+#if defined(JIT_ARM64) && defined(__APPLE__)
+    void *p = mmap(NULL, tam, PROT_READ | PROT_WRITE | PROT_EXEC,
+                  MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
+    void *p = mmap(NULL, tam, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static void escribir_codigo(void *dst, const uint8_t *src, size_t n) {
+#if defined(JIT_ARM64) && defined(__APPLE__)
+    int protege = pthread_jit_write_protect_supported_np();
+    if (protege) pthread_jit_write_protect_np(0);
+    memcpy(dst, src, n);
+    sys_icache_invalidate(dst, n);
+    if (protege) pthread_jit_write_protect_np(1);
+#else
+    memcpy(dst, src, n);
+#if defined(JIT_ARM64)
+    __builtin___clear_cache((char *)dst, (char *)dst + n);
+#endif
+    {
+        int r = mprotect(dst, n, PROT_READ | PROT_EXEC);
+        (void)r;
+    }
+#endif
+}
+
+#endif  // JIT_NATIVO
+
+// ------------------------------------------------------------------ API pública
+
+int jit_disponible(void) {
+#ifdef JIT_NATIVO
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+#if defined(JIT_NATIVO)
+
+static int ejecutar_nativa(JitFunc *f, const double *entrada, int nin, double *salida, int nout) {
+    double pila[JIT_PILA_MAX + JIT_CONTADORES];
+    if (nin < 0 || nin > JIT_PILA_MAX || nout < 0) return -1;
+    for (int i = 0; i < nin; i++) pila[i] = entrada ? entrada[i] : 0.0;
+    int64_t prof = f->fn(pila, nin);
+    if (prof < 0 || prof > JIT_PILA_MAX) return -1;
+    if (prof < nout) return -1;
+    for (int i = 0; i < nout; i++) salida[i] = pila[prof - nout + i];
+    return 0;
+}
+
+// Dos resultados son iguales si lo son sus bits (NaN incluido) o si difieren
+// menos de una milésima de tolerancia relativa.
+static int doble_igual(double a, double b) {
+    if (a == b) return 1;
+    if (a != a && b != b) return 1;
+    double m = fmax(fabs(a), fabs(b));
+    if (m < 1.0) m = 1.0;
+    return fabs(a - b) <= 1e-12 * m;
+}
+
+static double valor_aleatorio(uint32_t *estado) {
+    uint32_t x = *estado;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *estado = x;
+    return ((double)(int32_t)x / 2147483648.0) * 3.0;
+}
+
+// Compara el intérprete con el código nativo con entradas aleatorias: si no
+// coinciden, el código generado no es de fiar y no se devuelve.
+static int verificar(JitFunc *f, const Bloque *raiz) {
+    uint32_t estado = 0x9E3779B9u;
+    for (int t = 0; t < 8; t++) {
+        int nin = 1 + (t % 3);
+        int nout = 1 + (t % 2);
+        double entrada[4] = {0, 0, 0, 0}, sa[4] = {0, 0, 0, 0}, sb[4] = {0, 0, 0, 0};
+        for (int i = 0; i < nin; i++) entrada[i] = valor_aleatorio(&estado);
+        int ra = ejecutar_arbol(raiz, entrada, nin, sa, nout);
+        int rb = ejecutar_nativa(f, entrada, nin, sb, nout);
+        if (ra != rb) return 0;
+        if (ra == 0)
+            for (int i = 0; i < nout; i++)
+                if (!doble_igual(sa[i], sb[i])) return 0;
+    }
+    return 1;
+}
+
+#endif  // JIT_NATIVO
+
+JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
+    Bloque *raiz = analizar(codigo, n);
+    if (!raiz) return NULL;
+#ifndef JIT_NATIVO
+    bloque_libre(raiz);
+    return NULL;
+#else
+    detectar_bucles(raiz);
+    Sombra s;
+    memset(&s, 0, sizeof s);
+    if (!sombra_bloque(raiz, &s)) {
+        bloque_libre(raiz);
+        return NULL;
+    }
+    JitFunc *f = generar_nativo(raiz);
+    if (!f) {
+        bloque_libre(raiz);
+        return NULL;
+    }
+    int bien = verificar(f, raiz);
+    bloque_libre(raiz);
+    if (!bien) {
+        jit_libre(f);
+        return NULL;
+    }
+    return f;
+#endif
+}
+
+int jit_eval(JitFunc *f, const double *entrada, int nin, double *salida, int nout) {
+#ifdef JIT_NATIVO
+    if (!f || !f->fn) return -1;
+    if (nin > 0 && !entrada) return -1;
+    if (nout > 0 && !salida) return -1;
+    return ejecutar_nativa(f, entrada, nin, salida, nout);
+#else
+    (void)f;
+    (void)entrada;
+    (void)nin;
+    (void)salida;
+    (void)nout;
+    return -1;
+#endif
+}
+
+void jit_libre(JitFunc *f) {
+    if (!f) return;
+#ifdef JIT_NATIVO
+    if (f->memoria) {
+        munmap(f->memoria, f->tam);
+        f->memoria = NULL;
+    }
+#endif
+    free(f);
+}
+
+#ifdef ANACLETO_PRUEBAS
+int jit_bucles(const JitFunc *f) { return f ? f->bucles : 0; }
+#endif

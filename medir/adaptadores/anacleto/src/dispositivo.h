@@ -73,6 +73,6 @@ void dispositivo_modo_render(Dispositivo *d, int modo);
 // usuario. Es una entrada extra que el intérprete usa cuando el color de
 // relleno es un patrón (la vtable solo lleva colores).
 void dispositivo_rellenar_patron(Dispositivo *d, const Ruta *r, int regla,
-                                const PatronDef *p, Matriz m);
+                                const Patron *p, Matriz m);
 
 #endif  // ANACLETO_DISPOSITIVO_H

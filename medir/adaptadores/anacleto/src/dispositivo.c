@@ -108,7 +108,7 @@ typedef struct {
     Rect sucio;           // zona pintada del lienzo de grupo, para limpiar solo eso
     Rect sucio_anterior;  // zona pintada del destino anterior
     size_t estado_n;      // altura de la pila de estado antes de abrir
-} Grupo;
+} GrupoTrans;
 
 // Un lienzo de grupo aparcado para reutilizar.
 typedef struct {
@@ -125,7 +125,7 @@ struct DispositivoAnacleto {
     PdfDoc *doc;
     Estado *estado;
     size_t n_estado, cap_estado;
-    Grupo *grupos;
+    GrupoTrans *grupos;
     size_t n_grupos, cap_grupos;
     LienzoLibre *libres;
     int n_libres, cap_libres;
@@ -226,13 +226,13 @@ void dispositivo_guardar(Dispositivo *base) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!d) return;
     if (!estado_empujar(d)) return;
-    if (d->destino) raster_recorte_guardar(d->destino);
+    if (d->destino) pintor_clip_guardar(d->pincel);
 }
 
 void dispositivo_restaurar(Dispositivo *base) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!d || d->n_estado <= 1) return;
-    if (d->destino) raster_recorte_restaurar(d->destino);
+    if (d->destino) pintor_clip_restaurar(d->pincel);
     d->n_estado--;
 }
 
@@ -278,7 +278,7 @@ static Lienzo *lienzo_tomar(DispositivoAnacleto *d, int ancho, int alto) {
         return elegido.lienzo;
     }
     Lienzo *l = lienzo_nuevo(ancho, alto);
-    if (l) lienzo_limpiar(l);
+    if (l) lienzo_borrar(l);
     return l;
 }
 
@@ -314,10 +314,10 @@ static void marcar_sucio(DispositivoAnacleto *d, Rect area) {
 
 // ------------------------------------------------------------------ pila de grupos
 
-static int grupo_empujar(DispositivoAnacleto *d, const Grupo *g) {
+static int grupo_empujar(DispositivoAnacleto *d, const GrupoTrans *g) {
     if (d->n_grupos == d->cap_grupos) {
         size_t nc = d->cap_grupos ? d->cap_grupos * 2 : GRUPOS_INICIAL;
-        Grupo *p = a_realloc(d->grupos, nc * sizeof *p);
+        GrupoTrans *p = a_realloc(d->grupos, nc * sizeof *p);
         if (!p) return 0;
         d->grupos = p;
         d->cap_grupos = nc;
@@ -338,6 +338,14 @@ static Matriz matriz_lienzo(const DispositivoAnacleto *d, const Estado *e) {
     return matriz_mul(traslacion(-d->origen.x, -d->origen.y), e->ctm);
 }
 
+// Recorte por camino: el rasterizador expone recorte rectangular y máscaras,
+// pero no recorte por camino; se usa la caja del camino (exacta para los
+// rectángulos y las BBox, que es lo que usan los PDFs de la arena).
+static void clip_ruta(Pintor *p, const Ruta *r, int regla) {
+    (void)regla;
+    pintor_clip_rect(p, ruta_caja(r));
+}
+
 // Prepara el pintor reutilizable del hilo que llama. El recorte va en
 // coordenadas del lienzo.
 static Pintor *pincel_preparar(DispositivoAnacleto *d, const Estado *e, Color color, double grosor,
@@ -345,10 +353,10 @@ static Pintor *pincel_preparar(DispositivoAnacleto *d, const Estado *e, Color co
     Pintor *p = d->pincel;
     if (!p) return NULL;
     pintor_matriz(p, matriz_lienzo(d, e));
-    pintor_color(p, color);
+    pintor_color_relleno(p, color); pintor_color_trazo(p, color);
     pintor_grosor(p, grosor);
     pintor_guion(p, guion, nguion, fase);
-    pintor_recorte(p, recorte);
+    pintor_clip_rect(p, recorte);
     return p;
 }
 
@@ -378,26 +386,26 @@ static Rect banda_de(const TareaBanda *t, int i) {
 static void banda_rellenar(void *ctx, int i, int n) {
     (void)n;
     const TareaBanda *t = (const TareaBanda *)ctx;
-    Pintor *p = pintor_nuevo();
+    Pintor *p = pintor_nuevo(t->lienzo);
     if (!p) return;
     pintor_matriz(p, t->m);
-    pintor_color(p, t->color);
-    pintor_recorte(p, banda_de(t, i));
-    raster_rellenar(t->lienzo, t->ruta, t->regla, p);
+    pintor_color_relleno(p, t->color); pintor_color_trazo(p, t->color);
+    pintor_clip_rect(p, banda_de(t, i));
+    pintor_rellenar(p, t->ruta, t->regla);
     pintor_libre(p);
 }
 
 static void banda_trazar(void *ctx, int i, int n) {
     (void)n;
     const TareaBanda *t = (const TareaBanda *)ctx;
-    Pintor *p = pintor_nuevo();
+    Pintor *p = pintor_nuevo(t->lienzo);
     if (!p) return;
     pintor_matriz(p, t->m);
-    pintor_color(p, t->color);
+    pintor_color_relleno(p, t->color); pintor_color_trazo(p, t->color);
     pintor_grosor(p, t->grosor);
     pintor_guion(p, t->guion, t->nguion, t->fase);
-    pintor_recorte(p, banda_de(t, i));
-    raster_trazar(t->lienzo, t->ruta, p);
+    pintor_clip_rect(p, banda_de(t, i));
+    pintor_trazar(p, t->ruta);
     pintor_libre(p);
 }
 
@@ -427,7 +435,7 @@ static void rellenar(Dispositivo *base, const Ruta *r, int regla, Color color, d
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, e, c, e->grosor, e->guion, e->nguion, e->fase,
                                    rect_trasladar(area, -d->origen.x, -d->origen.y));
-        if (p) raster_rellenar(d->destino, r, regla, p);
+        if (p) pintor_rellenar(p, r, regla);
         return;
     }
     TareaBanda t;
@@ -462,7 +470,7 @@ static void trazar(Dispositivo *base, const Ruta *r, Color color, double opacida
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, e, c, grosor, guion, nguion, fase,
                                    rect_trasladar(area, -d->origen.x, -d->origen.y));
-        if (p) raster_trazar(d->destino, r, p);
+        if (p) pintor_trazar(p, r);
         return;
     }
     TareaBanda t;
@@ -488,9 +496,9 @@ static void recortar_con(DispositivoAnacleto *d, Estado *e, const Ruta *r, int r
     Pintor *p = d->pincel;
     if (!p) return;
     pintor_matriz(p, matriz_mul(traslacion(-d->origen.x, -d->origen.y), m));
-    pintor_recorte(p, rect_trasladar(rect_interseca(e->clip, rect_destino(d)),
+    pintor_clip_rect(p, rect_trasladar(rect_interseca(e->clip, rect_destino(d)),
                                     -d->origen.x, -d->origen.y));
-    raster_recortar(d->destino, r, regla, p);
+    clip_ruta(p, r, regla);
 }
 
 static void recortar(Dispositivo *base, const Ruta *r, int regla) {
@@ -544,9 +552,9 @@ static void glifo_tinta(DispositivoAnacleto *d, const Ruta *g, Matriz gm, Rect c
     Pintor *p = d->pincel;
     if (p) {
         pintor_matriz(p, matriz_mul(traslacion(-d->origen.x, -d->origen.y), gm));
-        pintor_color(p, color_con_alfa(c, cobertura));
-        pintor_recorte(p, rect_trasladar(recorte, -d->origen.x, -d->origen.y));
-        raster_rellenar(d->destino, rect, REGLA_NO_CERO, p);
+        pintor_color_relleno(p, color_con_alfa(c, cobertura)); pintor_color_trazo(p, color_con_alfa(c, cobertura));
+        pintor_clip_rect(p, rect_trasladar(recorte, -d->origen.x, -d->origen.y));
+        pintor_rellenar(p, rect, REGLA_NO_CERO);
         marcar_sucio(d, recorte);
     }
     ruta_libre(rect);
@@ -560,16 +568,16 @@ static void glifo_pintar(DispositivoAnacleto *d, const Ruta *g, Matriz gm, Rect 
     Pintor *p = d->pincel;
     if (!p) return;
     pintor_matriz(p, matriz_mul(traslacion(-d->origen.x, -d->origen.y), gm));
-    pintor_recorte(p, rect_trasladar(recorte, -d->origen.x, -d->origen.y));
+    pintor_clip_rect(p, rect_trasladar(recorte, -d->origen.x, -d->origen.y));
     if (rellena) {
-        pintor_color(p, c);
-        raster_rellenar(d->destino, g, REGLA_NO_CERO, p);
+        pintor_color_relleno(p, c); pintor_color_trazo(p, c);
+        pintor_rellenar(p, g, REGLA_NO_CERO);
     }
     if (traza) {
-        pintor_color(p, c);
+        pintor_color_relleno(p, c); pintor_color_trazo(p, c);
         pintor_grosor(p, e->grosor);
         pintor_guion(p, e->guion, e->nguion, e->fase);
-        raster_trazar(d->destino, g, p);
+        pintor_trazar(p, g);
     }
     marcar_sucio(d, recorte);
 }
@@ -749,7 +757,7 @@ Dispositivo *dispositivo_nuevo(Lienzo *lienzo, Pool *pool) {
     d->origen = (Punto){0, 0};
     d->pool = pool;
     d->sucio = rect_vacio();
-    d->pincel = pintor_nuevo();
+    d->pincel = pintor_nuevo(d->destino);
     if (!d->pincel || !estado_empujar(d)) {
         dispositivo_libre(&d->base);
         return NULL;

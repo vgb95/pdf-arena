@@ -17,24 +17,8 @@
 typedef struct PdfObj PdfObj;
 typedef struct PdfDoc PdfDoc;
 
-// Lienzo: si raster.h existe se usa el suyo (RGBA premultiplicado, U8 o F32,
-// con paso de fila). Si no, se declara aquí uno mínimo RGB de 8 bits para que
-// el módulo compile solo.
-#if defined(__has_include)
-#  if __has_include("raster.h")
-#    include "raster.h"
-#  else
-#    define IMAGEN_LIENZO_PROPIO 1
-#  endif
-#else
-#  define IMAGEN_LIENZO_PROPIO 1
-#endif
-#ifdef IMAGEN_LIENZO_PROPIO
-typedef struct {
-    int ancho, alto;
-    uint8_t *datos;  // RGB de 8 bits, filas de ancho*3
-} Lienzo;
-#endif
+// Lienzo del rasterizador (RGBA premultiplicado, U8 o F32, con paso de fila).
+#include "raster.h"
 
 // Filtros de flujo que entiende el módulo.
 typedef enum {

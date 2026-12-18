@@ -685,7 +685,7 @@ static size_t lzw_leer(Flujo *f, uint8_t *dst, size_t max) {
             s->previo = codigo;
             continue;
         }
-        int primero;
+        int primero = 0;
         if (codigo < s->siguiente) {
             primero = lzw_expandir(s, codigo);
         } else if (codigo == s->siguiente) {
@@ -1059,7 +1059,9 @@ AEstado imagen_medir(const FuenteImagen *f, CuentaImagen *cuenta) {
     uint64_t pixeles = ancho * alto;
     uint64_t fila_bytes =
         (ancho * (uint64_t)componentes_flujo(f) * (uint64_t)f->bpc + 7) / 8;
+#if SIZE_MAX < UINT64_MAX
     if (fila_bytes > (uint64_t)SIZE_MAX) return A_ERR_LIMITE;
+#endif
     if (alto && fila_bytes > UINT64_MAX / alto) return A_ERR_LIMITE;
     cuenta->pixeles = pixeles;
     cuenta->bytes = fila_bytes * alto;
@@ -1129,7 +1131,11 @@ static int volcar_fila(int64_t ty, int64_t ancho_dst, const uint64_t *acc, const
 }
 
 // Decodifica f reduciendo por media de cajas a ancho_dst x alto_dst. Solo
-// guarda una fila de origen y los acumuladores de la fila de salida en curso.
+// guarda una fila de origen y los acumuladores de la fila de salida en curso:
+// nunca la imagen entera. Las fronteras de cada caja se redondean al píxel
+// fuente (división entera) y se suman en 64 bits. Los acumuladores son
+// privados de cada fila destino, así que no hay estado compartido: se podrían
+// repartir tramos entre hilos sin atómicos y juntarlos al final en orden.
 static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t alto_dst,
                               uint8_t *rgb, uint8_t *alfa, int como_alfa, CuentaImagen *cuenta) {
     AEstado e = fuente_validar(f);

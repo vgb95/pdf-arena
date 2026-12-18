@@ -919,7 +919,7 @@ ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap
             for (j = 0; j < t->nmarcas && igual; j++) {
                 Marcador mm = t->marcas[j];
                 unsigned i;
-                for (i = 0; i < mm.largo; i++) {
+                for (i = 0; i < (unsigned)mm.largo; i++) {
                     int64_t f = (int64_t)mm.pos + (int64_t)i - (int64_t)mm.dist;
                     if (f < 0 && t->ventana[32768 + f] != verdadera[32768 + f]) {
                         igual = 0;
