@@ -1090,9 +1090,11 @@ static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
     int min_var = SIMB_PROF_ENT;
     for (int i = 0; i < SIMB_PROF_ENT; i++) {
         mask_out[i] = 0;
-        if (!simb_node_marca_vars(&ar, st.pila[i], &mask_out[i])) return 0;
-        mask_todo |= mask_out[i];
-        if (st.pila[i] != vars[i] && i < min_var) min_var = i;
+        if (st.pila[i] != vars[i]) {
+            if (!simb_node_marca_vars(&ar, st.pila[i], &mask_out[i])) return 0;
+            mask_todo |= mask_out[i];
+            if (i < min_var) min_var = i;
+        }
     }
     for (int i = 0; i < SIMB_PROF_ENT; i++) {
         if ((mask_todo & (1u << i)) && i < min_var) min_var = i;
@@ -3920,9 +3922,25 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                 for (int i = idx_b + 1; ok_split && i < raiz->n; i++)
                     if (bloque_anade_simple(post, raiz->items[i])) ok_split = 0;
                 Sombra sp_pre = {0}, sp_post = {0};
-                if (ok_split && sombra_bloque(pre, &sp_pre) && sombra_bloque(post, &sp_post)) {
+                int ok_pre = ok_split && sombra_bloque(pre, &sp_pre);
+                // post consume valores dejados por pre+bucle: arranca con profundidad virtual >= pl->n_slots.
+                int d_post0 = sp_pre.d + pl->n_slots;
+                if (d_post0 < pl->n_slots) d_post0 = pl->n_slots;
+                sp_post.d = d_post0;
+                sp_post.maximo = d_post0;
+                sp_post.minimo = d_post0;
+                int ok_post = ok_pre && sombra_bloque(post, &sp_post);
+                int max_post = sp_post.maximo - d_post0;
+                if (max_post < 0) max_post = 0;
+                if (traza)
+                    fprintf(stderr, "jit: ok_split=%d ok_pre=%d ok_post=%d pre_n=%d post_n=%d d0=%d\n",
+                            ok_split, ok_pre, ok_post, pre ? pre->n : -1, post ? post->n : -1, d_post0);
+                if (ok_pre && ok_post) {
                     JitFunc *fp_pre = pre->n > 0 ? generar_nativo(pre, sp_pre.maximo) : NULL;
-                    JitFunc *fp_post = post->n > 0 ? generar_nativo(post, sp_post.maximo) : NULL;
+                    JitFunc *fp_post = post->n > 0 ? generar_nativo(post, max_post) : NULL;
+                    if (traza)
+                        fprintf(stderr, "jit: fp_pre=%d fp_post=%d\n",
+                                fp_pre != NULL, fp_post != NULL);
                     if ((pre->n == 0 || fp_pre) && (post->n == 0 || fp_post)) {
                         JitFunc *fp = a_calloc(1, sizeof *fp);
                         if (fp) {
