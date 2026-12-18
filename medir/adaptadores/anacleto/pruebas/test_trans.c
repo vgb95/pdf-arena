@@ -481,12 +481,14 @@ static void prueba_compuesta_aleatoria(void) {
             }
             if (dispersion > 2.0 / 255.0) continue;
 
+            char que[96];
             for (int c = 0; c < 3; c++) {
-                casi_igual(pr[c] / 255.0, esperado[c], 3.0 / 255.0,
-                           "compuesta aleatoria");
+                snprintf(que, sizeof que, "compuesta aleatoria (%s, canal %d)",
+                         trans_nombre_modo(modo), c);
+                casi_igual(pr[c] / 255.0, esperado[c], 3.0 / 255.0, que);
             }
-            casi_igual(pr[3] / 255.0, esperado[3], 2.0 / 255.0,
-                       "compuesta aleatoria: alfa");
+            snprintf(que, sizeof que, "compuesta aleatoria: alfa (%s)", trans_nombre_modo(modo));
+            casi_igual(pr[3] / 255.0, esperado[3], 2.0 / 255.0, que);
         }
     }
     lienzo_libera(&destino);
