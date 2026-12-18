@@ -2872,7 +2872,7 @@ static const PdfObj *recorrer_paginas(PdfDoc *d, int objetivo, int *total) {
         // se indexa de una vez en lugar de materializar miles de nodos.
         if (d->indice_estado == 0 &&
             (d->objstm_decodificados - decod_inicio > (uint64_t)PDF_INDICE_UMBRAL ||
-             cuenta > 512)) {
+             cuenta > 64)) {
             if (indice_construir(d)) {
                 const PdfObj *p = objetivo > 0 ? indice_buscar(d, objetivo) : NULL;
                 if (d->indice_estado == 1) {

@@ -50,6 +50,7 @@
 #include "raster.h"
 #include "hilos.h"
 #include "imagen.h"
+#include "inflar.h"
 #include "patron.h"
 #include "sombra.h"
 #include "trans.h"
@@ -1982,6 +1983,96 @@ static void imagen_inline(DispositivoAnacleto *d, Estado *e, const ImagenPintada
     imagen_reducida_liberar(&red);
 }
 
+// Camino rápido sin copia para imágenes RGB8 enormes comprimidas con un único
+// FlateDecode sin predictor, sin máscaras ni /Decode no trivial: infla en
+// paralelo usando búferes en anillo y reduce por cajas directamente sobre el
+// mmap del PDF, evitando reservar los gigabytes descomprimidos en memoria.
+static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj,
+                                       Matriz m, Rect area) {
+    if (!d->doc || !d->destino || !d->pool) return 0;
+    int hilos = pool_nucleos(d->pool);
+    if (hilos < 2) return 0;
+    obj = pdf_resolver(d->doc, obj);
+    if (!obj || pdf_tipo(obj) != PDF_STREAM) return 0;
+    if (pdf_bool(pdf_dict_get(obj, "ImageMask"), 0)) return 0;
+    if (pdf_dict_get(obj, "SMask") || pdf_dict_get(obj, "Mask")) return 0;
+    const PdfObj *bo = pdf_dict_get(obj, "BitsPerComponent");
+    if (bo && (int)pdf_num(bo, 0) != 8) return 0;
+    const PdfObj *cs = pdf_dict_get(obj, "ColorSpace");
+    const char *csn = cs ? pdf_nombre(cs) : NULL;
+    if (!csn || strcmp(csn, "DeviceRGB") != 0) return 0;
+    const PdfObj *dec = pdf_dict_get(obj, "Decode");
+    if (dec) {
+        if (pdf_tipo(dec) != PDF_ARRAY || pdf_array_len(dec) != 6) return 0;
+        for (int i = 0; i < 6; i++) {
+            double esperado = (i & 1) ? 1.0 : 0.0;
+            if (pdf_num(pdf_array_get(dec, i), -1.0) != esperado) return 0;
+        }
+    }
+    const PdfObj *fs = pdf_dict_get(obj, "Filter");
+    if (!fs) return 0;
+    const char *fn = NULL;
+    if (pdf_tipo(fs) == PDF_ARRAY) {
+        if (pdf_array_len(fs) != 1) return 0;
+        fn = pdf_nombre(pdf_array_get(fs, 0));
+    } else {
+        fn = pdf_nombre(fs);
+    }
+    if (!fn || (strcmp(fn, "FlateDecode") != 0 && strcmp(fn, "Fl") != 0)) return 0;
+    const PdfObj *dp = pdf_dict_get(obj, "DecodeParms");
+    if (!dp) dp = pdf_dict_get(obj, "DP");
+    if (dp) {
+        if (pdf_tipo(dp) == PDF_ARRAY) dp = pdf_array_get(dp, 0);
+        if (dp && pdf_tipo(dp) == PDF_DIC && (int)pdf_num(pdf_dict_get(dp, "Predictor"), 1) > 1)
+            return 0;
+    }
+    double sw_d = pdf_num(pdf_dict_get(obj, "Width"), 0);
+    double sh_d = pdf_num(pdf_dict_get(obj, "Height"), 0);
+    if (!(sw_d >= 1 && sh_d >= 1) || sw_d > 1e8 || sh_d > 1e8) return 0;
+    int64_t sw = (int64_t)sw_d, sh = (int64_t)sh_d;
+
+    Punto esq[4] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    for (int i = 0; i < 4; i++) {
+        Punto q = matriz_aplica(m, esq[i]);
+        if (i == 0 || q.x < x0) x0 = q.x;
+        if (i == 0 || q.x > x1) x1 = q.x;
+        if (i == 0 || q.y < y0) y0 = q.y;
+        if (i == 0 || q.y > y1) y1 = q.y;
+    }
+    int ancho = 1, alto = 1;
+    double w = x1 - x0, h = y1 - y0;
+    const int max_red = 4096;
+    if (w >= max_red) ancho = max_red;
+    else if (w > 0) ancho = (int)ceil(w) + 1;
+    if (h >= max_red) alto = max_red;
+    else if (h > 0) alto = (int)ceil(h) + 1;
+
+    if (sw < 1024 || sh < 1024 || sw <= ancho || sh <= alto) return 0;
+    if ((uint64_t)sw * (uint64_t)sh * 3u < (16u * 1024u * 1024u)) return 0;
+
+    size_t raw_n = 0;
+    const uint8_t *raw = pdf_stream_crudo(obj, &raw_n);
+    if (!raw || raw_n < (4u * 1024u * 1024u)) return 0;
+
+    uint8_t *rgb = a_malloc((size_t)ancho * (size_t)alto * 3u);
+    if (!rgb) return 0;
+    if (inflar_paralelo_rgb8_reducir(raw, raw_n, 0, hilos, sw, sh, ancho, alto, rgb) != 0) {
+        free(rgb);
+        return 0;
+    }
+    ImagenReducida red;
+    memset(&red, 0, sizeof red);
+    red.ancho = ancho;
+    red.alto = alto;
+    red.rgb = rgb;
+    red.alfa = NULL;
+    AEstado estado = imagen_dibujar_reducida(&red, d->destino, m, area);
+    imagen_reducida_liberar(&red);
+    anotar_error(d, estado, "imagen");
+    return 1;
+}
+
 static void imagen(void *base, const ImagenPintada *im, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->saltar) return;  // contenido de una textura ya dibujada
@@ -1996,10 +2087,12 @@ static void imagen(void *base, const ImagenPintada *im, const Clip *clip) {
                                    recorte_operacion(d, e, clip));
         if (rect_vacio_p(area)) return;
         marcar_sucio(d, area);
-        AEstado estado = imagen_dibujar(d->doc, im->objeto, d->destino,
-                                        matriz_mul(m_dev, traslacion(-d->origen.x, -d->origen.y)),
-                                        rect_trasladar(area, -d->origen.x, -d->origen.y));
-        anotar_error(d, estado, "imagen");
+        Matriz m_l = matriz_mul(m_dev, traslacion(-d->origen.x, -d->origen.y));
+        Rect ra = rect_trasladar(area, -d->origen.x, -d->origen.y);
+        if (!intentar_flate_rgb8_directo(d, im->objeto, m_l, ra)) {
+            AEstado estado = imagen_dibujar(d->doc, im->objeto, d->destino, m_l, ra);
+            anotar_error(d, estado, "imagen");
+        }
     } else {
         imagen_inline(d, e, im, clip);
     }

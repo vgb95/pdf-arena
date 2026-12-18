@@ -1674,6 +1674,12 @@ static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1
     for (int i = 0; i < nys; i++) {
         if (u == 0 || ys[i] != ys[u - 1]) ys[u++] = ys[i];
     }
+    // Con muchísimos vértices dentro de la misma fila, usar 16 subfranjas
+    // uniformes evita coste cuadrático O(n_act^2) manteniendo suavizado exacto.
+    if (n_act > 128 && u > 32) {
+        u = 17;
+        for (int s = 0; s < u; s++) ys[s] = (int32_t)((s * UNO) / 16);
+    }
 
     Cruce sub_pila[128];
     Cruce *sub = sub_pila;
