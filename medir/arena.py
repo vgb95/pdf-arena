@@ -98,6 +98,7 @@ LECTORES = {
     'puntillista': 'hecho a medida para la arena',
     'laminapdf': '',
     'kret-pdf-engine': '',
+    'boquitapdf': '',
     'quijote': 'MuPDF más motores propios contra los molinos de viento',
     'sioyek': 'su motor, MuPDF 1.20.0, con sus pasos',
     'churro': 'PHP puro: ni una extensión de dibujo, solo zlib',
@@ -112,6 +113,7 @@ AUTORES = {
     'quijote': 'DVerdeV',
     'churro': 'williamgds',
     'kret-pdf-engine': 'no0bie',
+    'boquitapdf': 'AlekJulM',
     'vibepdf': 'vgb95',
 }
 
@@ -131,7 +133,7 @@ def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'quijote', 'sioyek', 'vibepdf'):
+                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'vibepdf'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -232,6 +234,11 @@ def compilar(_args):
             cmake, '-S', os.path.join(ADAPT, 'kret-pdf-engine'), '-B', dir_kret, '-DCMAKE_BUILD_TYPE=Release',
             f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
             cmake, '--build', dir_kret, '--parallel'])]))
+        dir_boquita = os.path.join(LECT, 'boquitapdf')
+        trabajos.append(('boquitapdf', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
+            cmake, '-S', os.path.join(ADAPT, 'boquitapdf'), '-B', dir_boquita, '-DCMAKE_BUILD_TYPE=Release',
+            f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
+            cmake, '--build', dir_boquita, '--parallel'])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -470,7 +477,7 @@ TEXTO_LECTORES = """\
 - **SumatraPDF**: solo existe para Windows. Se mide su motor, la copia modificada de MuPDF de su repositorio, compilada en macOS y con los mismos pasos que da la aplicación al abrir (medidas de todas las páginas e índice) y al dibujar (extraer antes el texto y los enlaces). No incluye su ventana, su caché ni las fuentes de Windows.
 - **Sioyek**: su versión publicada (2.0.0) usa MuPDF 1.20.0. Se mide con los pasos que da la aplicación al abrir (la página central, el índice) y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer todo el texto, y calculan el MD5 del fichero.
 - **[El Puntillista](medir/adaptadores/puntillista/README.md)**: no es un visor de uso general. Reconoce las construcciones concretas de estos PDFs, tal como los escribía `generar.py` antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF.
-- **[LaminaPDF](https://github.com/SecureCMD/laminapdf)** y **[kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine)**: motores propios (kret-pdf-engine, en C11 y sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Los dos dibujan con todos los núcleos.
+- **[LaminaPDF](https://github.com/SecureCMD/laminapdf)**, **[kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine)** y **[BoquitaPDF](https://github.com/AlekJulM/BoquitaPDF)**: motores propios (kret-pdf-engine y BoquitaPDF en C11 desde cero, sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Todos dibujan con todos los núcleos.
 - **[Quijote](medir/adaptadores/quijote/README.md)**: dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
 - **[Churro](medir/adaptadores/churro/README.md)**: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`).
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
