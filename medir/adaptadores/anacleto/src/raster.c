@@ -3356,6 +3356,152 @@ static int trazo_recto_u8(Pintor *p, const Ruta *r, int y0, int y1, double mitad
     return 1;
 }
 
+static inline void cov_seg_h(float *cov, int w, int r0, int r1, int c0, int c1,
+                             double x0, double x1, double y, float ancho) {
+    int iy = (int)floor(y);
+    if (iy < r0 || iy >= r1) return;
+    if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
+    if (x1 <= (double)c0 || x0 >= (double)(c1 + 1)) return;
+    if (x0 < (double)c0) x0 = (double)c0;
+    if (x1 > (double)(c1 + 1)) x1 = (double)(c1 + 1);
+    int ix0 = (int)floor(x0);
+    int ix1 = (int)floor(x1);
+    if (ix1 > c1) ix1 = c1;
+    float *fila = cov + (size_t)(iy - r0) * (size_t)w;
+    if (ix0 == ix1) {
+        fila[ix0 - c0] += (float)(x1 - x0) * ancho;
+    } else {
+        fila[ix0 - c0] += (float)((double)(ix0 + 1) - x0) * ancho;
+        for (int x = ix0 + 1; x < ix1; x++) fila[x - c0] += ancho;
+        if (ix1 > ix0 && ix1 <= c1)
+            fila[ix1 - c0] += (float)(x1 - (double)ix1) * ancho;
+    }
+}
+
+static inline void cov_seg_v(float *cov, int w, int r0, int r1, int c0, int c1,
+                             double x, double y0, double y1, float ancho) {
+    int ix = (int)floor(x);
+    if (ix < c0 || ix > c1) return;
+    if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+    if (y1 <= (double)r0 || y0 >= (double)r1) return;
+    if (y0 < (double)r0) y0 = (double)r0;
+    if (y1 > (double)r1) y1 = (double)r1;
+    int iy0 = (int)floor(y0);
+    int iy1 = (int)floor(y1);
+    if (iy1 >= r1) iy1 = r1 - 1;
+    int col = ix - c0;
+    if (iy0 == iy1) {
+        cov[(size_t)(iy0 - r0) * (size_t)w + (size_t)col] += (float)(y1 - y0) * ancho;
+    } else {
+        cov[(size_t)(iy0 - r0) * (size_t)w + (size_t)col] += (float)((double)(iy0 + 1) - y0) * ancho;
+        for (int y = iy0 + 1; y < iy1; y++)
+            cov[(size_t)(y - r0) * (size_t)w + (size_t)col] += ancho;
+        if (iy1 > iy0 && iy1 < r1)
+            cov[(size_t)(iy1 - r0) * (size_t)w + (size_t)col] += (float)(y1 - (double)iy1) * ancho;
+    }
+}
+
+// Camino rápido analítico para trazos muy finos (<= 0,5 px) sobre rutas largas
+// formadas exclusivamente por segmentos alineados con los ejes: acumula cobertura
+// exacta en la banda sin generar millones de contornos ni aristas.
+static int trazo_segs_eje_finos_u8(Pintor *p, const Ruta *r, int y0, int y1, double ancho) {
+    if (r->n < 256 || ancho > 0.5 || p->lienzo->formato != LIENZO_U8 || p->mascara) return 0;
+    if (fabs(p->m.b) > 1e-9 || fabs(p->m.c) > 1e-9) return 0;
+    Lienzo *l = p->lienzo;
+    int r0 = y0 < 0 ? 0 : y0;
+    int r1 = y1 > l->alto ? l->alto : y1;
+    int c0 = 0, c1 = l->ancho - 1;
+    if (p->hay_clip) {
+        int cr0 = (int)floor(p->clip.y0), cr1 = (int)ceil(p->clip.y1);
+        int cc0 = (int)floor(p->clip.x0), cc1 = (int)ceil(p->clip.x1) - 1;
+        if (cr0 > r0) r0 = cr0;
+        if (cr1 < r1) r1 = cr1;
+        if (cc0 > c0) c0 = cc0;
+        if (cc1 < c1) c1 = cc1;
+    }
+    if (r0 >= r1 || c0 > c1) return 1;
+
+    // Verifica rápidamente que toda la ruta son segmentos eje-alineados (M/L/H/V/CERRAR).
+    Punto ini = {0, 0}, act = {0, 0};
+    int ip = 0;
+    for (int i = 0; i < r->n; i++) {
+        uint8_t cmd = r->cmd[i];
+        if (cmd == CMD_MOVER) {
+            ini = act = ruta_punto(r, ip++);
+        } else if (cmd == CMD_LINEA) {
+            Punto q = ruta_punto(r, ip++);
+            if (fabs(q.x - act.x) > 1e-6 && fabs(q.y - act.y) > 1e-6) return 0;
+            act = q;
+        } else if (cmd == CMD_CERRAR) {
+            if (fabs(ini.x - act.x) > 1e-6 && fabs(ini.y - act.y) > 1e-6) return 0;
+            act = ini;
+        } else {
+            return 0;
+        }
+    }
+
+    int w = c1 - c0 + 1, h = r1 - r0;
+    size_t n = (size_t)w * (size_t)h;
+    if (n > (16u << 20)) return 0;
+    float *cov = a_calloc(n, sizeof(float));
+    if (!cov) return 0;
+
+    double ma = p->m.a, md = p->m.d, me = p->m.e, mf = p->m.f;
+    float aw = (float)ancho;
+    ip = 0;
+    ini = act = (Punto){0, 0};
+    for (int i = 0; i < r->n; i++) {
+        uint8_t cmd = r->cmd[i];
+        if (cmd == CMD_MOVER) {
+            Punto q = ruta_punto(r, ip++);
+            ini = act = (Punto){ma * q.x + me, md * q.y + mf};
+        } else if (cmd == CMD_LINEA) {
+            Punto q = ruta_punto(r, ip++);
+            Punto qd = {ma * q.x + me, md * q.y + mf};
+            if (fabs(qd.y - act.y) <= fabs(qd.x - act.x))
+                cov_seg_h(cov, w, r0, r1, c0, c1, act.x, qd.x, act.y, aw);
+            else
+                cov_seg_v(cov, w, r0, r1, c0, c1, act.x, act.y, qd.y, aw);
+            act = qd;
+        } else if (cmd == CMD_CERRAR) {
+            if (fabs(ini.y - act.y) <= fabs(ini.x - act.x))
+                cov_seg_h(cov, w, r0, r1, c0, c1, act.x, ini.x, act.y, aw);
+            else
+                cov_seg_v(cov, w, r0, r1, c0, c1, act.x, act.y, ini.y, aw);
+            act = ini;
+        }
+    }
+
+    uint32_t srgb = color_a_8(p->trazo);
+    int sr = (int)(srgb & 255), sg = (int)((srgb >> 8) & 255);
+    int sb = (int)((srgb >> 16) & 255), sa = (int)((srgb >> 24) & 255);
+    float op = p->opacidad;
+    if (op > 1.0f) op = 1.0f;
+    if (op > 0.0f) {
+        uint8_t *datos = (uint8_t *)l->datos;
+        int paso = l->paso;
+        for (int y = r0; y < r1; y++) {
+            const float *cf = cov + (size_t)(y - r0) * (size_t)w;
+            uint8_t *df = datos + (size_t)y * (size_t)paso + (size_t)c0 * 4u;
+            for (int x = 0; x < w; x++, df += 4) {
+                float c = cf[x];
+                if (c <= 0.0f) continue;
+                if (c > 1.0f) c = 1.0f;
+                int aa = (int)(c * 255.0f * op + 0.5f);
+                if (aa <= 0) continue;
+                if (aa > 255) aa = 255;
+                int inv = 255 - aa;
+                df[0] = (uint8_t)div255(sr * aa + df[0] * inv);
+                df[1] = (uint8_t)div255(sg * aa + df[1] * inv);
+                df[2] = (uint8_t)div255(sb * aa + df[2] * inv);
+                df[3] = (uint8_t)div255(sa * aa + df[3] * inv);
+            }
+        }
+    }
+    free(cov);
+    return 1;
+}
+
 void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
     if (!p || !p->lienzo || !r || r->n == 0) return;
     if (r->rota) return;  // camino truncado: no se pinta a medias
@@ -3380,6 +3526,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         if (duty < 0) duty = 0;
         if (trazo_recto_u8(p, r, y0, y1, mitad, (float)duty)) return;
     }
+    if (!con_guion && ancho <= 0.5 && trazo_segs_eje_finos_u8(p, r, y0, y1, ancho)) return;
     // Holgura de la banda: el contorno del trazo sobresale como mucho el
     // inglete (mitad * límite) o el remate (mitad).
     Banda banda = {(double)y0, (double)y1, mitad * p->limite + 1.0};

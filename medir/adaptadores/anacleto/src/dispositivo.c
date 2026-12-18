@@ -1005,11 +1005,12 @@ static void banda_rellenar(void *ctx, int i, int n) {
     const TareaBanda *t = (const TareaBanda *)ctx;
     Pintor *p = pintor_nuevo(t->lienzo);
     if (!p) return;
+    Rect b = banda_de(t, i);
     pintor_matriz(p, t->m);
     pintor_color_relleno(p, t->color);
     pintor_color_trazo(p, t->color);
-    pintor_clip_rect(p, banda_de(t, i));
-    pintor_rellenar(p, t->ruta, (ReglaRelleno)t->regla);
+    pintor_clip_rect(p, b);
+    pintor_rellenar_rango(p, t->ruta, (ReglaRelleno)t->regla, (int)floor(b.y0), (int)ceil(b.y1));
     pintor_libre(p);
 }
 
@@ -1018,6 +1019,7 @@ static void banda_trazar(void *ctx, int i, int n) {
     const TareaBanda *t = (const TareaBanda *)ctx;
     Pintor *p = pintor_nuevo(t->lienzo);
     if (!p) return;
+    Rect b = banda_de(t, i);
     pintor_matriz(p, t->m);
     pintor_color_relleno(p, t->color);
     pintor_color_trazo(p, t->color);
@@ -1026,8 +1028,8 @@ static void banda_trazar(void *ctx, int i, int n) {
     pintor_extremo(p, (TipoExtremo)t->extremo);
     pintor_union(p, (TipoUnion)t->union_);
     pintor_limite_miter(p, t->inglete);
-    pintor_clip_rect(p, banda_de(t, i));
-    pintor_trazar(p, t->ruta);
+    pintor_clip_rect(p, b);
+    pintor_trazar_rango(p, t->ruta, (int)floor(b.y0), (int)ceil(b.y1));
     pintor_libre(p);
 }
 
