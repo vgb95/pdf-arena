@@ -18,6 +18,8 @@
 // comprobar que el aplanado se comparte entre bandas.
 extern long raster_pruebas_aplanados(void);
 extern void raster_pruebas_reiniciar(void);
+extern void raster_pruebas_pedir_fila(int fila);
+extern int raster_pruebas_cruces(double *xa, double *xb, int *ya, int *yb, int *dir, int max);
 #endif
 
 static int fallos;
@@ -1649,6 +1651,8 @@ static int diag_w(const DiagSub *s, int ns, double px, double py) {
     return d;
 }
 
+static int diag_fila = -1;  // fila cuyos cruces se vuelcan (si >= 0)
+
 static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub *s, int ns) {
     Lienzo *l = lienzo_nuevo(ancho, alto);
     Pintor *p = pintor_nuevo(l);
@@ -1658,7 +1662,21 @@ static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub 
         for (int i = 1; i < s[k].n; i++) ruta_linea(r, s[k].v[i].x, s[k].v[i].y);
         ruta_cerrar(r);
     }
+#ifdef ANACLETO_PRUEBAS
+    if (diag_fila >= 0) raster_pruebas_pedir_fila(diag_fila);
+#endif
     pintor_rellenar(p, r, REGLA_NO_NULA);
+#ifdef ANACLETO_PRUEBAS
+    if (diag_fila >= 0) {
+        double xa[64], xb[64];
+        int ya[64], yb[64], dir[64];
+        int nc = raster_pruebas_cruces(xa, xb, ya, yb, dir, 64);
+        printf("  cruces de la fila %d (%d):\n", diag_fila, nc);
+        for (int i = 0; i < nc; i++)
+            printf("    [%d] x %.2f..%.2f y %d..%d dir %d\n", i, xa[i], xb[i], ya[i], yb[i],
+                   dir[i]);
+    }
+#endif
     printf("diag %s\n", nombre);
     long suma = 0, suma_ref = 0;
     for (int y = 0; y < alto; y++) {
@@ -1708,7 +1726,9 @@ static void prueba_diag(void) {
         for (int j = 0; j <= k; j++)
             v[n++] = (Punto){16 + h * cos(2 * pi * j / k), 16 + h * sin(2 * pi * j / k)};
         DiagSub s = {v, n};
+        diag_fila = 15;
         diag_compara("disco r=4 en (16,16)", 32, 32, &s, 1);
+        diag_fila = -1;
     }
     // 2. Unión redonda del codo (10,10)-(30,10)-(30,30), grosor 8.
     {
@@ -1724,7 +1744,9 @@ static void prueba_diag(void) {
             u[n++] = (Punto){30 + h * cos(ang), 10 + h * sin(ang)};
         }
         DiagSub s[3] = {{a, 4}, {b, 4}, {u, n}};
+        diag_fila = 7;
         diag_compara("union redonda codo", 40, 40, s, 3);
+        diag_fila = -1;
     }
     // 3. Rectángulo 8x4 girado 45 grados.
     {

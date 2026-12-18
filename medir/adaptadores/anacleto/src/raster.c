@@ -1540,8 +1540,43 @@ static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int 
     if (nr) vierte_racha(rz, fila, racha0, alfas, nr);
 }
 
+#ifdef ANACLETO_PRUEBAS
+// Cruces de una fila para las pruebas: se pide una fila y barre_fila copia los
+// suyos. Diagnóstico; no forma parte de la API.
+static int pruebas_fila_pedida = -1;
+static Cruce pruebas_cruces[4096];
+static int pruebas_n_cruces;
+
+void raster_pruebas_pedir_fila(int fila) {
+    pruebas_fila_pedida = fila;
+    pruebas_n_cruces = 0;
+}
+
+int raster_pruebas_cruces(double *xa, double *xb, int *ya, int *yb, int *dir, int max) {
+    int n = pruebas_n_cruces < max ? pruebas_n_cruces : max;
+    for (int i = 0; i < n; i++) {
+        if (xa) xa[i] = (double)pruebas_cruces[i].xa / (double)UNO;
+        if (xb) xb[i] = (double)pruebas_cruces[i].xb / (double)UNO;
+        if (ya) ya[i] = pruebas_cruces[i].ya;
+        if (yb) yb[i] = pruebas_cruces[i].yb;
+        if (dir) dir[i] = pruebas_cruces[i].dir;
+    }
+    return n;
+}
+#endif
+
 static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1, int n_act,
                        int64_t ytop) {
+#ifdef ANACLETO_PRUEBAS
+    // Volcado de cruces pedido por las pruebas: copia los de esta fila.
+    if (fila == pruebas_fila_pedida) {
+        pruebas_n_cruces = n_act < (int)(sizeof pruebas_cruces / sizeof pruebas_cruces[0])
+                               ? n_act
+                               : (int)(sizeof pruebas_cruces / sizeof pruebas_cruces[0]);
+        memcpy(pruebas_cruces, rz->memoria->cruces,
+               sizeof(Cruce) * (size_t)pruebas_n_cruces);
+    }
+#endif
     // No nula: se separan los tramos de devanado positivo y negativo. Par-impar:
     // solo cuentan los tramos de paridad impar, todos con signo positivo.
     Acumulador ac = {rz->memoria->dif,
