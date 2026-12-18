@@ -69,7 +69,7 @@ Para añadir [El Puntillista](medir/adaptadores/puntillista/README.md) a la aren
 <!-- arena:inicio -->
 **Los resultados, prueba a prueba y con filtro de lectores, están en [la web de la arena](https://devruso-php-caca.github.io/pdf-arena/).**
 
-Última ronda: 15 lectores en un Apple M1 Pro, 32 GB, con la semilla `860008013`. Cada prueba arranca el lector en un proceso nuevo, abre el PDF y dibuja una página con el lado mayor a 1000 px; se corta a los 5 min o si pasa de 24 GB de memoria.
+Última ronda: 16 lectores en un Apple M1 Pro, 32 GB, con la semilla `860008013`. Cada prueba arranca el lector en un proceso nuevo, abre el PDF y dibuja una página con el lado mayor a 1000 px; se corta a los 5 min o si pasa de 24 GB de memoria.
 
 Terminar sin error no es dibujar bien. Cada miniatura es lo que devolvió el lector: las marcadas en rojo son los N/A, y donde no hay imagen se indica por qué. La primera fila es la respuesta correcta de los PDFs en los que se puede calcular sin ningún lector (`medir/referencia.py`).
 
