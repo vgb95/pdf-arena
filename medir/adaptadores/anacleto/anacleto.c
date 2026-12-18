@@ -175,15 +175,25 @@ int main(int argc, char **argv) {
     // pdf_pagina, que recorre el árbol desde la raíz cada vez. El índice entra
     // en el tiempo de apertura: se paga una sola vez y evita un recorrido por
     // página pedida.
+    // Si el nodo raíz declara un /Count válido, lo usamos en O(1) para abrir
+    // sin recorrer todo el árbol (clave en documentos de 1 M de páginas); cada
+    // petición posterior resuelve la página con pdf_pagina (que conserva su
+    // propia caché LRU y su índice si hace falta).
     Arbol *arbol = NULL;
     const PdfObj *raiz = pdf_raiz_paginas(doc);
-    if (!raiz) raiz = pdf_catalogo(doc);
     int n = 0;
-    if (raiz && arbol_abrir(doc, raiz, &arbol) == A_OK) {
-        n = arbol_paginas(arbol);
+    const PdfObj *cuenta_obj = raiz ? pdf_dict_get(raiz, "Count") : NULL;
+    double cuenta_d = cuenta_obj ? pdf_num(cuenta_obj, 0.0) : 0.0;
+    if (cuenta_d >= 1.0 && cuenta_d <= 2.0e9 && isfinite(cuenta_d)) {
+        n = (int)cuenta_d;
     } else {
-        arbol = NULL;  // arbol_abrir ya lo deja a NULL y libera lo suyo al fallar
-        n = pdf_paginas(doc);
+        if (!raiz) raiz = pdf_catalogo(doc);
+        if (raiz && arbol_abrir(doc, raiz, &arbol) == A_OK) {
+            n = arbol_paginas(arbol);
+        } else {
+            arbol = NULL;  // arbol_abrir ya lo deja a NULL y libera lo suyo al fallar
+            n = pdf_paginas(doc);
+        }
     }
     if (n < 0) n = 0;
     evento_abrir(ahora() - t, n);

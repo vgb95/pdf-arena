@@ -40,8 +40,9 @@
 #else
 #define PDF_DESCOMPRIMIDO_MAX ((size_t)8 << 30)  // bytes de un flujo decodificado
 #endif
-#define PDF_OBJSTM_BYTES_MAX ((size_t)64 << 20)  // caché LRU de object streams
-#define PDF_OBJSTM_ENTRADAS_MAX 8
+#define PDF_OBJSTM_BYTES_MAX ((size_t)192 << 20)  // caché LRU de object streams
+#define PDF_OBJSTM_ENTRADAS_MAX 4096
+#define PDF_OBJSTM_HASH 8192  // potencia de 2 >= 2 * PDF_OBJSTM_ENTRADAS_MAX
 #define PDF_SECCIONES_XREF_MAX 256
 #define PDF_PASOS_RESOLVER_MAX 64
 #define PDF_ANCESTROS_MAX ((size_t)4 << 20)
@@ -170,6 +171,7 @@ typedef struct EntradaStm {
     uint8_t *datos;
     size_t n;
     struct EntradaStm *ant, *sig;
+    struct EntradaStm *h_sig;  // cadena en tabla hash lru_hash
 } EntradaStm;
 
 // Conjunto de punteros con sondeo lineal: corta ciclos y subárboles repetidos
@@ -214,6 +216,7 @@ struct PdfDoc {
     Arena arena;
 
     EntradaStm *lru_cabeza, *lru_cola;
+    EntradaStm *lru_hash[PDF_OBJSTM_HASH];
     size_t lru_bytes;
     int lru_cuenta;
 
@@ -1317,6 +1320,23 @@ static uint8_t *decodificar_flujo(PdfDoc *d, const PdfObj *f, size_t *n_out) {
 
 // ------------------------------------------------------------------ object streams
 
+static inline size_t lru_bucket(uint32_t num) {
+    uint32_t x = num * 2654435761u;
+    return (size_t)(x >> 19) & (PDF_OBJSTM_HASH - 1);
+}
+
+static void lru_hash_quitar(PdfDoc *d, EntradaStm *victima) {
+    EntradaStm **pp = &d->lru_hash[lru_bucket(victima->num)];
+    while (*pp) {
+        if (*pp == victima) {
+            *pp = victima->h_sig;
+            victima->h_sig = NULL;
+            return;
+        }
+        pp = &(*pp)->h_sig;
+    }
+}
+
 static int lru_insertar(PdfDoc *d, uint32_t num, uint8_t *datos, size_t n) {
     EntradaStm *e = a_malloc(sizeof *e);
     if (!e) return 0;
@@ -1328,6 +1348,9 @@ static int lru_insertar(PdfDoc *d, uint32_t num, uint8_t *datos, size_t n) {
     if (d->lru_cabeza) d->lru_cabeza->ant = e;
     else d->lru_cola = e;
     d->lru_cabeza = e;
+    size_t b = lru_bucket(num);
+    e->h_sig = d->lru_hash[b];
+    d->lru_hash[b] = e;
     d->lru_bytes += n;
     d->lru_cuenta++;
     // Se expulsa por la cola; la entrada recién metida solo cae si es la única.
@@ -1338,6 +1361,7 @@ static int lru_insertar(PdfDoc *d, uint32_t num, uint8_t *datos, size_t n) {
         d->lru_cola = victima->ant;
         if (d->lru_cola) d->lru_cola->sig = NULL;
         else d->lru_cabeza = NULL;
+        lru_hash_quitar(d, victima);
         d->lru_bytes -= victima->n;
         d->lru_cuenta--;
         free(victima->datos);
@@ -1347,7 +1371,7 @@ static int lru_insertar(PdfDoc *d, uint32_t num, uint8_t *datos, size_t n) {
 }
 
 static uint8_t *lru_buscar(PdfDoc *d, uint32_t num, size_t *n) {
-    for (EntradaStm *e = d->lru_cabeza; e; e = e->sig) {
+    for (EntradaStm *e = d->lru_hash[lru_bucket(num)]; e; e = e->h_sig) {
         if (e->num != num) continue;
         if (e->ant) {  // mover al frente
             e->ant->sig = e->sig;
