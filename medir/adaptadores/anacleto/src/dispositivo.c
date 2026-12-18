@@ -252,6 +252,9 @@ typedef struct {
     const PdfObj *objeto;
     Patron *patron;
     uint8_t *contenido;
+    Color media;
+    int tiene_media;
+    int calculando_media;
 } PatronConstruido;
 
 struct DispositivoAnacleto {
@@ -280,6 +283,7 @@ struct DispositivoAnacleto {
     // Patrones de mosaico construidos desde sus objetos PDF, por objeto.
     PatronConstruido *patrones;
     int n_patrones, cap_patrones;
+    int solo_media;           // 1 mientras se calcula el color medio de una celda
     int profundidad_mascara;  // /SMask que se están pintando ahora mismo
     // Caché de texturas de grupos repetidos.
     Textura *texturas;
@@ -2022,25 +2026,25 @@ static const PdfObj *resolver_en(DispositivoAnacleto *d, const PdfObj *o) {
 //
 // Los sombreados de patrón (/PatternType 2) no tienen celda que interpretar y
 // no se construyen: se dejan sin pintar.
-static Patron *patron_de_objeto(DispositivoAnacleto *d, const PdfObj *obj, int profundidad) {
-    if (!d || !obj || profundidad > PATRON_PROFUNDIDAD) return NULL;
+static int patron_indice_de(DispositivoAnacleto *d, const PdfObj *obj, int profundidad) {
+    if (!d || !obj || profundidad > PATRON_PROFUNDIDAD) return -1;
     for (int i = 0; i < d->n_patrones; i++)
-        if (d->patrones[i].objeto == obj) return d->patrones[i].patron;
-    if (d->n_patrones >= PATRONES_MAX) return NULL;
+        if (d->patrones[i].objeto == obj) return i;
+    if (d->n_patrones >= PATRONES_MAX) return -1;
     int tipo = pdf_tipo(obj);
-    if (tipo != PDF_DIC && tipo != PDF_STREAM) return NULL;
-    if ((int)pdf_num(pdf_dict_get(obj, "PatternType"), 1) != 1) return NULL;
+    if (tipo != PDF_DIC && tipo != PDF_STREAM) return -1;
+    if ((int)pdf_num(pdf_dict_get(obj, "PatternType"), 1) != 1) return -1;
 
     if (d->n_patrones == d->cap_patrones) {
         int cap = d->cap_patrones ? d->cap_patrones * 2 : 16;
         if (cap > PATRONES_MAX) cap = PATRONES_MAX;
         PatronConstruido *q = a_realloc(d->patrones, (size_t)cap * sizeof *q);
-        if (!q) return NULL;
+        if (!q) return -1;
         d->patrones = q;
         d->cap_patrones = cap;
     }
     Patron *p = patron_nuevo();
-    if (!p) return NULL;
+    if (!p) return -1;
     Rect caja = {0, 0, 1, 1};
     rect_de_array(pdf_dict_get(obj, "BBox"), &caja);
     patron_bbox(p, caja);
@@ -2056,31 +2060,143 @@ static Patron *patron_de_objeto(DispositivoAnacleto *d, const PdfObj *obj, int p
     // Se guarda antes de bajar: un ciclo del PDF (/A contiene /A) reencuentra
     // este mismo patrón y termina por el límite de profundidad.
     int entrada = d->n_patrones++;
+    memset(&d->patrones[entrada], 0, sizeof d->patrones[entrada]);
     d->patrones[entrada].objeto = obj;
     d->patrones[entrada].patron = p;
     d->patrones[entrada].contenido = datos;
 
     const PdfObj *recursos = pdf_dict_get(obj, "Resources");
     const PdfObj *hijos = recursos ? pdf_dict_get(recursos, "Pattern") : NULL;
-    int n_hijos = 0;
     for (int i = 0; hijos && pdf_dict_en(hijos, i, NULL, NULL); i++) {
         const char *nombre = NULL;
         const PdfObj *valor = NULL;
         if (!pdf_dict_en(hijos, i, &nombre, &valor) || !nombre || !nombre[0] || !valor)
             continue;
-        if (patron_de_objeto(d, resolver_en(d, valor), profundidad + 1)) n_hijos++;
+        int hi = patron_indice_de(d, resolver_en(d, valor), profundidad + 1);
+        if (hi >= 0) {
+            // El color medio exacto ya integra los hijos: peso 0 para que
+            // patron.c devuelva directamente el fondo exacto del patrón.
+            patron_hijo(d->patrones[entrada].patron, nombre, d->patrones[hi].patron, 0.0);
+        }
     }
-    // Peso igual para todos: sin interpretar el contenido no se sabe qué parte
-    // de la celda tapa cada hijo, y solo se usa para el color medio.
-    for (int i = 0; n_hijos > 0 && pdf_dict_en(hijos, i, NULL, NULL); i++) {
-        const char *nombre = NULL;
-        const PdfObj *valor = NULL;
-        if (!pdf_dict_en(hijos, i, &nombre, &valor) || !nombre || !nombre[0] || !valor)
-            continue;
-        Patron *hijo = patron_de_objeto(d, resolver_en(d, valor), profundidad + 1);
-        if (hijo) patron_hijo(p, nombre, hijo, 1.0 / (double)n_hijos);
+    return entrada;
+}
+
+// Calcula (y memoriza) el color medio exacto de una celda de patrón
+// renderizándola una sola vez en un lienzo pequeño; los hijos anidados se
+// sustituyen por su propio color medio ya calculado (programación dinámica).
+static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj,
+                                       int profundidad) {
+    int idx = patron_indice_de(d, obj, profundidad);
+    if (idx < 0) return (Color){0, 0, 0, 0};
+    if (d->patrones[idx].tiene_media) return d->patrones[idx].media;
+    if (d->patrones[idx].calculando_media) return (Color){0, 0, 0, 0};
+    d->patrones[idx].calculando_media = 1;
+
+    Patron *p = d->patrones[idx].patron;
+    size_t len = 0;
+    const uint8_t *datos = patron_contenido_de(p, &len);
+    const void *recursos = patron_recursos_de(p);
+    Rect caja = patron_bbox_de(p);
+    double bw = caja.x1 - caja.x0, bh = caja.y1 - caja.y0;
+    double sx = fabs(patron_xstep_de(p)), sy = fabs(patron_ystep_de(p));
+    if (sx > 1e-12 && bw > sx) bw = sx;
+    if (sy > 1e-12 && bh > sy) bh = sy;
+
+    Color media = {0, 0, 0, 0};
+    if (datos && len > 0 && bw > 0 && bh > 0 && isfinite(bw) && isfinite(bh)) {
+        // Primero asegurar el color medio de todos los hijos (bottom-up).
+        size_t nh = patron_num_hijos(p);
+        for (size_t i = 0; i < nh; i++) {
+            const char *hn = NULL;
+            const Patron *hp = patron_hijo_en(p, i, &hn, NULL);
+            if (!hp) continue;
+            for (int j = 0; j < d->n_patrones; j++) {
+                if (d->patrones[j].patron == hp) {
+                    (void)patron_color_medio_exacto(d, d->patrones[j].objeto, profundidad + 1);
+                    break;
+                }
+            }
+        }
+        // Renderizar la celda una vez sobre 100×100 (o 64×64) con solo_media = 1.
+        const int L = 64;
+        Lienzo *tmp = lienzo_nuevo(L, L);
+        if (tmp) {
+            Lienzo *dest_ant = d->destino;
+            Punto orig_ant = d->origen;
+            Rect sucio_ant = d->sucio;
+            Pintor *pincel_ant = d->pincel;
+            Lienzo *pl_ant = d->pincel_lienzo;
+            int solo_ant = d->solo_media;
+            int saltar_ant = d->saltar;
+            size_t base_n = d->n_estado;
+
+            dispositivo_guardar(&d->base);
+            if (d->n_estado > base_n) {
+                d->destino = tmp;
+                d->origen = (Punto){0, 0};
+                d->sucio = rect_vacio();
+                d->pincel = NULL;
+                d->pincel_lienzo = NULL;
+                d->solo_media = 1;
+                d->saltar = 0;
+
+                Estado *e = estado_actual(d);
+                e->ctm = (Matriz){(double)L / bw, 0, 0, (double)L / bh,
+                                  -caja.x0 * (double)L / bw, -caja.y0 * (double)L / bh};
+                e->clip = (Rect){0, 0, (double)L, (double)L};
+                e->opacidad_r = 1.0;
+                e->opacidad_t = 1.0;
+
+                contenido_ejecutar_bytes(d->doc, datos, len, (PdfObj *)recursos,
+                                         &d->base, d, NULL);
+
+                while (d->n_estado > base_n) dispositivo_restaurar(&d->base);
+            }
+            if (d->pincel) pintor_libre(d->pincel);
+            d->destino = dest_ant;
+            d->origen = orig_ant;
+            d->sucio = sucio_ant;
+            d->pincel = pincel_ant;
+            d->pincel_lienzo = pl_ant;
+            d->solo_media = solo_ant;
+            d->saltar = saltar_ant;
+
+            double sr = 0, sg = 0, sb = 0, sa = 0;
+            const uint8_t *px = lienzo_datos_const(tmp);
+            int paso = lienzo_paso(tmp);
+            for (int y = 0; y < L; y++) {
+                const uint8_t *fila = px + (size_t)y * (size_t)paso;
+                for (int x = 0; x < L; x++) {
+                    sr += fila[x * 4];
+                    sg += fila[x * 4 + 1];
+                    sb += fila[x * 4 + 2];
+                    sa += fila[x * 4 + 3];
+                }
+            }
+            double inv = 1.0 / (255.0 * (double)L * (double)L);
+            media = (Color){(float)(sr * inv), (float)(sg * inv),
+                            (float)(sb * inv), (float)(sa * inv)};
+            lienzo_libre(tmp);
+        }
     }
-    return p;
+    // Reindexar por si d->patrones creció durante la recursión.
+    idx = patron_indice_de(d, obj, profundidad);
+    if (idx >= 0) {
+        d->patrones[idx].media = media;
+        d->patrones[idx].tiene_media = 1;
+        d->patrones[idx].calculando_media = 0;
+        patron_fondo(d->patrones[idx].patron, media);
+    }
+    return media;
+}
+
+static Patron *patron_de_objeto(DispositivoAnacleto *d, const PdfObj *obj, int profundidad) {
+    int idx = patron_indice_de(d, obj, profundidad);
+    if (idx < 0) return NULL;
+    if (!d->patrones[idx].tiene_media)
+        (void)patron_color_medio_exacto(d, obj, profundidad);
+    return d->patrones[idx].patron;
 }
 
 // Pinta el contenido de una celda de patrón con su matriz (espacio del patrón
@@ -2141,6 +2257,11 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
     Rect area = rect_interseca(caja_transformada(r->caja, e->ctm),
                                recorte_operacion(d, e, clip));
     if (rect_vacio_p(area)) return;
+    if (d->solo_media) {
+        Color media = patron_color_medio_exacto(d, patron->objeto, 0);
+        rellenar(ctx, r, regla, media, 1.0, clip);
+        return;
+    }
     Patron *p = patron_de_objeto(d, patron->objeto, 0);
     if (!p) return;
     if (!d->pintor_patron) {
