@@ -963,6 +963,8 @@ static Rect recorte_operacion(DispositivoAnacleto *d, Estado *e, const Clip *cli
 static Ruta *ruta_raster_de(const RutaContenido *rc) {
     Ruta *r = ruta_nueva();
     if (!r || !rc) return r;
+    if (rc->n > 64 && rc->n <= (size_t)INT_MAX)
+        ruta_reservar(r, (int)rc->n);
     for (size_t i = 0; i < rc->n; i++) {
         const Segmento *s = &rc->seg[i];
         switch (s->tipo) {
@@ -2230,8 +2232,8 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
                 }
             }
         }
-        // Renderizar la celda una vez sobre 100×100 (o 64×64) con solo_media = 1.
-        const int L = 64;
+        // Renderizar la celda una vez sobre 128×128 con solo_media = 1.
+        const int L = 128;
         Lienzo *tmp = lienzo_nuevo(L, L);
         if (tmp) {
             Lienzo *dest_ant = d->destino;
@@ -2579,18 +2581,20 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
                 sp[c] = (uint8_t)((p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11 + 32768) >> 16);
             unsigned sa = sp[3];
             if (sa == 0) continue;
-            float cov = ((float)sa / 255.0f) * ((float)ma / 255.0f) * op;
-            if (cov >= 0.999f) {
+            unsigned k_q = (unsigned)((ma * (int)(op * 255.0f + 0.5f) + 127) / 255);
+            unsigned cov = (sa * k_q + 127) / 255;
+            if (cov >= 255) {
                 df[0] = sp[0]; df[1] = sp[1]; df[2] = sp[2]; df[3] = 255;
-            } else {
-                float k = ((float)ma / 255.0f) * op;
-                float ia = 1.0f - cov;
-                for (int c = 0; c < 3; c++) {
-                    float v = (float)sp[c] * k + (float)df[c] * ia;
-                    df[c] = v >= 255.0f ? 255 : (uint8_t)(v + 0.5f);
-                }
-                float va = cov * 255.0f + (float)df[3] * ia;
-                df[3] = va >= 255.0f ? 255 : (uint8_t)(va + 0.5f);
+            } else if (cov > 0) {
+                unsigned ia = 255 - cov;
+                unsigned r_v = (sp[0] * k_q + df[0] * ia + 127) / 255;
+                unsigned g_v = (sp[1] * k_q + df[1] * ia + 127) / 255;
+                unsigned b_v = (sp[2] * k_q + df[2] * ia + 127) / 255;
+                unsigned a_v = (255 * cov + df[3] * ia + 127) / 255;
+                df[0] = r_v > 255 ? 255 : (uint8_t)r_v;
+                df[1] = g_v > 255 ? 255 : (uint8_t)g_v;
+                df[2] = b_v > 255 ? 255 : (uint8_t)b_v;
+                df[3] = a_v > 255 ? 255 : (uint8_t)a_v;
             }
         }
     }
@@ -2627,7 +2631,7 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
         rellenar(ctx, r, regla, patron_fondo_de(p), e->opacidad_relleno, clip);
         return;
     }
-    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 64.0) {
+    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 128.0) {
         int idx_p = patron_indice_de(d, patron->objeto, 0);
         if (idx_p >= 0 && d->patrones[idx_p].tex &&
             patron_pintar_tex(d, &d->patrones[idx_p], m_pat, r, regla, e->ctm,
@@ -2755,19 +2759,21 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                             if (mmin <= -0.5) continue;
                             unsigned sa = sf[3];
                             if (sa == 0) continue;
-                            float ma = mmin >= 0.5 ? 1.0f : (float)(mmin + 0.5);
-                            float k = ma * op;
-                            float cov = ((float)sa / 255.0f) * k;
-                            if (cov >= 0.999f) {
+                            unsigned ma = mmin >= 0.5 ? 255u : (unsigned)((mmin + 0.5) * 255.0 + 0.5);
+                            unsigned k_q = (ma * (unsigned)(op * 255.0f + 0.5f) + 127u) / 255u;
+                            unsigned cov = (sa * k_q + 127u) / 255u;
+                            if (cov >= 255u) {
                                 df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = 255;
-                            } else {
-                                float ia = 1.0f - cov;
-                                for (int c = 0; c < 3; c++) {
-                                    float v = (float)sf[c] * k + (float)df[c] * ia;
-                                    df[c] = v >= 255.0f ? 255 : (uint8_t)(v + 0.5f);
-                                }
-                                float va = cov * 255.0f + (float)df[3] * ia;
-                                df[3] = va >= 255.0f ? 255 : (uint8_t)(va + 0.5f);
+                            } else if (cov > 0u) {
+                                unsigned ia = 255u - cov;
+                                unsigned r_v = (sf[0] * k_q + df[0] * ia + 127u) / 255u;
+                                unsigned g_v = (sf[1] * k_q + df[1] * ia + 127u) / 255u;
+                                unsigned b_v = (sf[2] * k_q + df[2] * ia + 127u) / 255u;
+                                unsigned a_v = (255u * cov + df[3] * ia + 127u) / 255u;
+                                df[0] = r_v > 255u ? 255 : (uint8_t)r_v;
+                                df[1] = g_v > 255u ? 255 : (uint8_t)g_v;
+                                df[2] = b_v > 255u ? 255 : (uint8_t)b_v;
+                                df[3] = a_v > 255u ? 255 : (uint8_t)a_v;
                             }
                         }
                     }

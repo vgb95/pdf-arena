@@ -360,6 +360,35 @@ void ruta_reiniciar(Ruta *r) {
     r->generacion++;
 }
 
+// Reserva sitio previo para `capacidad` comandos/puntos sin reallocaciones repetidas.
+void ruta_reservar(Ruta *r, int capacidad) {
+    if (!r || r->rota || capacidad <= r->cap || capacidad <= 0) return;
+    if (capacidad > RUTA_TOPE_PUNTOS) return;
+    int cap = capacidad;
+    uint8_t *c = a_realloc(r->cmd, (size_t)cap);
+    if (!c) return;
+    r->cmd = c;
+    if (!r->compacta && cap > RUTA_COMPACTA && r->np == 0) {
+        float *f = a_malloc((size_t)cap * 2 * sizeof(float));
+        if (!f) return;
+        free(r->pts.d);
+        r->pts.f = f;
+        r->compacta = 1;
+        r->cap = cap;
+        return;
+    }
+    if (r->compacta) {
+        float *f = a_realloc(r->pts.f, (size_t)cap * 2 * sizeof(float));
+        if (!f) return;
+        r->pts.f = f;
+    } else {
+        double *d = a_realloc(r->pts.d, (size_t)cap * 2 * sizeof(double));
+        if (!d) return;
+        r->pts.d = d;
+    }
+    r->cap = cap;
+}
+
 // Reserva sitio para `puntos` puntos más y `1` comando más.
 static int ruta_reserva(Ruta *r, int puntos) {
     if (r->rota) return 0;

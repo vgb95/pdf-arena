@@ -65,6 +65,7 @@ typedef struct Ruta Ruta;
 Ruta *ruta_nueva(void);
 void ruta_libre(Ruta *r);
 void ruta_reiniciar(Ruta *r);
+void ruta_reservar(Ruta *r, int capacidad);
 void ruta_mover(Ruta *r, double x, double y);
 void ruta_linea(Ruta *r, double x, double y);
 void ruta_curva(Ruta *r, double x1, double y1, double x2, double y2, double x3, double y3);
