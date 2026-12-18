@@ -205,7 +205,9 @@ jobs:
               cmd = ['/usr/bin/time', '-f', 'RSS_KB=%M CPU_U=%U CPU_S=%S',
                      bin_a, pdf, str(lado), pref, str(pag)]
               t0 = time.monotonic()
-              p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+              env = os.environ.copy()
+              env['ANACLETO_TRAZA'] = '1'
+              p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
               dt = time.monotonic() - t0
               rss = cpu = '?'
               for ln in p.stderr.splitlines():
@@ -228,8 +230,9 @@ jobs:
               print(f"[{nombre:12s}] rc={p.returncode} wall={dt:.3f}s cpu={cpu} rss={rss} {unif}")
               for ln in p.stdout.splitlines():
                   print("  ", ln)
-              if p.returncode != 0:
-                  print("  ERR:", p.stderr[-400:])
+              for ln in p.stderr.splitlines():
+                  if not ln.startswith('RSS_KB=') and not ln.startswith('memoria:') and ln.strip():
+                      print("  TR:", ln)
 
           g.gen_fractal('out/diag/fractal.pdf', 11, 300)
           medir('fractal11', 'out/diag/fractal.pdf', 1)

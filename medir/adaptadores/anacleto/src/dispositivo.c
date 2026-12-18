@@ -2012,11 +2012,12 @@ static void imagen_inline(DispositivoAnacleto *d, Estado *e, const ImagenPintada
 // mmap del PDF, evitando reservar los gigabytes descomprimidos en memoria.
 static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj,
                                        Matriz m, Rect area) {
-    if (!d->doc || !d->destino || !d->pool) return 0;
+    int tr = getenv("ANACLETO_TRAZA") != NULL;
+    if (!d->doc || !d->destino || !d->pool) { if (tr) fprintf(stderr, "gigapx: no doc/dst/pool\n"); return 0; }
     int hilos = pool_nucleos(d->pool);
     if (hilos < 1) hilos = 1;
     obj = pdf_resolver(d->doc, obj);
-    if (!obj || pdf_tipo(obj) != PDF_STREAM) return 0;
+    if (!obj || pdf_tipo(obj) != PDF_STREAM) { if (tr) fprintf(stderr, "gigapx: no stream\n"); return 0; }
     if (pdf_bool(pdf_dict_get(obj, "ImageMask"), 0)) return 0;
     if (pdf_dict_get(obj, "SMask") || pdf_dict_get(obj, "Mask")) return 0;
     const PdfObj *bo = pdf_dict_get(obj, "BitsPerComponent");
@@ -2027,7 +2028,7 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
         csn = pdf_nombre(pdf_array_get(cs, 0));
     else if (cs)
         csn = pdf_nombre(cs);
-    if (!csn || strcmp(csn, "DeviceRGB") != 0) return 0;
+    if (!csn || strcmp(csn, "DeviceRGB") != 0) { if (tr) fprintf(stderr, "gigapx: cs=%s\n", csn ? csn : "NULL"); return 0; }
     const PdfObj *dec = pdf_dict_get(obj, "Decode");
     if (dec) {
         if (pdf_tipo(dec) != PDF_ARRAY || pdf_array_len(dec) != 6) return 0;
@@ -2084,7 +2085,10 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
 
     uint8_t *rgb = a_malloc((size_t)ancho * (size_t)alto * 3u);
     if (!rgb) return 0;
-    if (inflar_paralelo_rgb8_reducir(raw, raw_n, 0, hilos, sw, sh, ancho, alto, rgb) != 0) {
+    int rc_inf = inflar_paralelo_rgb8_reducir(raw, raw_n, 0, hilos, sw, sh, ancho, alto, rgb);
+    if (tr) fprintf(stderr, "gigapx: raw_n=%zu sw=%lld sh=%lld dst=%dx%d hilos=%d rc_inf=%d\n",
+                    raw_n, (long long)sw, (long long)sh, ancho, alto, hilos, rc_inf);
+    if (rc_inf != 0) {
         free(rgb);
         return 0;
     }
@@ -3212,6 +3216,10 @@ static void grupo_fin(void *base) {
         // lienzo: la próxima vez se compone en vez de reinterpretarse.
         if (g.cacheable && g.usos >= TEXTURA_USOS_MIN && !rect_vacio_p(sucio_grupo))
             textura_guardar(d, &g);
+        if (getenv("ANACLETO_TRAZA") != NULL && g.profundidad <= 12 && d->n_grupos == 0)
+            fprintf(stderr, "grupo0: bw=%d bh=%d sucio=(%.0f,%.0f..%.0f,%.0f) area=(%.0f,%.0f..%.0f,%.0f) sin_rotar=%d tex=%d\n",
+                    g.bw, g.bh, sucio_grupo.x0, sucio_grupo.y0, sucio_grupo.x1, sucio_grupo.y1,
+                    g.area.x0, g.area.y0, g.area.x1, g.area.y1, g.sin_rotar, d->n_texturas);
         lienzo_devolver(d, g.lienzo, sucio_grupo, pincel_grupo);
     }
     if (g.lienzo_mascara)
