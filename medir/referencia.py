@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Respuestas correctas de babel, oraculo, guiones y ovillo, calculadas con numpy sin ningún lector de PDF.
+"""Respuestas correctas de babel, oraculo, firmamento, guiones y ovillo, calculadas con numpy sin ningún lector de PDF.
 
     python3 medir/referencia.py      # escribe out/medidas/referencia_*.ppm
 
@@ -100,20 +100,29 @@ def ref_babel(zoom):
 
 # ---------------------------------------------------------------- oraculo
 
-def ref_oraculo():
-    x0, x1, y0, y1 = g.ORACULO_DOM
+def ref_oraculo(dominio=g.ORACULO_DOM, trampas=False):
+    x0, x1, y0, y1 = dominio
     x, y = centros(x1 - x0)
     c = (x + (x0 + x1) / 2 + 1j * (y + (y0 + y1) / 2)).ravel()
     z, idx, n = np.zeros_like(c), np.arange(c.size), np.zeros(c.size)
-    for _ in range(ITERACIONES):
+    for i in range(ITERACIONES):
         vivos = z.real ** 2 + z.imag ** 2 < 4
         z, c, idx = z[vivos], c[vivos], idx[vivos]
         z = z * z + c
         n[idx] += 1
+        if trampas and i >= g.FIRMAMENTO_DESDE:
+            # La trampa del firmamento (senos en grados, como en PostScript): zx = 100 y deja de iterar.
+            k = g.FIRMAMENTO_K
+            t = np.sin(np.radians(k * z.real)) * np.sin(np.radians(k * z.imag)) > g.FIRMAMENTO_U
+            z[t] = 100 + 1j * z.imag[t]
     q = np.sqrt(n) * 40
     im = np.stack([(np.sin(np.radians(q + d)) + 1) / 2 for d in (0, 50, 110)], 1)
     im[n >= ITERACIONES] = 0
     return im.reshape(N, N, 3)
+
+
+def ref_firmamento():
+    return ref_oraculo(g.FIRMAMENTO_DOM, trampas=True)
 
 
 # ---------------------------------------------------------------- guiones
@@ -155,7 +164,8 @@ def main():
     out = os.path.join(RAIZ, 'out', 'medidas')
     os.makedirs(out, exist_ok=True)
     for nombre, f in [('babel_p1', lambda: ref_babel(False)), ('babel_p2', lambda: ref_babel(True)),
-                      ('oraculo_p1', ref_oraculo), ('guiones_p1', ref_guiones), ('ovillo_p1', ref_ovillo)]:
+                      ('oraculo_p1', ref_oraculo), ('firmamento_p1', ref_firmamento),
+                      ('guiones_p1', ref_guiones), ('ovillo_p1', ref_ovillo)]:
         im = (np.clip(f(), 0, 1) * 255 + 0.5).astype(np.uint8)
         with open(os.path.join(out, f'referencia_{nombre}.ppm'), 'wb') as fich:
             fich.write(b'P6\n%d %d\n255\n' % (N, N) + im.tobytes())

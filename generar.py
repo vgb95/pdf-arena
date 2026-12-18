@@ -48,6 +48,10 @@ Cada monstruo ataca un punto débil distinto:
              PostScript sin bucles que lleva 10.000 iteraciones desenrolladas y se
              evalúa en cada píxel.
 
+  firmamento El oráculo encuadrado en el cardioide, con trampas diminutas que solo se
+             activan pasadas 400 iteraciones: un cielo de estrellas dentro del negro,
+             que pierde quien rellene un bloque porque todo su borde llega al tope.
+
   guiones    Mil líneas discontinuas con guiones de una millonésima de punto: unos
              10^13 guiones. Lo que hay que ver es el tono medio de cada línea.
 
@@ -69,6 +73,7 @@ Uso:
   python3 generar.py malla --rejilla 3000
   python3 generar.py babel --pisos 42
   python3 generar.py oraculo --iteraciones 10000
+  python3 generar.py firmamento --iteraciones 10000
   python3 generar.py guiones --lineas 1000 --periodo 2e-6
   python3 generar.py ovillo --agujas 333334
 
@@ -1097,22 +1102,39 @@ def gen_oraculo(out, iteraciones=10_000, pluma=None):
     Conjunto de Mandelbrot calculado por el propio PDF: un sombreado tipo 1 cuya función
     PostScript (tipo 4, un lenguaje sin bucles) lleva desenrolladas todas las iteraciones.
     """
+    size, raw, ops = mandelbrot_pdf(out, ORACULO_DOM, iteraciones, pluma)
+    print(f"  oraculo: función PostScript de {iteraciones:,} iteraciones y {ops:,} operadores "
+          f"({human(raw)} sin comprimir) que se evalúa en cada píxel; fichero {human(size)}")
+
+
+def mandelbrot_pdf(out, dominio, iteraciones, pluma, trampa=None, desde=0):
+    """Página de 1000 x 1000 con el sombreado de Mandelbrot. Con `trampa`, cada iteración desde la
+    número `desde` (contando desde 0) lleva además ese código detrás del paso."""
     p = PDF(out, pluma=pluma)
     catalog, pages, page = p.ids(3)
-    x0, x1, y0, y1 = ORACULO_DOM
+    x0, x1, y0, y1 = dominio
     fn = p.alloc()
 
     # Con pluma, cada iteración sale de una de ocho formas equivalentes del mismo paso. Pocos cambios
     # en cada una, porque casi todos añaden operadores y la dificultad no debe depender de la semilla.
     pasos = [p.ps(ORACULO_PASO, 0.1) + "\n" for _ in range(8)] if pluma else [ORACULO_PASO]
+    con_trampa = []
+    if trampa:
+        con_trampa = ([p.ps(ORACULO_PASO + trampa, 0.1) + "\n" for _ in range(8)] if pluma
+                      else [ORACULO_PASO + trampa])
+    # Tramos de como mucho 1000 iteraciones, cada uno con sus formas posibles.
+    tramos = [(i, min(i + 1000, desde if trampa else iteraciones), pasos)
+              for i in range(0, desde if trampa else iteraciones, 1000)]
+    if trampa:
+        tramos += [(i, min(i + 1000, iteraciones), con_trampa) for i in range(desde, iteraciones, 1000)]
     ops = 0
 
     def codigo():
         nonlocal ops
         yield "{ 0 0 0\n"
-        for i in range(0, iteraciones, 1000):
-            n = min(1000, iteraciones - i)
-            trozo = "".join(pluma.r.choices(pasos, k=n)) if pluma else ORACULO_PASO * n
+        for a, b, formas in tramos:
+            n = b - a
+            trozo = "".join(pluma.r.choices(formas, k=n)) if pluma else formas[0] * n
             ops += len(trozo.replace("{", " ").replace("}", " ").split())
             yield trozo
         yield (f"pop pop 3 1 roll pop pop dup {iteraciones} ge {{pop 0 0 0}} "
@@ -1127,9 +1149,33 @@ def gen_oraculo(out, iteraciones=10_000, pluma=None):
                 f"/Resources << /Shading << /Sh {sh} 0 R >> >> /Contents {contents} >>")
     p.obj(pages, f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
     p.obj(catalog, f"<< /Type /Catalog /Pages {pages} 0 R >>")
-    size = p.close(catalog)
-    print(f"  oraculo: función PostScript de {iteraciones:,} iteraciones y {ops:,} operadores "
-          f"({human(raw)} sin comprimir) que se evalúa en cada píxel; fichero {human(size)}")
+    return p.close(catalog), raw, ops
+
+
+# --------------------------------------------------------------------------
+# 10. FIRMAMENTO
+# --------------------------------------------------------------------------
+# El oráculo con trampas: desde la iteración FIRMAMENTO_DESDE, una órbita que cae en una de las
+# trampas diminutas de una retícula (sin(K x) sin(K y) > U, en grados) sale con zx = 100 y queda
+# coloreada por su iteración. Dentro del cardioide las órbitas convergen a un punto fijo; si cae en
+# una trampa, el píxel es una estrella en medio del negro. Quien rellene el interior de un bloque
+# porque todo su borde llega al tope de iteraciones (Mariani-Silver) pierde las estrellas.
+FIRMAMENTO_DOM = (-0.8, 0.4, -0.6, 0.6)
+FIRMAMENTO_K, FIRMAMENTO_U, FIRMAMENTO_DESDE = 16000, 0.85, 400
+# Pila: cx cy n zx zy. Si z cae en una trampa: zx = 100 (deja de iterar y n no crece).
+FIRMAMENTO_TRAMPA = (f"2 copy {FIRMAMENTO_K} mul sin exch {FIRMAMENTO_K} mul sin mul {FIRMAMENTO_U} gt "
+                     "{exch pop 100 exch} if\n")
+
+
+def gen_firmamento(out, iteraciones=10_000, pluma=None):
+    """
+    El oráculo encuadrado en el cardioide, con una retícula de trampas que solo se activan después de
+    FIRMAMENTO_DESDE iteraciones: un cielo de estrellas dentro del negro.
+    """
+    size, raw, ops = mandelbrot_pdf(out, FIRMAMENTO_DOM, iteraciones, pluma,
+                                    FIRMAMENTO_TRAMPA, FIRMAMENTO_DESDE)
+    print(f"  firmamento: función PostScript de {iteraciones:,} iteraciones, con trampas desde la "
+          f"{FIRMAMENTO_DESDE}, y {ops:,} operadores ({human(raw)} sin comprimir); fichero {human(size)}")
 
 
 # --------------------------------------------------------------------------
@@ -1238,7 +1284,7 @@ def gen_ovillo(out, agujas=333_334, pluma=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("monstruo", choices=["fractal", "abismo", "gigapixel", "infinito", "malla",
-                                         "babel", "oraculo", "guiones", "ovillo", "todos"])
+                                         "babel", "oraculo", "firmamento", "guiones", "ovillo", "todos"])
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "out"))
     ap.add_argument("--sufijo", default="")
     ap.add_argument("--profundidad", type=int, default=11, help="fractal: niveles (coste 5^n)")
@@ -1252,7 +1298,7 @@ def main():
     ap.add_argument("--objstm", type=int, default=2000, help="infinito: objetos por object stream")
     ap.add_argument("--rejilla", type=int, default=3000, help="malla: vértices por lado")
     ap.add_argument("--pisos", type=int, default=42, help="babel: patrones anidados (100^n celdas)")
-    ap.add_argument("--iteraciones", type=int, default=10_000, help="oraculo: iteraciones de la función")
+    ap.add_argument("--iteraciones", type=int, default=10_000, help="oraculo y firmamento: iteraciones de la función")
     ap.add_argument("--lineas", type=int, default=1000, help="guiones: número de líneas")
     ap.add_argument("--periodo", type=float, default=2e-6, help="guiones: guion + hueco, en puntos")
     ap.add_argument("--agujas", type=int, default=333_334, help="ovillo: triángulos (3 aristas cada uno)")
@@ -1262,7 +1308,7 @@ def main():
     print(f"Semilla {semilla} (para repetirlos: --semilla {semilla})")
     os.makedirs(a.out, exist_ok=True)
 
-    todo = ["fractal", "babel", "oraculo", "guiones", "ovillo", "abismo", "malla", "infinito",
+    todo = ["fractal", "babel", "oraculo", "firmamento", "guiones", "ovillo", "abismo", "malla", "infinito",
             "gigapixel"] if a.monstruo == "todos" else [a.monstruo]
     for m in todo:
         path = os.path.join(a.out, f"singularidad_{m}{a.sufijo}.pdf")
@@ -1283,6 +1329,8 @@ def main():
             gen_babel(path, a.pisos, pluma=pluma)
         elif m == "oraculo":
             gen_oraculo(path, a.iteraciones, pluma=pluma)
+        elif m == "firmamento":
+            gen_firmamento(path, a.iteraciones, pluma=pluma)
         elif m == "guiones":
             gen_guiones(path, a.lineas, a.periodo, pluma=pluma)
         elif m == "ovillo":

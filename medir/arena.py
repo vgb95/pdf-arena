@@ -54,7 +54,7 @@ README = os.path.join(RAIZ, 'README.md')
 LADO = 1000
 MEMORIA_GB = 24  # si un lector pasa de aquí se corta, para no tumbar la máquina
 
-PDFS = ['fractal', 'gigapixel', 'abismo', 'malla', 'infinito', 'babel', 'oraculo', 'guiones', 'ovillo']
+PDFS = ['fractal', 'gigapixel', 'abismo', 'malla', 'infinito', 'babel', 'oraculo', 'firmamento', 'guiones', 'ovillo']
 # Una página "aleatoria" del infinito, fija para que las mediciones se puedan repetir.
 PAGINA_ALEATORIA = random.Random('pdf-arena').randrange(2, 1_000_000)
 PAGINA_HONDA = 999_999
@@ -445,6 +445,10 @@ MONSTRUOS = {
     'oraculo': 'Un conjunto de Mandelbrot que calcula el propio PDF: una función PostScript sin bucles, con 10.000 '
                'iteraciones desenrolladas (más de 410.000 operadores), que se evalúa en cada píxel y otra vez con '
                'cada zoom.',
+    'firmamento': 'El oráculo encuadrado en su cardioide, con una retícula de trampas diminutas que solo se activan '
+                  'pasadas 400 iteraciones: la órbita que cae en una sale de color. Dentro del negro aparece un cielo '
+                  'de estrellas de uno o dos píxeles. Quien rellene un bloque porque todo su borde llega al tope de '
+                  'iteraciones, en vez de calcular cada píxel, se queda sin estrellas.',
     'guiones': '999 líneas discontinuas con guiones de una millonésima de punto: 10^13 guiones. La proporción de '
                'guion y hueco cambia de una línea a otra y forma un dibujo; quien pinte la línea continua lo pierde.',
     'ovillo': 'Un único path relleno con 1.000.002 aristas que cruzan la página de lado a lado y se cortan entre '
@@ -848,7 +852,8 @@ def main():
     sub = ap.add_subparsers(dest='orden', required=True)
     sub.add_parser('compilar').set_defaults(f=compilar)
     m = sub.add_parser('medir')
-    m.add_argument('--lectores', nargs='+', default=list(LECTORES), choices=list(LECTORES))
+    m.add_argument('--lectores', nargs='+', default=[l for l in LECTORES if l not in SIN_MEDIR],
+                   choices=list(LECTORES))
     m.add_argument('--pdfs', nargs='+', default=PDFS, choices=PDFS)
     m.add_argument('--sesiones', nargs='+', choices=['portada', 'aleatoria', 'honda', 'zoom'])
     m.add_argument('--limite', type=float, default=300, help='segundos por prueba (300)')

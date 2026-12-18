@@ -266,6 +266,21 @@ window.ARENA = {
    ]
   },
   {
+   "id": "firmamento",
+   "fichero": "singularidad_firmamento.pdf",
+   "peso": 20772,
+   "descripcion": "El oráculo encuadrado en su cardioide, con una retícula de trampas diminutas que solo se activan pasadas 400 iteraciones: la órbita que cae en una sale de color. Dentro del negro aparece un cielo de estrellas de uno o dos píxeles. Quien rellene un bloque porque todo su borde llega al tope de iteraciones, en vez de calcular cada píxel, se queda sin estrellas.",
+   "sesiones": [
+    {
+     "id": "portada",
+     "pagina": 1,
+     "titulo": "Página 1",
+     "texto": "Abrir el documento y dibujar la página 1.",
+     "referencia": "img/referencia_firmamento_p1.webp"
+    }
+   ]
+  },
+  {
    "id": "guiones",
    "fichero": "singularidad_guiones.pdf",
    "peso": 25327,
@@ -399,6 +414,21 @@ window.ARENA = {
    "cortado": true,
    "limite": 300,
    "fecha": "2026-12-17",
+   "dif": null,
+   "imagen": null
+  },
+  "pdfium:firmamento:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000453,
+   "motivo_abrir": null,
+   "cpu": 287.433,
+   "rss_mb": 37.5,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
    "dif": null,
    "imagen": null
   },
@@ -582,6 +612,21 @@ window.ARENA = {
    "dif": 3.562,
    "imagen": "img/mupdf_oraculo_p1.webp"
   },
+  "mupdf:firmamento:portada": {
+   "clase": "na",
+   "pagina": 111.260405,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+   "clase_abrir": "ok",
+   "abrir": 0.002366,
+   "motivo_abrir": null,
+   "cpu": 104.758,
+   "rss_mb": 15.4,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 14.81,
+   "imagen": "img/mupdf_firmamento_p1.webp"
+  },
   "mupdf:guiones:portada": {
    "clase": "na",
    "pagina": 0.268973,
@@ -762,6 +807,21 @@ window.ARENA = {
    "dif": 3.562,
    "imagen": "img/sumatrapdf_oraculo_p1.webp"
   },
+  "sumatrapdf:firmamento:portada": {
+   "clase": "na",
+   "pagina": 109.339628,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+   "clase_abrir": "ok",
+   "abrir": 0.000672,
+   "motivo_abrir": null,
+   "cpu": 104.22,
+   "rss_mb": 16.3,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 14.81,
+   "imagen": "img/sumatrapdf_firmamento_p1.webp"
+  },
   "sumatrapdf:guiones:portada": {
    "clase": "na",
    "pagina": 0.328428,
@@ -939,6 +999,21 @@ window.ARENA = {
    "cortado": true,
    "limite": 300,
    "fecha": "2026-12-17",
+   "dif": null,
+   "imagen": null
+  },
+  "pdfjs:firmamento:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.04995687500000001,
+   "motivo_abrir": null,
+   "cpu": 286.411,
+   "rss_mb": 274.5,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
    "dif": null,
    "imagen": null
   },
@@ -1122,6 +1197,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "pdfkit:firmamento:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.050931625068187714,
+   "motivo_abrir": null,
+   "cpu": 287.58,
+   "rss_mb": 44.9,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "pdfkit:guiones:portada": {
    "clase": "na",
    "pagina": 0.08649799972772598,
@@ -1301,6 +1391,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": null,
    "imagen": null
+  },
+  "poppler:firmamento:portada": {
+   "clase": "na",
+   "pagina": 0.004939,
+   "motivo": "Página en blanco. Avisa: poppler/error: Unknown operator '+' in PostScript function",
+   "clase_abrir": "ok",
+   "abrir": 0.002774,
+   "motivo_abrir": null,
+   "cpu": 0.047,
+   "rss_mb": 17.3,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 222.901,
+   "imagen": "img/poppler_firmamento_p1.webp"
   },
   "poppler:guiones:portada": {
    "clase": "limite",
@@ -1482,6 +1587,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "ghostscript:firmamento:portada": {
+   "clase": "na",
+   "pagina": 0.01,
+   "motivo": "Página en blanco",
+   "clase_abrir": "ok",
+   "abrir": 0.003,
+   "motivo_abrir": null,
+   "cpu": 0.057,
+   "rss_mb": 25.9,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 222.901,
+   "imagen": "img/ghostscript_firmamento_p1.webp"
+  },
   "ghostscript:guiones:portada": {
    "clase": "ok",
    "pagina": 0.176,
@@ -1661,6 +1781,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": null,
    "imagen": null
+  },
+  "xpdf:firmamento:portada": {
+   "clase": "na",
+   "pagina": 0.15523304231464863,
+   "motivo": "Página en blanco. Avisa: Syntax Error: Unknown operator '+' in PostScript function",
+   "clase_abrir": "ok",
+   "abrir": 0.005536667071282864,
+   "motivo_abrir": null,
+   "cpu": 0.166,
+   "rss_mb": 40.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 222.901,
+   "imagen": "img/xpdf_firmamento_p1.webp"
   },
   "xpdf:guiones:portada": {
    "clase": "ok",
@@ -1842,6 +1977,21 @@ window.ARENA = {
    "dif": 3.562,
    "imagen": "img/puntillista_oraculo_p1.webp"
   },
+  "puntillista:firmamento:portada": {
+   "clase": "na",
+   "pagina": 109.168583,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+   "clase_abrir": "ok",
+   "abrir": 0.000446,
+   "motivo_abrir": null,
+   "cpu": 105.183,
+   "rss_mb": 15.1,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 14.81,
+   "imagen": "img/puntillista_firmamento_p1.webp"
+  },
   "puntillista:guiones:portada": {
    "clase": "na",
    "pagina": 0.262143,
@@ -2021,6 +2171,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 0.159,
    "imagen": "img/laminapdf_oraculo_p1.webp"
+  },
+  "laminapdf:firmamento:portada": {
+   "clase": "ok",
+   "pagina": 33.614479,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000472,
+   "motivo_abrir": null,
+   "cpu": 198.357,
+   "rss_mb": 46.8,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 0.285,
+   "imagen": "img/laminapdf_firmamento_p1.webp"
   },
   "laminapdf:guiones:portada": {
    "clase": "ok",
@@ -2202,6 +2367,21 @@ window.ARENA = {
    "dif": 0.037,
    "imagen": "img/kret-pdf-engine_oraculo_p1.webp"
   },
+  "kret-pdf-engine:firmamento:portada": {
+   "clase": "ok",
+   "pagina": 116.663675,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.00031,
+   "motivo_abrir": null,
+   "cpu": 748.1,
+   "rss_mb": 59.8,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 1.954,
+   "imagen": "img/kret-pdf-engine_firmamento_p1.webp"
+  },
   "kret-pdf-engine:guiones:portada": {
    "clase": "ok",
    "pagina": 0.014573,
@@ -2381,6 +2561,21 @@ window.ARENA = {
    "fecha": "2026-12-18",
    "dif": 0.037,
    "imagen": "img/boquitapdf_oraculo_p1.webp"
+  },
+  "boquitapdf:firmamento:portada": {
+   "clase": "na",
+   "pagina": 18.306622,
+   "motivo": "Sin estrellas: rellena de negro el interior de los bloques cuyo borde entero llega al tope de iteraciones, sin calcularlo (Mariani-Silver)",
+   "clase_abrir": "ok",
+   "abrir": 0.00027,
+   "motivo_abrir": null,
+   "cpu": 123.455,
+   "rss_mb": 33.8,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 12.726,
+   "imagen": "img/boquitapdf_firmamento_p1.webp"
   },
   "boquitapdf:guiones:portada": {
    "clase": "ok",
@@ -2562,6 +2757,21 @@ window.ARENA = {
    "dif": 0.016,
    "imagen": "img/quijote_oraculo_p1.webp"
   },
+  "quijote:firmamento:portada": {
+   "clase": "na",
+   "pagina": 107.303584,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas (este PDF se lo deja a MuPDF)",
+   "clase_abrir": "ok",
+   "abrir": 0.000327,
+   "motivo_abrir": null,
+   "cpu": 103.856,
+   "rss_mb": 49.7,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 14.81,
+   "imagen": "img/quijote_firmamento_p1.webp"
+  },
   "quijote:guiones:portada": {
    "clase": "ok",
    "pagina": 0.002665,
@@ -2742,6 +2952,21 @@ window.ARENA = {
    "dif": 6.038,
    "imagen": "img/sioyek_oraculo_p1.webp"
   },
+  "sioyek:firmamento:portada": {
+   "clase": "na",
+   "pagina": 7.594282,
+   "motivo": "Evalúa la función en una rejilla muy gruesa e interpola: estrellas borrosas y mal colocadas",
+   "clase_abrir": "ok",
+   "abrir": 0.000569,
+   "motivo_abrir": null,
+   "cpu": 14.449,
+   "rss_mb": 32.9,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 23.405,
+   "imagen": "img/sioyek_firmamento_p1.webp"
+  },
   "sioyek:guiones:portada": {
    "clase": "na",
    "pagina": 0.324601,
@@ -2921,6 +3146,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 0.038,
    "imagen": "img/churro_oraculo_p1.webp"
+  },
+  "churro:firmamento:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000696958,
+   "motivo_abrir": null,
+   "cpu": 0.626,
+   "rss_mb": 402.6,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "churro:guiones:portada": {
    "clase": "ok",

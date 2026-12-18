@@ -58,10 +58,11 @@ Para añadir [El Puntillista](medir/adaptadores/puntillista/README.md) a la aren
 | `singularidad_infinito.pdf` | 330 MB | 1.000.000 de páginas en un laberinto: árbol de páginas de 1.000.000 de niveles de profundidad, diccionarios comprimidos en object streams repartidos al azar, `/MediaBox`, `/Rotate` y `/Resources` heredados de nodos lejanos, un fractal distinto en cada página, tamaños de 30 × 30 pt a 381 km y 1.000.000 de marcadores. |
 | `singularidad_babel.pdf` | 53 KB | Patrones de mosaico dentro de patrones de mosaico, 42 niveles: 10^84 celdas, más que átomos hay en el universo observable. Las últimas son más pequeñas que la longitud de Planck. Cada nivel usa dos patrones del siguiente, así que dibujar una sola celda de cada uno tampoco te salva: son 2^42 caminos. La página 2 es la primera ampliada 10^20 veces. |
 | `singularidad_oraculo.pdf` | 15 KB | Un conjunto de Mandelbrot que calcula el propio PDF: una función PostScript sin bucles, con 10.000 iteraciones desenrolladas (más de 410.000 operadores), que se evalúa en cada píxel y otra vez con cada zoom. |
+| `singularidad_firmamento.pdf` | 20 KB | El oráculo encuadrado en su cardioide, con una retícula de trampas diminutas que solo se activan pasadas 400 iteraciones: dentro del negro aparece un cielo de estrellas de uno o dos píxeles. Quien rellene un bloque porque todo su borde llega al tope de iteraciones, en vez de calcular cada píxel, se queda sin estrellas. |
 | `singularidad_guiones.pdf` | 23 KB | 999 líneas discontinuas con guiones de una millonésima de punto: 10^13 guiones. La proporción de guion y hueco cambia de una línea a otra y forma un dibujo; quien pinte la línea continua lo pierde. |
 | `singularidad_ovillo.pdf` | 8 MB | Un único path relleno con 1.000.002 aristas que cruzan la página de lado a lado y se cortan entre sí: 333.334 agujas mucho más finas que un píxel. |
 
-`babel`, `oraculo`, `guiones` y `ovillo` castigan la fuerza bruta, pero un lector listo puede con ellos: su respuesta correcta se calcula en `medir/referencia.py`, con numpy y sin ningún lector de PDF, en menos de un minuto los cuatro. No hay excusas.
+`babel`, `oraculo`, `firmamento`, `guiones` y `ovillo` castigan la fuerza bruta, pero un lector listo puede con ellos: su respuesta correcta se calcula en `medir/referencia.py`, con numpy y sin ningún lector de PDF, en unos minutos los cinco. No hay excusas.
 
 ## Mediciones de referencia
 

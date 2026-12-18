@@ -16,5 +16,11 @@
   "sioyek:oraculo:1": "Evalúa la función en una rejilla gruesa e interpola: el borde del conjunto sale borroso, a bloques, y se pierden los filamentos y los discos pequeños",
   "sioyek:infinito:1": "Desborda la pila del hilo principal al abrir: MuPDF 1.20 recorre el árbol de páginas con recursión",
   "sioyek:infinito:982335": "Desborda la pila del hilo principal al abrir: MuPDF 1.20 recorre el árbol de páginas con recursión",
-  "sioyek:infinito:999999": "Desborda la pila del hilo principal al abrir: MuPDF 1.20 recorre el árbol de páginas con recursión"
+  "sioyek:infinito:999999": "Desborda la pila del hilo principal al abrir: MuPDF 1.20 recorre el árbol de páginas con recursión",
+  "mupdf:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+  "sumatrapdf:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+  "puntillista:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+  "quijote:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas (este PDF se lo deja a MuPDF)",
+  "boquitapdf:firmamento:1": "Sin estrellas: rellena de negro el interior de los bloques cuyo borde entero llega al tope de iteraciones, sin calcularlo (Mariani-Silver)",
+  "sioyek:firmamento:1": "Evalúa la función en una rejilla muy gruesa e interpola: estrellas borrosas y mal colocadas"
 }
