@@ -1838,6 +1838,11 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
         lienzo_paso(d->destino) != lienzo_ancho(d->destino) * 4)
         return;
     Rect area = recorte_operacion(d, e, clip);
+    if (getenv("ANACLETO_TRAZA") != NULL && d->n_grupos >= 10)
+        fprintf(stderr, "somb[%zu]: area=(%.1f,%.1f..%.1f,%.1f) orig=(%.1f,%.1f) dst=%dx%d ctm=(%.3f,%.3f,%.3f,%.3f)\n",
+                d->n_grupos, area.x0, area.y0, area.x1, area.y1,
+                d->origen.x, d->origen.y, lienzo_ancho(d->destino), lienzo_alto(d->destino),
+                e->ctm.a, e->ctm.b, e->ctm.c, e->ctm.d);
     if (rect_vacio_p(area)) return;
     SombraGuardada *g = sombra_de_objeto(d, s->objeto);
     if (!g) return;
@@ -3028,10 +3033,6 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
             int cbh = pixeles_de(lh * sy);
             if (cbw < 1) cbw = 1;
             if (cbh < 1) cbh = 1;
-            if (cbw <= 128 && cbh <= 128) {
-                cbw *= 2;
-                cbh *= 2;
-            }
             // Solo cuando la caja entera cabe razonablemente (no un zoom gigante
             // donde solo se ve una esquina).
             int area_w = pixeles_de(area.x1 - area.x0);

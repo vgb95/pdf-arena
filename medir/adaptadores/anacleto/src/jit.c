@@ -89,6 +89,7 @@ typedef struct {
     int cond_reg;
     int out_reg[16];
     uint8_t es_contador[16];
+    int cont_cond[16];  // -1 si contador incondicional; >=0 si sel(cond, v+delta, v)
     double delta_contador[16];
     int n_estado;
     int estado_idx[16];
@@ -1131,33 +1132,86 @@ static int simb_emitir_nodo(const SimbArena *ar, int32_t id, int min_var,
     return dst;
 }
 
+static int simb_es_contador_node(const SimbArena *ar, int32_t out_id, int32_t var_id,
+                                 double *delta_out, int32_t *cond_out) {
+    *cond_out = -1;
+    int32_t expr = out_id;
+    if (ar->nodos[out_id].tipo == SN_SEL) {
+        if (ar->nodos[out_id].c == var_id) {
+            *cond_out = ar->nodos[out_id].a;
+            expr = ar->nodos[out_id].b;
+        } else {
+            return 0;
+        }
+    }
+    const SimbNodo *nd = &ar->nodos[expr];
+    if (nd->tipo != SN_OP2 || nd->op != OP_ADD) return 0;
+    double cval = 0.0;
+    if (nd->a == var_id && simb_es_const(ar, nd->b, &cval)) {
+        *delta_out = cval;
+    } else if (nd->b == var_id && simb_es_const(ar, nd->a, &cval)) {
+        *delta_out = cval;
+    } else {
+        return 0;
+    }
+    return isfinite(*delta_out) && *delta_out != 0.0 && fabs(*delta_out) <= 1e6 &&
+           (double)(int)(*delta_out) == *delta_out;
+}
+
 static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
     memset(pl, 0, sizeof *pl);
-    if (!cuerpo || cuerpo->n < 2 || cuerpo->items[cuerpo->n - 1].tipo != IT_IF ||
-        !cuerpo->items[cuerpo->n - 1].a)
-        return 0;
+    for (int s = 0; s < 16; s++) pl->cont_cond[s] = -1;
+    if (!cuerpo || cuerpo->n < 1) return 0;
+
     SimbArena ar;
-    simb_arena_init(&ar);
-    SimbEstado st;
-    st.d = SIMB_PROF_ENT;
-    st.base = SIMB_PROF_ENT;
     int32_t vars[SIMB_PROF_ENT];
-    for (int i = 0; i < SIMB_PROF_ENT; i++) {
-        vars[i] = simb_interna(&ar, (SimbNodo){SN_VAR, 0, i, 0, 0, 0});
-        st.pila[i] = vars[i];
+    SimbEstado st;
+    int32_t cond = -1;
+
+    // 1. Intento clásico: un único IT_IF al final (permite ruta nativa SSE2/NEON).
+    int modo_clasico = 0;
+    if (cuerpo->n >= 2 && cuerpo->items[cuerpo->n - 1].tipo == IT_IF &&
+        cuerpo->items[cuerpo->n - 1].a) {
+        simb_arena_init(&ar);
+        st.d = SIMB_PROF_ENT;
+        st.base = SIMB_PROF_ENT;
+        for (int i = 0; i < SIMB_PROF_ENT; i++) {
+            vars[i] = simb_interna(&ar, (SimbNodo){SN_VAR, 0, i, 0, 0, 0});
+            st.pila[i] = vars[i];
+        }
+        if (simb_ejecutar_items(&ar, cuerpo->items, cuerpo->n - 1, &st) &&
+            st.d == SIMB_PROF_ENT + 1) {
+            int pura = 1;
+            for (int i = 0; i < SIMB_PROF_ENT; i++)
+                if (st.pila[i] != vars[i]) { pura = 0; break; }
+            if (pura) {
+                int32_t c_tmp = st.pila[--st.d];
+                if (simb_ejecutar_items(&ar, cuerpo->items[cuerpo->n - 1].a->items,
+                                        cuerpo->items[cuerpo->n - 1].a->n, &st) &&
+                    st.d == SIMB_PROF_ENT) {
+                    cond = c_tmp;
+                    modo_clasico = 1;
+                }
+            }
+        }
     }
-    if (!simb_ejecutar_items(&ar, cuerpo->items, cuerpo->n - 1, &st)) return 0;
-    if (st.d != SIMB_PROF_ENT + 1) return 0;
-    for (int i = 0; i < SIMB_PROF_ENT; i++)
-        if (st.pila[i] != vars[i]) return 0;
-    int32_t cond = st.pila[--st.d];
-    if (!simb_ejecutar_items(&ar, cuerpo->items[cuerpo->n - 1].a->items,
-                             cuerpo->items[cuerpo->n - 1].a->n, &st))
-        return 0;
-    if (st.d != SIMB_PROF_ENT) return 0;
+
+    // 2. Respaldo general: ejecuta el cuerpo completo (múltiples if/ifelse, sin/cos, etc.).
+    if (!modo_clasico) {
+        simb_arena_init(&ar);
+        st.d = SIMB_PROF_ENT;
+        st.base = SIMB_PROF_ENT;
+        for (int i = 0; i < SIMB_PROF_ENT; i++) {
+            vars[i] = simb_interna(&ar, (SimbNodo){SN_VAR, 0, i, 0, 0, 0});
+            st.pila[i] = vars[i];
+        }
+        if (!simb_ejecutar_items(&ar, cuerpo->items, cuerpo->n, &st)) return 0;
+        if (st.d != SIMB_PROF_ENT) return 0;
+        cond = -1;
+    }
 
     uint32_t mask_cond = 0;
-    if (!simb_node_marca_vars(&ar, cond, &mask_cond)) return 0;
+    if (cond >= 0 && !simb_node_marca_vars(&ar, cond, &mask_cond)) return 0;
     uint32_t mask_out[SIMB_PROF_ENT];
     uint32_t mask_todo = mask_cond;
     int min_var = SIMB_PROF_ENT;
@@ -1177,24 +1231,17 @@ static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
     if (n_slots <= 0 || n_slots > SIMB_PROF_ENT) return 0;
     pl->n_slots = n_slots;
 
-    // Detecta contadores monótonos (var[i] + const_entera) no leídos por cond ni otros slots.
+    // Detecta contadores (incondicionales o sel(cond, v+delta, v)) no leídos por otros slots.
+    int32_t cont_cond_node[16];
+    for (int s = 0; s < 16; s++) cont_cond_node[s] = -1;
     for (int i = min_var; i < SIMB_PROF_ENT; i++) {
         int s = i - min_var;
         int32_t out_id = st.pila[i];
         if (out_id == vars[i]) continue;
-        const SimbNodo *nd = &ar.nodos[out_id];
-        int es_c = 0;
         double delta = 0.0;
-        if (nd->tipo == SN_OP2 && nd->op == OP_ADD) {
-            double cval = 0.0;
-            if (nd->a == vars[i] && simb_es_const(&ar, nd->b, &cval)) {
-                es_c = 1; delta = cval;
-            } else if (nd->b == vars[i] && simb_es_const(&ar, nd->a, &cval)) {
-                es_c = 1; delta = cval;
-            }
-        }
-        if (es_c && isfinite(delta) && delta != 0.0 && fabs(delta) <= 1e6 &&
-            (double)(int)delta == delta && !(mask_cond & (1u << i))) {
+        int32_t cc = -1;
+        if (simb_es_contador_node(&ar, out_id, vars[i], &delta, &cc) &&
+            !(mask_cond & (1u << i))) {
             int usado_otro = 0;
             for (int j = min_var; j < SIMB_PROF_ENT; j++) {
                 if (j != i && (mask_out[j] & (1u << i))) { usado_otro = 1; break; }
@@ -1202,6 +1249,7 @@ static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
             if (!usado_otro) {
                 pl->es_contador[s] = 1;
                 pl->delta_contador[s] = delta;
+                cont_cond_node[s] = cc;
                 continue;
             }
         }
@@ -1211,14 +1259,23 @@ static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
 
     int mapa[SIMB_NODOS_MAX];
     for (int i = 0; i < ar.n_nodos; i++) mapa[i] = -1;
-    int cr = simb_emitir_nodo(&ar, cond, min_var, mapa, pl);
-    if (cr < 0) return 0;
-    pl->cond_reg = cr;
+    if (cond >= 0) {
+        int cr = simb_emitir_nodo(&ar, cond, min_var, mapa, pl);
+        if (cr < 0) return 0;
+        pl->cond_reg = cr;
+    } else {
+        pl->cond_reg = -1;
+    }
     for (int i = min_var; i < SIMB_PROF_ENT; i++) {
         int s = i - min_var;
         int rr = simb_emitir_nodo(&ar, st.pila[i], min_var, mapa, pl);
         if (rr < 0) return 0;
         pl->out_reg[s] = rr;
+        if (pl->es_contador[s] && cont_cond_node[s] >= 0) {
+            int cr = simb_emitir_nodo(&ar, cont_cond_node[s], min_var, mapa, pl);
+            if (cr < 0) return 0;
+            pl->cont_cond[s] = cr;
+        }
     }
     return 1;
 }
@@ -1232,7 +1289,9 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
 
     int ne = pl->n_estado;
     uint64_t snap[16];
+    double snap_c[16];
     for (int k = 0; k < ne; k++) memcpy(&snap[k], &reg[pl->estado_idx[k]], 8);
+    for (int s = 0; s < ns; s++) snap_c[s] = reg[s];
     int snap_len = 1, snap_step = 0;
     int n_ins = pl->n_ins;
     const SimbIns *ins = pl->ins;
@@ -1269,12 +1328,23 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
             }
             reg[ns + i] = v;
         }
-        double cv = reg[pl->cond_reg];
-        if (cv == 0.0 || cv != cv) break;
+        if (pl->cond_reg >= 0) {
+            double cv = reg[pl->cond_reg];
+            if (cv == 0.0 || cv != cv) break;
+        }
         double nxt[16];
         for (int s = 0; s < ns; s++) nxt[s] = reg[pl->out_reg[s]];
+        int todo_igual = 1;
+        for (int s = 0; s < ns; s++) {
+            uint64_t a_b, b_b;
+            memcpy(&a_b, &reg[s], 8);
+            memcpy(&b_b, &nxt[s], 8);
+            if (a_b != b_b) { todo_igual = 0; break; }
+        }
         for (int s = 0; s < ns; s++) reg[s] = nxt[s];
         iter++;
+        // Punto fijo exacto de una función pura: ningún slot cambió -> fin.
+        if (todo_igual) break;
         if (!ciclo_hallado && iter < reps) {
             int igual = 1;
             for (int k = 0; k < ne; k++) {
@@ -1287,14 +1357,22 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
                 int restantes = reps - iter;
                 int vueltas = restantes / periodo;
                 if (vueltas > 0) {
-                    double salto = (double)(vueltas * periodo);
-                    for (int s = 0; s < ns; s++)
-                        if (pl->es_contador[s]) reg[s] += salto * pl->delta_contador[s];
+                    // Incremento exacto de cada contador en todo el ciclo (funciona
+                    // tanto para contadores incondicionales como condicionales).
+                    for (int s = 0; s < ns; s++) {
+                        if (pl->es_contador[s]) {
+                            double dc = (pl->cont_cond[s] < 0)
+                                            ? (double)periodo * pl->delta_contador[s]
+                                            : (reg[s] - snap_c[s]);
+                            reg[s] += (double)vueltas * dc;
+                        }
+                    }
                     iter += vueltas * periodo;
                 }
                 ciclo_hallado = 1;
             } else if (++snap_step >= snap_len) {
                 for (int k = 0; k < ne; k++) memcpy(&snap[k], &reg[pl->estado_idx[k]], 8);
+                for (int s = 0; s < ns; s++) snap_c[s] = reg[s];
                 snap_step = 0;
                 if (snap_len < 1024) snap_len <<= 1;
             }
@@ -3146,6 +3224,7 @@ static int simb_plan_asignar_regs(const SimbPlan *pl, int avail_regs, SimbRegPla
         int out_r = pl->out_reg[rp->mut_idx[k]];
         if (out_r >= ns) rp->vivo[out_r - ns] = 1;
     }
+    if (pl->cond_reg < 0) return 0;  // bucle general: se ejecuta en C con Brent exacto
     for (int i = n_ins - 1; i >= 0; i--) {
         if (!rp->vivo[i]) continue;
         const SimbIns *in = &pl->ins[i];
