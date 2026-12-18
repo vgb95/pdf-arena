@@ -99,13 +99,16 @@ jobs:
       # always(): los pasos con continue-on-error no marcan el job como
       # fallido, así que failure() no se dispararía; interesan las variantes,
       # el resumen, los PPM y las referencias calculadas (out/medidas/) se
-      # haya fallado algo o no.
-      - name: Subir out/ (variantes, resumen, PPM y referencias)
+      # haya fallado algo o no. out/logs/ va explícito además de out/: ahí
+      # quedan los informes ASan/UBSan de ANACLETO_SANEAR=1.
+      - name: Subir out/ y out/logs/ (variantes, resumen, PPM, referencias y logs)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: anacleto-dibujo-${{ matrix.os }}
-          path: out/
+          path: |
+            out/
+            out/logs/
           if-no-files-found: ignore
           retention-days: 14
 
@@ -187,5 +190,34 @@ jobs:
           path: |
             out/medidas/
             out/logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Laboratorio: solo se lanza a mano (workflow_dispatch), nunca en push ni en
+  # PR. Es una exploración larga, no la ronda oficial: la ronda oficial la
+  # hace el mantenedor y este job no la sustituye ni la bloquea.
+  laboratorio:
+    name: Laboratorio (solo workflow_dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Ejecutar el laboratorio
+        continue-on-error: true
+        run: sh medir/adaptadores/anacleto/pruebas/laboratorio.sh
+
+      - name: Subir resumen y resultados del laboratorio
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anacleto-laboratorio
+          path: |
+            out/resumen-lab.txt
+            out/laboratorio/
+            out/medidas/
           if-no-files-found: ignore
           retention-days: 14

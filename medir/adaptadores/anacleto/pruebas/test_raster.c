@@ -1,6 +1,6 @@
 // Pruebas de raster.c: lienzos U8 y F32, rellenos con las dos reglas, trazos
-// con uniones y extremos, guiones con fase, recorte acumulado y en pila,
-// matrices de escala y giro, opacidad, color y bandas de filas.
+// con uniones y extremos, guiones con fase, recorte acumulado, en pila y por
+// camino, matrices de escala y giro, opacidad, color y bandas de filas.
 //
 // Sin frameworks: main devuelve 0 si todo pasa. Los valores que se pueden
 // calcular a mano (rectángulos, recortes, transformaciones enteras) se piden
@@ -320,6 +320,76 @@ static void prueba_mascara_exacta(void) {
     espera_pixel(e.l, 1, 0, 64, 32, 95, 128, 0, "máscara exacta: 128");
     espera_pixel(e.l, 2, 0, 32, 16, 47, 64, 0, "máscara exacta: 64");
     espera_pixel(e.l, 3, 0, 0, 0, 0, 0, 0, "máscara exacta: 0 tapa");
+    escena_libre(e);
+}
+
+// Recorte por camino: un círculo deja fuera las esquinas y recorta el borde;
+// un segundo recorte se interseca con el primero y reiniciar lo quita todo.
+static void prueba_clip_ruta(void) {
+    Escena e = escena_u8(20, 20);
+    ruta_circulo(e.r, 10, 10, 6);
+    comprueba(pintor_clip_ruta(e.p, e.r, REGLA_NO_NULA) == 1, "recorte por camino: se instala");
+    comprueba(pintor_clip_ruta(e.p, NULL, REGLA_NO_NULA) == 0,
+              "recorte por camino: sin ruta no se instala y no cambia el anterior");
+    ruta_reiniciar(e.r);
+    ruta_rect(e.r, 0, 0, 20, 20);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 0, 0, 0, 0, "recorte por camino: esquina fuera");
+    espera_alfa(e.l, 19, 0, 0, 0, "recorte por camino: esquina opuesta fuera");
+    espera_alfa(e.l, 0, 19, 0, 0, "recorte por camino: esquina abajo fuera");
+    espera_alfa(e.l, 19, 19, 0, 0, "recorte por camino: ni la esquina del círculo");
+    espera_alfa(e.l, 10, 10, 255, 0, "recorte por camino: el centro pasa entero");
+    espera_alfa(e.l, 2, 10, 0, 0, "recorte por camino: fuera por la izquierda");
+    espera_alfa(e.l, 17, 10, 0, 0, "recorte por camino: fuera por la derecha");
+    const double pi = 3.14159265358979323846;
+    long ideal = (long)(pi * 36 * 255);
+    comprueba(labs(suma_alfa(e.l) - ideal) <= 260, "recorte por camino: el área es pi*r^2");
+
+    // Segundo recorte por camino: se interseca con el círculo (mitad izquierda).
+    lienzo_borrar(e.l);
+    ruta_reiniciar(e.r);
+    ruta_rect(e.r, 0, 0, 10, 20);
+    comprueba(pintor_clip_ruta(e.p, e.r, REGLA_NO_NULA) == 1,
+              "recorte por camino: el segundo también se instala");
+    ruta_reiniciar(e.r);
+    ruta_rect(e.r, 0, 0, 20, 20);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 5, 10, 255, 0, "recortes intersecados: dentro de los dos");
+    espera_alfa(e.l, 10, 10, 0, 0, "recortes intersecados: la columna 10 queda fuera");
+    espera_alfa(e.l, 15, 10, 0, 0, "recortes intersecados: en el círculo pero fuera del segundo");
+    espera_alfa(e.l, 0, 0, 0, 0, "recortes intersecados: la esquina sigue fuera");
+
+    // Reiniciar quita también la máscara del camino.
+    lienzo_borrar(e.l);
+    pintor_clip_reiniciar(e.p);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 0, 0, 255, 0, "recorte por camino reiniciado: la esquina vuelve");
+    espera_alfa(e.l, 19, 19, 255, 0, "recorte por camino reiniciado: todo el lienzo");
+    comprueba(suma_alfa(e.l) == 400 * 255, "recorte por camino reiniciado: se dibuja todo");
+    escena_libre(e);
+}
+
+// La pila del recorte guarda también la máscara del camino: guardar, estrechar
+// con el rectángulo y restaurar devuelve el círculo entero.
+static void prueba_clip_ruta_pila(void) {
+    Escena e = escena_u8(20, 20);
+    ruta_circulo(e.r, 10, 10, 6);
+    comprueba(pintor_clip_ruta(e.p, e.r, REGLA_NO_NULA) == 1, "pila por camino: se instala");
+    pintor_clip_guardar(e.p);
+    pintor_clip_rect(e.p, (Rect){10, 0, 20, 20});
+    ruta_reiniciar(e.r);
+    ruta_rect(e.r, 0, 0, 20, 20);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 5, 10, 0, 0, "pila por camino: el rectángulo estrecha tras guardar");
+    espera_alfa(e.l, 14, 10, 255, 0, "pila por camino: dentro del círculo y del rectángulo");
+    espera_alfa(e.l, 19, 0, 0, 0, "pila por camino: fuera del círculo, dentro del rectángulo");
+
+    pintor_clip_restaurar(e.p);
+    lienzo_borrar(e.l);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 5, 10, 255, 0, "pila por camino: al restaurar vuelve la máscara guardada");
+    espera_alfa(e.l, 14, 10, 255, 0, "pila por camino: el centro derecho sigue dentro");
+    espera_alfa(e.l, 19, 0, 0, 0, "pila por camino: la esquina sigue fuera del círculo");
     escena_libre(e);
 }
 
@@ -1568,6 +1638,8 @@ int main(void) {
     prueba_pila_recorte();
     prueba_mascara_recorte();
     prueba_mascara_exacta();
+    prueba_clip_ruta();
+    prueba_clip_ruta_pila();
     prueba_triangulo();
     prueba_reglas_anidadas();
     prueba_devanados_opuestos();

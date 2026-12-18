@@ -559,7 +559,9 @@ typedef enum {
 typedef struct {
     EspTipo tipo;
     int componentes;  // componentes de entrada
-    // Espacio indexado:
+    int patron;       // espacio /Pattern (comp_base: componentes de la base de
+                      // un patrón no coloreado, 0 en el coloreado)
+    // Espacio indexado, o base de un patrón no coloreado (aplanada igual):
     EspTipo tipo_base;
     int comp_base;
     const unsigned char *paleta;
@@ -673,6 +675,11 @@ typedef struct {
     Matriz ctm;
     Color relleno, trazo;
     Espacio esp_relleno, esp_trazo;
+    // Patrón de relleno vigente (scn con espacio /Pattern), ya resuelto.
+    const PdfObj *patron_r;
+    Color color_base_r;  // color base de un patrón no coloreado
+    int hay_patron_r;
+    int sin_color_r;
     double grosor, inglete, fase;
     double guion[16];
     int n_guion;
@@ -978,8 +985,19 @@ static void analiza_nombre(const char *n, Espacio *e) {
         e->tipo = ESP_CMYK;
         e->componentes = 4;
     } else if (!strcmp(n, "Pattern")) {
+        e->patron = 1;
         e->componentes = 0;
     }
+}
+
+// Aplana en `e` el espacio base de un patrón no coloreado [/Pattern base],
+// en los mismos campos que usa un indexado.
+static void espacio_base_patron(Espacio *e, const Espacio *base) {
+    e->tipo_base = base->tipo;
+    e->comp_base = base->componentes;
+    e->paleta = base->paleta;
+    e->n_paleta = base->n_paleta;
+    e->hival = base->hival;
 }
 
 static void analiza_espacio_obj(Interprete *it, const PdfObj *cs, Espacio *e, int prof) {
@@ -1070,7 +1088,13 @@ static void analiza_espacio_obj(Interprete *it, const PdfObj *cs, Espacio *e, in
         return;
     }
     if (!strcmp(f, "Pattern")) {
+        e->patron = 1;
         e->componentes = 0;
+        if (n > 1) {
+            Espacio base;
+            analiza_espacio_obj(it, pdf_array_get(cs, 1), &base, prof + 1);
+            espacio_base_patron(e, &base);
+        }
         return;
     }
     if (!strcmp(f, "CalRGB")) {
@@ -1142,7 +1166,13 @@ static void analiza_espacio_valor(Interprete *it, const Valor *v, Espacio *e, in
         return;
     }
     if (!strcmp(n, "Pattern")) {
+        e->patron = 1;
         e->componentes = 0;
+        if (v->u.lista.n > 1) {
+            Espacio base;
+            analiza_espacio_valor(it, &v->u.lista.v[1], &base, prof + 1);
+            espacio_base_patron(e, &base);
+        }
         return;
     }
     if (!strcmp(n, "CalRGB")) {
@@ -1318,7 +1348,18 @@ static void pinta(Interprete *it, int rellena, int traza, int cierra, int regla)
     if (cierra) camino_cerrar(it);
     Clip clip = clip_actual(it);
     if (it->camino.n > 0) {
-        if (rellena && it->disp->rellenar)
+        if (rellena && e->hay_patron_r) {
+            // Relleno con patrón: no se sustituye por el color plano vigente.
+            if (it->disp->rellenar_patron) {
+                PatronRelleno pr;
+                pr.objeto = e->patron_r;
+                pr.matriz =
+                    matriz_mul(matriz_de(dget(it, e->patron_r, "Matrix")), e->ctm);
+                pr.color_base = e->color_base_r;
+                pr.sin_color = e->sin_color_r;
+                it->disp->rellenar_patron(it->ctx, &it->camino, regla, &pr, &clip);
+            }
+        } else if (rellena && it->disp->rellenar)
             it->disp->rellenar(it->ctx, &it->camino, regla, e->relleno, e->opacidad_r,
                                &clip);
         if (traza && it->disp->trazar)
@@ -1824,10 +1865,41 @@ static void op_cs(Interprete *it, int trazo) {
 static void op_color(Interprete *it, int trazo) {
     Estado *e = &it->estado;
     const Espacio *esp = trazo ? &e->esp_trazo : &e->esp_relleno;
+    if (esp->patron) {
+        // Patrón: el último operando es el nombre. En el no coloreado van
+        // delante sus componentes del espacio base (nb). Solo el relleno guarda
+        // el patrón: el trazo no tiene operación de patrón y solo consume.
+        int nb = esp->comp_base;
+        if (it->n_pila < nb + 1) {
+            it->n_pila = 0;
+            return;
+        }
+        if (!trazo) {
+            const Valor *v = valor_op(it, 1);
+            e->patron_r = v && v->tipo == V_NOMBRE
+                              ? recurso(it, "Pattern", (const char *)v->u.texto.p)
+                              : NULL;
+            e->sin_color_r = nb > 0;
+            e->color_base_r = (Color){0, 0, 0, 1};
+            if (nb > 0) {
+                double comp[4] = {0, 0, 0, 0};
+                for (int i = 0; i < nb && i < 4; i++) comp[i] = num_op(it, nb + 1 - i);
+                Espacio base;
+                memset(&base, 0, sizeof base);
+                base.tipo = esp->tipo_base;
+                base.componentes = esp->comp_base;
+                base.paleta = esp->paleta;
+                base.n_paleta = esp->n_paleta;
+                base.hival = esp->hival;
+                e->color_base_r = color_de(&base, comp, nb);
+            }
+            e->hay_patron_r = 1;
+        }
+        it->n_pila -= nb + 1;
+        return;
+    }
     int nc = esp->componentes;
     if (nc <= 0) {
-        // Espacio /Pattern: el operando es el nombre del patrón y el color no
-        // cambia; los patrones no se pintan en este módulo.
         if (it->n_pila >= 1) it->n_pila--;
         return;
     }
@@ -1839,7 +1911,10 @@ static void op_color(Interprete *it, int trazo) {
     for (int i = 0; i < nc && i < 4; i++) comp[i] = num_op(it, nc - i);
     Color c = color_de(esp, comp, nc);
     if (trazo) e->trazo = c;
-    else e->relleno = c;
+    else {
+        e->relleno = c;
+        e->hay_patron_r = 0;
+    }
     it->n_pila -= nc;
 }
 
@@ -2201,6 +2276,7 @@ static void ejecuta(Interprete *it, const Token *t) {
     case CLAVE1('g'):
         if (it->n_pila >= 1) {
             e->relleno = color_gris(num_op(it, 1));
+            e->hay_patron_r = 0;
             it->n_pila--;
         }
         break;
@@ -2213,6 +2289,7 @@ static void ejecuta(Interprete *it, const Token *t) {
     case CLAVE2('r', 'g'):
         if (it->n_pila >= 3) {
             e->relleno = color_rgb(num_op(it, 3), num_op(it, 2), num_op(it, 1));
+            e->hay_patron_r = 0;
             it->n_pila -= 3;
         }
         break;
@@ -2226,6 +2303,7 @@ static void ejecuta(Interprete *it, const Token *t) {
         if (it->n_pila >= 4) {
             e->relleno = color_cmyk(num_op(it, 4), num_op(it, 3), num_op(it, 2),
                                     num_op(it, 1));
+            e->hay_patron_r = 0;
             it->n_pila -= 4;
         }
         break;

@@ -31,6 +31,12 @@ Si la referencia no dibuja una página (error del adaptador, salida anormal o PP
 ausente), la comparación sale como SKIP con el motivo y no cuenta como fallo: solo falla
 si la referencia dibuja y Anacleto no, o si difieren más de la tolerancia.
 
+Con el lector de referencia, si el monstruo tiene 'referencia_fiable': False en CASOS
+(guiones, fractal y abismo; ver el comentario de CASOS) y no se usa la referencia
+calculada, la diferencia se imprime como INFO y se cuenta aparte en el resumen, sin
+contar como OK ni como FALLO. Se mantienen SKIP si la referencia no dibuja y FALLO si
+Anacleto no dibuja.
+
 Solo biblioteca estándar. Sale con 0 si todo cuadra (o no hay nada que comparar), con 1 si
 alguna comparación falla y con 2 si los argumentos no son válidos.
 """
@@ -53,16 +59,21 @@ SUFIJO = '.peq'
 
 # Monstruo: argumentos reducidos de generar.py, páginas que se dibujan y tolerancia de la
 # diferencia media por canal (0..255). La tolerancia se cambia con --tolerancia.
+# referencia_fiable es False cuando el lector de referencia no sirve para juzgar:
+# en guiones MuPDF pinta las líneas continuas en vez de los guiones (la arena oficial
+# lo marca N/A) y en fractal y abismo su dibujo no es la verdad, hay que juzgarlo a
+# ojo. En esos casos, sin referencia calculada, la diferencia sale como INFO y se
+# cuenta aparte en el resumen. En el resto es True.
 CASOS = {
-    'fractal':   {'argumentos': ['--profundidad', '4'],                 'paginas': (1,),     'tolerancia': 12.0},
-    'gigapixel': {'argumentos': ['--lado', '4200'],                     'paginas': (1,),     'tolerancia': 4.0},
-    'abismo':    {'argumentos': ['--niveles', '6', '--profundo', '12'], 'paginas': (1,),     'tolerancia': 15.0},
-    'malla':     {'argumentos': ['--rejilla', '300'],                   'paginas': (1,),     'tolerancia': 15.0},
-    'babel':     {'argumentos': ['--pisos', '12'],                      'paginas': (1, 2),   'tolerancia': 12.0},
-    'oraculo':   {'argumentos': ['--iteraciones', '500'],               'paginas': (1,),     'tolerancia': 12.0},
-    'guiones':   {'argumentos': ['--lineas', '60'],                     'paginas': (1,),     'tolerancia': 15.0},
-    'ovillo':    {'argumentos': ['--agujas', '5000'],                   'paginas': (1,),     'tolerancia': 25.0},
-    'infinito':  {'argumentos': ['--paginas', '300'],                   'paginas': (1, 300), 'tolerancia': 12.0},
+    'fractal':   {'argumentos': ['--profundidad', '4'],                 'paginas': (1,),     'tolerancia': 12.0, 'referencia_fiable': False},
+    'gigapixel': {'argumentos': ['--lado', '4200'],                     'paginas': (1,),     'tolerancia': 4.0,  'referencia_fiable': True},
+    'abismo':    {'argumentos': ['--niveles', '6', '--profundo', '12'], 'paginas': (1,),     'tolerancia': 15.0, 'referencia_fiable': False},
+    'malla':     {'argumentos': ['--rejilla', '300'],                   'paginas': (1,),     'tolerancia': 15.0, 'referencia_fiable': True},
+    'babel':     {'argumentos': ['--pisos', '12'],                      'paginas': (1, 2),   'tolerancia': 12.0, 'referencia_fiable': True},
+    'oraculo':   {'argumentos': ['--iteraciones', '500'],               'paginas': (1,),     'tolerancia': 12.0, 'referencia_fiable': True},
+    'guiones':   {'argumentos': ['--lineas', '60'],                     'paginas': (1,),     'tolerancia': 15.0, 'referencia_fiable': False},
+    'ovillo':    {'argumentos': ['--agujas', '5000'],                   'paginas': (1,),     'tolerancia': 25.0, 'referencia_fiable': True},
+    'infinito':  {'argumentos': ['--paginas', '300'],                   'paginas': (1, 300), 'tolerancia': 12.0, 'referencia_fiable': True},
 }
 
 
@@ -230,14 +241,18 @@ def resumir(resultado, tolerancia):
     return texto
 
 
-OK, FALLO, SKIP = 'OK', 'FALLO', 'SKIP'
+OK, FALLO, SKIP, INFO = 'OK', 'FALLO', 'SKIP', 'INFO'
 
 
-def comparar_pagina(ruta_ref, ruta_mia, tolerancia, nombre_ref, nombre_mia):
+def comparar_pagina(ruta_ref, ruta_mia, tolerancia, nombre_ref, nombre_mia,
+                    referencia_fiable=True):
     """Compara una página con comparar_ppm. Devuelve (estado, texto).
 
-    El estado es OK, FALLO o SKIP. Si la referencia no dibujó la página (texto del error
+    El estado es OK, FALLO, SKIP o INFO. Si la referencia no dibujó la página (texto del error
     en vez de ruta o PPM ilegible), no se puede juzgar a Anacleto: SKIP con el motivo.
+    Si la referencia de lector no es fiable (referencia_fiable=False), la diferencia se
+    devuelve como INFO para tenerla sin contar como OK ni como FALLO; se mantienen
+    SKIP si la referencia no dibujó y FALLO si Anacleto no dibujó.
     """
     if isinstance(ruta_ref, str):
         return SKIP, f'{nombre_ref} no dibujó: {ruta_ref}'
@@ -262,6 +277,8 @@ def comparar_pagina(ruta_ref, ruta_mia, tolerancia, nombre_ref, nombre_mia):
         resultado = comparar_ppm.comparar(ancho_ref, alto_ref, ref, mia)
     except ValueError as e:
         return FALLO, str(e)
+    if not referencia_fiable:
+        return INFO, resumir(resultado, tolerancia)
     return ((OK if resultado['media'] <= tolerancia else FALLO),
             resumir(resultado, tolerancia))
 
@@ -342,7 +359,7 @@ def main(argv=None):
         print('  Compílalos con: python3 medir/arena.py compilar')
         return 0
 
-    comparaciones_ok = saltadas = fallos = 0
+    comparaciones_ok = saltadas = fallos = no_fiables = 0
 
     for nombre in pdfs:
         caso = CASOS[nombre]
@@ -398,18 +415,22 @@ def main(argv=None):
                     marca = ''
                 estado, texto = comparar_pagina(ruta_ref, dibujo[n],
                                                 tolerancias[nombre],
-                                                etiqueta, nombre_mia)
+                                                etiqueta, nombre_mia,
+                                                referencia_fiable=n in calculadas
+                                                or caso['referencia_fiable'])
                 print(f'{nombre} p{n}: {estado:<5} {marca}{texto}')
                 if estado == OK:
                     comparaciones_ok += 1
                 elif estado == FALLO:
                     fallos += 1
+                elif estado == INFO:
+                    no_fiables += 1
                 else:
                     saltadas += 1
 
     print()
     print(f'resumen: {comparaciones_ok} comparación(es) OK, {fallos} FALLO, '
-          f'{saltadas} SKIP')
+          f'{saltadas} SKIP, {no_fiables} no fiable(s) (INFO)')
     return 1 if fallos else 0
 
 

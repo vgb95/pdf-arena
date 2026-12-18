@@ -20,6 +20,11 @@ typedef struct {
     int fallos;
 
     int n_rellenar, n_trazar, n_recortar, n_texto, n_imagen, n_sombreado;
+    int n_patron;
+    const PdfObj *ultimo_patron;
+    Matriz ultima_matriz_patron;
+    Color ultimo_color_base;
+    int ultimo_sin_color;
     int grupos_abiertos, grupos_max;
 
     // Grupos recibidos, en orden: fusión y alfa.
@@ -140,6 +145,19 @@ static void cb_sombreado(void *ctx, const Sombreado *sombreado, const Clip *clip
     g->n_sombreado++;
 }
 
+static void cb_rellenar_patron(void *ctx, const RutaContenido *ruta, int regla,
+                               const PatronRelleno *patron, const Clip *clip) {
+    Grabador *g = (Grabador *)ctx;
+    (void)ruta;
+    (void)regla;
+    (void)clip;
+    g->n_patron++;
+    g->ultimo_patron = patron ? patron->objeto : NULL;
+    g->ultima_matriz_patron = patron ? patron->matriz : (Matriz){0, 0, 0, 0, 0, 0};
+    g->ultimo_color_base = patron ? patron->color_base : (Color){0, 0, 0, 0};
+    g->ultimo_sin_color = patron ? patron->sin_color : 0;
+}
+
 static void cb_grupo_inicio(void *ctx, const Grupo *grupo) {
     Grabador *g = (Grabador *)ctx;
     if (grupo && g->n_grupos < 8) {
@@ -168,6 +186,7 @@ static Dispositivo dispositivo_grabador(void) {
     d.sombreado = cb_sombreado;
     d.grupo_inicio = cb_grupo_inicio;
     d.grupo_fin = cb_grupo_fin;
+    d.rellenar_patron = cb_rellenar_patron;
     return d;
 }
 
@@ -644,6 +663,91 @@ static void prueba_extgstate_grupo(void) {
     pdf_cerrar(doc);
 }
 
+// ------------------------------------------------------------------ patrón
+
+// PDF mínimo con un patrón de mosaico /P1 (/Matrix [1 0 0 1 10 20]). El
+// contenido, con una CTM de escala 2:
+//   /Pattern cs /P1 scn ... re f                              (coloreado)
+//   [/Pattern /DeviceRGB] cs 0 1 0 /P1 scn ... re f           (no coloreado)
+//   0 0 1 rg ... re f                                         (vuelve el plano)
+static void escribe_pdf_patron(Salida *s, size_t *off) {
+    salida_texto(s, "%%PDF-1.7\n");
+    off[1] = s->n;
+    salida_texto(s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = s->n;
+    salida_texto(s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s->n;
+    salida_texto(s, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                    "/Resources 5 0 R /Contents 4 0 R >>\nendobj\n");
+    static const char contenido[] =
+        "2 0 0 2 0 0 cm /Pattern cs /P1 scn 0 0 100 100 re f "
+        "[/Pattern /DeviceRGB] cs 0 1 0 /P1 scn 0 0 100 100 re f "
+        "0 0 1 rg 0 0 100 100 re f";
+    off[4] = s->n;
+    salida_texto(s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof contenido - 1, contenido);
+    off[5] = s->n;
+    salida_texto(s, "5 0 obj\n<< /Pattern << /P1 6 0 R >> >>\nendobj\n");
+    static const char celda[] = "1 0 0 rg 0 0 10 10 re f";
+    off[6] = s->n;
+    salida_texto(s, "6 0 obj\n<< /Type /Pattern /PatternType 1 /PaintType 1 "
+                    "/TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 "
+                    "/Matrix [1 0 0 1 10 20] /Resources << >> /Length %zu >>\n"
+                    "stream\n%s\nendstream\nendobj\n",
+                 sizeof celda - 1, celda);
+    size_t inicio = s->n;
+    salida_texto(s, "xref\n0 7\n0000000000 65535 f \n");
+    for (int i = 1; i <= 6; i++) salida_texto(s, "%010zu 00000 n \n", off[i]);
+    salida_texto(s, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                 inicio);
+}
+
+static void prueba_patron(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[7] = {0};
+    escribe_pdf_patron(&s, off);
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "patron: no se pudo escribir el PDF temporal");
+    if (!listo) return;
+
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);  // el mmap sigue vivo
+    comprueba(&g, e == A_OK && doc != NULL, "patron: abre el PDF mínimo");
+    if (!doc) return;
+    PdfPagina *pagina = pdf_pagina(doc, 1);
+    comprueba(&g, pagina != NULL, "patron: página 1");
+    if (pagina) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pagina, &d, &g);
+        comprueba(&g, e == A_OK, "patron: ejecuta el contenido");
+        // Dos rellenos con patrón (coloreado y no coloreado) y uno plano: el
+        // patrón no cae al relleno liso y el rg posterior sí vuelve a él.
+        comprueba(&g, g.n_patron == 2, "patron: dos rellenos con patrón");
+        comprueba(&g, g.n_rellenar == 1, "patron: el rg final rellena plano");
+        comprueba(&g, g.ultimo_patron != NULL &&
+                          pdf_tipo(g.ultimo_patron) == PDF_STREAM,
+                  "patron: llega el objeto del patrón");
+        // /Matrix [1 0 0 1 10 20] compuesta con la CTM escala 2: {2 0 0 2 20 40}.
+        comprueba(&g, cerca(g.ultima_matriz_patron.a, 2) &&
+                          cerca(g.ultima_matriz_patron.d, 2) &&
+                          cerca(g.ultima_matriz_patron.e, 20) &&
+                          cerca(g.ultima_matriz_patron.f, 40),
+                  "patron: matriz del diccionario por la CTM");
+        comprueba(&g, g.ultimo_sin_color == 1, "patron: el segundo es no coloreado");
+        comprueba(&g, cerca(g.ultimo_color_base.r, 0) &&
+                          cerca(g.ultimo_color_base.g, 1) &&
+                          cerca(g.ultimo_color_base.b, 0),
+                  "patron: componentes de la base consumidos como color");
+        pdf_pagina_libre(pagina);
+    }
+    pdf_cerrar(doc);
+}
+
 int main(void) {
     prueba_camino();
     prueba_ctm();
@@ -669,6 +773,7 @@ int main(void) {
     prueba_limite();
     prueba_vacia();
     prueba_extgstate_grupo();
+    prueba_patron();
     printf("pruebas de contenido: %d fallos\n", fallos_totales);
     return fallos_totales ? 1 : 0;
 }

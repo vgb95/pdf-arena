@@ -109,6 +109,11 @@ void pintor_clip_restaurar(Pintor *p);
 // Máscara de recorte de 8 bits (un byte por píxel, paso de fila en bytes).
 // Se multiplica por la cobertura; NULL la quita.
 void pintor_clip_mascara(Pintor *p, const uint8_t *mascara, int paso);
+// Recorte por un camino: se rasteriza una vez a una máscara del tamaño del
+// lienzo y queda como máscara de recorte, intersecada con la anterior si la
+// había. 1 si quedó puesta; 0 si no (sin pintor, sin lienzo, sin ruta, ruta
+// rota o sin memoria), y entonces el recorte anterior no cambia.
+int pintor_clip_ruta(Pintor *p, const Ruta *r, ReglaRelleno regla);
 void pintor_color_relleno(Pintor *p, Color c);
 void pintor_color_trazo(Pintor *p, Color c);
 void pintor_opacidad(Pintor *p, float o);

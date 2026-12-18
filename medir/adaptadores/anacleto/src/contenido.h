@@ -96,6 +96,21 @@ typedef struct {
     Matriz matriz;
 } Sombreado;
 
+// Relleno con patrón (/Pattern cs /P1 scn, o no coloreado
+// [/Pattern /DeviceRGB] cs r g b /P1 scn). `objeto` es el patrón ya resuelto
+// por el recurso /Pattern (NULL si falta), `matriz` su /Matrix compuesta con la
+// CTM vigente al pintar (espacio del patrón -> página) y, en el no coloreado,
+// `color_base` el color de los componentes del espacio base y `sin_color` = 1.
+// Ojo al construir el Patron en el dispositivo: patron_pintar ya compone la
+// /Matrix del Patron, así que o se le pone identidad y se usa esta matriz, o se
+// le pone la del diccionario y se usa solo la CTM (no las dos).
+typedef struct {
+    const PdfObj *objeto;
+    Matriz matriz;
+    Color color_base;
+    int sin_color;
+} PatronRelleno;
+
 typedef struct {
     const PdfObj *mascara;    // /SMask del ExtGState, ya resuelto, o NULL
     int mascara_luminancia;
@@ -122,6 +137,10 @@ typedef struct Dispositivo {
     void (*sombreado)(void *ctx, const Sombreado *sombreado, const Clip *clip);
     void (*grupo_inicio)(void *ctx, const Grupo *grupo);
     void (*grupo_fin)(void *ctx);
+    // Relleno con patrón. Si es NULL, el relleno con patrón no se pinta (no se
+    // sustituye por el color plano anterior).
+    void (*rellenar_patron)(void *ctx, const RutaContenido *ruta, int regla,
+                            const PatronRelleno *patron, const Clip *clip);
 } Dispositivo;
 
 // ------------------------------------------------------------------ límites

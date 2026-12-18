@@ -895,10 +895,21 @@ struct Pintor {
     Matriz m;
     Rect clip;
     int hay_clip;
-    struct { Rect r; int hay; } *pila_clip;
+    struct {
+        Rect r;
+        int hay;
+        uint8_t *propia;  // copia de la máscara propia al guardar; NULL si no la había
+        size_t cap_propia;
+        const uint8_t *mascara;
+        int paso_mascara;
+    } *pila_clip;
     int n_clip, cap_clip;
     const uint8_t *mascara;
     int paso_mascara;
+    uint8_t *mascara_propia;  // máscara propia activa (la apunta mascara); NULL si no hay
+    size_t cap_mascara_propia;
+    uint8_t *mascara_temp;  // temporal al rasterizar un recorte por camino
+    size_t cap_mascara_temp;
     Color relleno, trazo;
     float opacidad;
     double grosor;
@@ -925,6 +936,8 @@ typedef struct {
     float opacidad;
     const uint8_t *mascara;
     int paso_mascara;
+    uint8_t *destino;     // si no es NULL, la cobertura va aquí (máscara de recorte)
+    int paso_destino;
     int banda0, banda1;
     MemoriaRelleno *memoria;
     int n_aristas;
@@ -1465,6 +1478,17 @@ static void mezcla_racha(Lienzo *l, int fila, int x0, const uint8_t *alfas, int 
     }
 }
 
+// Vierte una racha de coberturas: al lienzo mezclando, o cruda al destino
+// cuando se está rasterizando una máscara de recorte.
+static void vierte_racha(Relleno *rz, int fila, int x0, const uint8_t *alfas, int n) {
+    if (rz->destino) {
+        memcpy(rz->destino + (size_t)fila * (size_t)rz->paso_destino + (size_t)x0, alfas,
+               (size_t)n);
+    } else {
+        mezcla_racha(rz->lienzo, fila, x0, alfas, n, rz->srgb, rz->color);
+    }
+}
+
 static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1,
                          Acumulador *ac) {
     int64_t run = 0, run_neg = 0;
@@ -1493,7 +1517,7 @@ static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int 
         }
         if (alfa == 0) {
             if (nr) {
-                mezcla_racha(rz->lienzo, fila, racha0, alfas, nr, rz->srgb, rz->color);
+                vierte_racha(rz, fila, racha0, alfas, nr);
                 nr = 0;
             }
             continue;
@@ -1501,13 +1525,13 @@ static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int 
         if (nr == 0) racha0 = c;
         alfas[nr++] = (uint8_t)alfa;
         if (nr == 256) {
-            mezcla_racha(rz->lienzo, fila, racha0, alfas, nr, rz->srgb, rz->color);
+            vierte_racha(rz, fila, racha0, alfas, nr);
             nr = 0;
         }
     }
     ac->dif[ac->max + 1] = 0;
     if (ac->dif_neg) ac->dif_neg[ac->max + 1] = 0;
-    if (nr) mezcla_racha(rz->lienzo, fila, racha0, alfas, nr, rz->srgb, rz->color);
+    if (nr) vierte_racha(rz, fila, racha0, alfas, nr);
 }
 
 static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1, int n_act,
@@ -1773,8 +1797,11 @@ static int rects_alineados_banda(Relleno *rz, ReglaRelleno regla, const Ruta *r,
 }
 
 // Rasteriza la ruta (transformada por m) en las filas [y0, y1) del lienzo.
+// Con destino no es NULL no mezcla en el lienzo: escribe la cobertura cruda
+// (sin opacidad ni máscara anterior) en destino, fila a fila.
 static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0, int y1,
-                           Matriz m, Color color, float alfa_extra) {
+                           Matriz m, Color color, float alfa_extra, uint8_t *destino,
+                           int paso_destino) {
     Lienzo *l = p->lienzo;
     // ruta_rota es la marca de truncamiento del camino (tope de puntos o falta
     // de memoria): no se pinta a medias.
@@ -1823,15 +1850,17 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     rz.lienzo = l;
     rz.color = color;
     rz.srgb = color_a_8(color);
-    rz.opacidad = p->opacidad * alfa_extra;
-    rz.mascara = p->mascara;
-    rz.paso_mascara = p->paso_mascara;
+    rz.opacidad = destino ? 1.0f : p->opacidad * alfa_extra;
+    rz.mascara = destino ? NULL : p->mascara;
+    rz.paso_mascara = destino ? 0 : p->paso_mascara;
+    rz.destino = destino;
+    rz.paso_destino = paso_destino;
     rz.banda0 = r0;
     rz.banda1 = r1;
     rz.memoria = &p->memoria;
     if (rz.opacidad <= 0.0f) return;
 
-    if (!rz.mascara) {
+    if (!rz.mascara && !rz.destino) {
         int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
         if (rect_alineado(r, m, l->ancho, l->alto, &rx0, &ry0, &rx1, &ry1)) {
             pinta_caja(&rz, rx0, ry0, rx1, ry1, c0, c1, r0, r1);
@@ -2263,7 +2292,7 @@ static void rc_vierte(ReceptorCorto *x) {
     if (x->tz.contorno->n == 0) return;
     if (x->presupuesto->rota) x->tz.contorno->rota = 1;  // dibujo incompleto: se descarta
     rellenar_banda(x->p, x->tz.contorno, REGLA_NO_NULA, x->y0, x->y1, matriz_identidad(),
-                   x->p->trazo, x->duty);
+                   x->p->trazo, x->duty, NULL, 0);
     ruta_reiniciar(x->tz.contorno);
 }
 
@@ -2316,6 +2345,9 @@ Pintor *pintor_nuevo(Lienzo *l) {
 void pintor_libre(Pintor *p) {
     if (!p) return;
     free(p->guion);
+    free(p->mascara_propia);
+    free(p->mascara_temp);
+    for (int i = 0; i < p->n_clip; i++) free(p->pila_clip[i].propia);
     free(p->pila_clip);
     free(p->memoria.aristas);
     free(p->memoria.cabeza);
@@ -2335,6 +2367,16 @@ Matriz pintor_matriz_actual(const Pintor *p) {
     return p ? p->m : matriz_identidad();
 }
 
+// Quita la máscara activa: libera la propia si la hay y despega cualquiera
+// (la prestada no se libera). El temporal de rasterizado queda intacto.
+static void mascara_quita(Pintor *p) {
+    free(p->mascara_propia);
+    p->mascara_propia = NULL;
+    p->cap_mascara_propia = 0;
+    p->mascara = NULL;
+    p->paso_mascara = 0;
+}
+
 void pintor_clip_rect(Pintor *p, Rect r) {
     if (!p) return;
     if (p->hay_clip) p->clip = rect_interseca(p->clip, r);
@@ -2343,7 +2385,9 @@ void pintor_clip_rect(Pintor *p, Rect r) {
 }
 
 void pintor_clip_reiniciar(Pintor *p) {
-    if (p) p->hay_clip = 0;
+    if (!p) return;
+    p->hay_clip = 0;
+    mascara_quita(p);
 }
 
 void pintor_clip_guardar(Pintor *p) {
@@ -2355,22 +2399,104 @@ void pintor_clip_guardar(Pintor *p) {
         p->pila_clip = q;
         p->cap_clip = cap;
     }
-    p->pila_clip[p->n_clip].r = p->clip;
-    p->pila_clip[p->n_clip].hay = p->hay_clip;
+    // La máscara propia se guarda por copia: la activa sigue siendo la propia
+    // y puede cambiar al intersecar otro recorte sin tocar la guardada. La
+    // prestada se guarda tal cual (no es suya). Copia imposible (sin memoria o
+    // tamaño desbordado): se quita la máscara y la entrada queda sin ella.
+    int i = p->n_clip;
+    p->pila_clip[i].r = p->clip;
+    p->pila_clip[i].hay = p->hay_clip;
+    p->pila_clip[i].propia = NULL;
+    p->pila_clip[i].cap_propia = 0;
+    p->pila_clip[i].mascara = NULL;
+    p->pila_clip[i].paso_mascara = 0;
+    if (p->mascara_propia) {
+        size_t bytes = 0;
+        if (p->lienzo && p->lienzo->ancho > 0 && p->lienzo->alto > 0 &&
+            (size_t)p->lienzo->ancho <= SIZE_MAX / (size_t)p->lienzo->alto)
+            bytes = (size_t)p->lienzo->ancho * (size_t)p->lienzo->alto;
+        uint8_t *copia = bytes ? a_malloc(bytes) : NULL;
+        if (copia) {
+            memcpy(copia, p->mascara_propia, bytes);
+            p->pila_clip[i].propia = copia;
+            p->pila_clip[i].cap_propia = bytes;
+            p->pila_clip[i].mascara = copia;
+            p->pila_clip[i].paso_mascara = p->lienzo->ancho;
+        } else {
+            mascara_quita(p);
+        }
+    } else {
+        p->pila_clip[i].mascara = p->mascara;
+        p->pila_clip[i].paso_mascara = p->paso_mascara;
+    }
     p->n_clip++;
 }
 
 void pintor_clip_restaurar(Pintor *p) {
     if (!p || p->n_clip <= 0) return;
     p->n_clip--;
+    // La máscara activa actual se descarta (su propia se libera) y vuelve la
+    // guardada, que pasa a ser la activa sin copiar.
+    mascara_quita(p);
+    if (p->pila_clip[p->n_clip].propia) {
+        p->mascara_propia = p->pila_clip[p->n_clip].propia;
+        p->cap_mascara_propia = p->pila_clip[p->n_clip].cap_propia;
+    }
+    p->mascara = p->pila_clip[p->n_clip].mascara;
+    p->paso_mascara = p->pila_clip[p->n_clip].paso_mascara;
     p->clip = p->pila_clip[p->n_clip].r;
     p->hay_clip = p->pila_clip[p->n_clip].hay;
+    p->pila_clip[p->n_clip].propia = NULL;
+    p->pila_clip[p->n_clip].cap_propia = 0;
+    p->pila_clip[p->n_clip].mascara = NULL;
+    p->pila_clip[p->n_clip].paso_mascara = 0;
 }
 
 void pintor_clip_mascara(Pintor *p, const uint8_t *mascara, int paso) {
     if (!p) return;
+    mascara_quita(p);
     p->mascara = mascara;
     p->paso_mascara = mascara ? paso : 0;
+}
+
+int pintor_clip_ruta(Pintor *p, const Ruta *r, ReglaRelleno regla) {
+    if (!p || !p->lienzo || !r || ruta_rota(r)) return 0;
+    int ancho = p->lienzo->ancho, alto = p->lienzo->alto;
+    if (ancho <= 0 || alto <= 0) return 0;
+    if ((size_t)ancho > SIZE_MAX / (size_t)alto) return 0;
+    size_t bytes = (size_t)ancho * (size_t)alto;
+    if (p->cap_mascara_temp < bytes) {
+        uint8_t *q = a_realloc(p->mascara_temp, bytes);
+        if (!q) return 0;  // el recorte anterior queda como estaba
+        p->mascara_temp = q;
+        p->cap_mascara_temp = bytes;
+    }
+    // El camino vacío deja la máscara a cero: rellenar_banda no escribe nada y
+    // el recorte resultante no deja pasar nada, que es su cobertura.
+    memset(p->mascara_temp, 0, bytes);
+    rellenar_banda(p, r, regla, 0, alto, p->m, p->relleno, 1.0f, p->mascara_temp, ancho);
+    // Intersección con la máscara anterior, si la había (propia o prestada).
+    const uint8_t *ant = p->mascara;
+    int paso_ant = p->paso_mascara;
+    if (ant) {
+        for (int y = 0; y < alto; y++) {
+            uint8_t *f = p->mascara_temp + (size_t)y * (size_t)ancho;
+            const uint8_t *a = ant + (size_t)y * (size_t)paso_ant;
+            for (int x = 0; x < ancho; x++) f[x] = (uint8_t)div255(f[x] * a[x]);
+        }
+    }
+    // Instalación por intercambio: la temporal pasa a ser la propia activa y
+    // la propia anterior (si la había) queda de temporal para la próxima vez,
+    // sin liberar ni reservar nada.
+    uint8_t *buf = p->mascara_temp;
+    size_t cap = p->cap_mascara_temp;
+    p->mascara_temp = p->mascara_propia;
+    p->cap_mascara_temp = p->cap_mascara_propia;
+    p->mascara_propia = buf;
+    p->cap_mascara_propia = cap;
+    p->mascara = buf;
+    p->paso_mascara = ancho;
+    return 1;
 }
 
 void pintor_color_relleno(Pintor *p, Color c) {
@@ -2461,7 +2587,7 @@ void pintor_rellenar(Pintor *p, const Ruta *r, ReglaRelleno regla) {
 
 void pintor_rellenar_rango(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0, int y1) {
     if (!p || !p->lienzo || !r) return;
-    rellenar_banda(p, r, regla, y0, y1, p->m, p->relleno, 1.0f);
+    rellenar_banda(p, r, regla, y0, y1, p->m, p->relleno, 1.0f, NULL, 0);
 }
 
 void pintor_trazar(Pintor *p, const Ruta *r) {
@@ -2497,7 +2623,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         rt.tz.extremo = p->extremo;
         aplanar_ruta_trazo(r, p->m, 0.2, &rt, &banda);
         if (rt.tz.en_curso) tz_termina(&rt.tz);
-        rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f);
+        rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f, NULL, 0);
     } else if (periodo < 0.5) {
         // Guion microscópico: proporción encendida del patrón, con los remates
         // sumando su longitud a cada tramo encendido.
@@ -2553,7 +2679,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         rg_fin(&g);
         free(g.puntos);
         if (pr.rota) contorno->rota = 1;  // dibujo incompleto: se descarta
-        rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f);
+        rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, matriz_identidad(), p->trazo, 1.0f, NULL, 0);
     }
     ruta_libre(contorno);
 }
