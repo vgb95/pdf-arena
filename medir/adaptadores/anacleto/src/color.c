@@ -436,15 +436,14 @@ void transferencia_libre(Transferencia *t) {
 //   const PdfObj *pdf_dict_get(const PdfObj *, const char *clave);
 //   const PdfObj *pdf_array_get(const PdfObj *, int i);
 //   int            pdf_array_len(const PdfObj *);
-//   double         pdf_num(const PdfObj *);
+//   double         pdf_num(const PdfObj *, double por_defecto);
 //   const char    *pdf_nombre(const PdfObj *);
 //   const uint8_t *pdf_cadena(const PdfObj *, size_t *n);
 //   const uint8_t *pdf_stream(const PdfObj *, size_t *n);
 //
 // con las constantes PDF_ARRAY, PDF_DICT, PDF_STREAM, PDF_NOMBRE, PDF_NUM,
 // PDF_BOOL y PDF_CADENA. pdf_dict_get también mira el diccionario de un flujo.
-// Si pdf.h acaba tomando el documento en dict_get, array_get, num o stream, se
-// cambia este bloque y nada más.
+// El documento solo entra en pdf_resolver.
 
 static const PdfObj *obj_clave(PdfDoc *d, const PdfObj *o, const char *clave) {
     const PdfObj *v;
@@ -477,7 +476,7 @@ static int obj_numero_p(const PdfObj *o) {
 }
 
 static double obj_numero(const PdfObj *o) {
-    return o ? pdf_num(o) : 0.0;
+    return o ? pdf_num(o, 0.0) : 0.0;
 }
 
 static int obj_array_p(const PdfObj *o) {

@@ -133,18 +133,18 @@ static int normalizar_rotacion(double r) {
 // Aplica al estado los atributos que el nodo fije (los suyos mandan sobre los
 // heredados). No borra nada: un nodo sin /Rotate conserva el de su padre.
 static void aplicar(PdfDoc *d, const PdfObj *nodo, Estado *e) {
-    const PdfObj *o = res(d, pdf_dict_get(d, nodo, "MediaBox"));
+    const PdfObj *o = res(d, pdf_dict_get(nodo, "MediaBox"));
     if (o) e->media = o;
-    o = res(d, pdf_dict_get(d, nodo, "CropBox"));
+    o = res(d, pdf_dict_get(nodo, "CropBox"));
     if (o) e->crop = o;
-    o = res(d, pdf_dict_get(d, nodo, "Resources"));
+    o = res(d, pdf_dict_get(nodo, "Resources"));
     if (o) e->recursos = o;
-    o = res(d, pdf_dict_get(d, nodo, "Rotate"));
+    o = res(d, pdf_dict_get(nodo, "Rotate"));
     if (o) {
         double r = pdf_num(o, NAN);
         if (!isnan(r)) e->rotacion = normalizar_rotacion(r);
     }
-    o = res(d, pdf_dict_get(d, nodo, "UserUnit"));
+    o = res(d, pdf_dict_get(nodo, "UserUnit"));
     if (o) {
         double u = pdf_num(o, NAN);
         if (!isnan(u) && u > 0 && isfinite(u)) e->userunit = u;
@@ -237,7 +237,7 @@ static AEstado recorrer(Arbol *a) {
         r = A_ERR_MEMORIA;
         goto fin;
     }
-    const PdfObj *hijos = res(d, pdf_dict_get(d, raiz, "Kids"));
+    const PdfObj *hijos = res(d, pdf_dict_get(raiz, "Kids"));
     // Un nodo con /Kids es interior; sin /Kids se toma por página (no hay otra señal).
     if (hijos) {
         if (!apilar_marco(&pila, &n_pila, &cap_pila, hijos, pdf_array_len(hijos), 0)) {
@@ -256,7 +256,7 @@ static AEstado recorrer(Arbol *a) {
             n_pila--;
             continue;
         }
-        const PdfObj *hijo = res(d, pdf_array_get(d, m->hijos, m->i));
+        const PdfObj *hijo = res(d, pdf_array_get(m->hijos, m->i));
         m->i++;
         if (!hijo) continue;  // hueco roto en /Kids: se salta
         visita = visitados_insertar(&vistos, hijo);
@@ -265,7 +265,7 @@ static AEstado recorrer(Arbol *a) {
 
         Estado guardado = actual;
         aplicar(d, hijo, &actual);
-        const PdfObj *h_kids = res(d, pdf_dict_get(d, hijo, "Kids"));
+        const PdfObj *h_kids = res(d, pdf_dict_get(hijo, "Kids"));
         if (h_kids) {
             if (n_cambios > UINT32_MAX) { r = A_ERR_LIMITE; goto fin; }
             uint32_t base = (uint32_t)n_cambios;
@@ -307,7 +307,7 @@ AEstado arbol_abrir(PdfDoc *d, const PdfObj *raiz, Arbol **a) {
         free(arb);
         return A_ERR_FORMATO;
     }
-    const PdfObj *pages = res(d, pdf_dict_get(d, r, "Pages"));
+    const PdfObj *pages = res(d, pdf_dict_get(r, "Pages"));
     if (pages) r = pages;  // nos han dado el catálogo
     arb->raiz = r;
     AEstado e = recorrer(arb);
@@ -329,7 +329,7 @@ static int numeros_de_caja(PdfDoc *d, const PdfObj *o, double v[4]) {
     const PdfObj *caja = res(d, o);
     if (!caja) return 0;
     for (int i = 0; i < 4; i++) {
-        const PdfObj *x = res(d, pdf_array_get(d, caja, i));
+        const PdfObj *x = res(d, pdf_array_get(caja, i));
         if (!x) return 0;
         v[i] = pdf_num(x, NAN);
         if (isnan(v[i]) || !isfinite(v[i])) return 0;

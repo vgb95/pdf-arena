@@ -39,34 +39,34 @@ static uint32_t etiqueta(const char *t) {
 
 // ------------------------------------------------------------------ rutas
 
-void ruta_inicia(Ruta *r) {
+void glifo_inicia(RutaGlifo *r) {
     r->segmentos = NULL;
     r->n = 0;
     r->cap = 0;
 }
 
-void ruta_libre(Ruta *r) {
+void glifo_libre(RutaGlifo *r) {
     free(r->segmentos);
-    ruta_inicia(r);
+    glifo_inicia(r);
 }
 
-static int ruta_reserva(Ruta *r, size_t mas) {
+static int glifo_reserva(RutaGlifo *r, size_t mas) {
     if (r->n + mas <= r->cap) return 0;
     size_t cap = r->cap ? r->cap : 16;
     while (cap < r->n + mas) {
         if (cap > SIZE_MAX / 2) return -1;
         cap *= 2;
     }
-    RutaSegmento *s = (RutaSegmento *)realloc(r->segmentos, cap * sizeof *s);
+    GlifoSegmento *s = (GlifoSegmento *)realloc(r->segmentos, cap * sizeof *s);
     if (!s) return -1;
     r->segmentos = s;
     r->cap = cap;
     return 0;
 }
 
-static int ruta_anade(Ruta *r, RutaTipo tipo, Punto c1, Punto c2, Punto destino) {
-    if (ruta_reserva(r, 1) != 0) return -1;
-    RutaSegmento *s = &r->segmentos[r->n++];
+static int glifo_anade(RutaGlifo *r, GlifoTipo tipo, Punto c1, Punto c2, Punto destino) {
+    if (glifo_reserva(r, 1) != 0) return -1;
+    GlifoSegmento *s = &r->segmentos[r->n++];
     s->tipo = tipo;
     s->c1 = c1;
     s->c2 = c2;
@@ -74,23 +74,23 @@ static int ruta_anade(Ruta *r, RutaTipo tipo, Punto c1, Punto c2, Punto destino)
     return 0;
 }
 
-int ruta_mover(Ruta *r, Punto p) {
+int glifo_mover(RutaGlifo *r, Punto p) {
     Punto cero = {0, 0};
-    return ruta_anade(r, RUTA_MOVER, cero, cero, p);
+    return glifo_anade(r, GLIFO_MOVER, cero, cero, p);
 }
 
-int ruta_linea(Ruta *r, Punto p) {
+int glifo_linea(RutaGlifo *r, Punto p) {
     Punto cero = {0, 0};
-    return ruta_anade(r, RUTA_LINEA, cero, cero, p);
+    return glifo_anade(r, GLIFO_LINEA, cero, cero, p);
 }
 
-int ruta_curva(Ruta *r, Punto c1, Punto c2, Punto p) {
-    return ruta_anade(r, RUTA_CURVA, c1, c2, p);
+int glifo_curva(RutaGlifo *r, Punto c1, Punto c2, Punto p) {
+    return glifo_anade(r, GLIFO_CURVA, c1, c2, p);
 }
 
-int ruta_cerrar(Ruta *r) {
+int glifo_cerrar(RutaGlifo *r) {
     Punto cero = {0, 0};
-    return ruta_anade(r, RUTA_CERRAR, cero, cero, cero);
+    return glifo_anade(r, GLIFO_CERRAR, cero, cero, cero);
 }
 
 static void caja_punto(Rect *c, Punto p) {
@@ -137,23 +137,23 @@ static void caja_eje(double p0, double p1, double p2, double p3, double *x0, dou
     }
 }
 
-Rect ruta_caja(const Ruta *r) {
+Rect glifo_caja(const RutaGlifo *r) {
     Rect c = rect_vacio();
     Punto actual = {0, 0};
     for (size_t k = 0; k < r->n; k++) {
-        const RutaSegmento *s = &r->segmentos[k];
+        const GlifoSegmento *s = &r->segmentos[k];
         switch (s->tipo) {
-            case RUTA_MOVER:
-            case RUTA_LINEA:
+            case GLIFO_MOVER:
+            case GLIFO_LINEA:
                 caja_punto(&c, s->destino);
                 actual = s->destino;
                 break;
-            case RUTA_CURVA:
+            case GLIFO_CURVA:
                 caja_eje(actual.x, s->c1.x, s->c2.x, s->destino.x, &c.x0, &c.x1);
                 caja_eje(actual.y, s->c1.y, s->c2.y, s->destino.y, &c.y0, &c.y1);
                 actual = s->destino;
                 break;
-            case RUTA_CERRAR:
+            case GLIFO_CERRAR:
                 break;
         }
     }
@@ -167,14 +167,14 @@ static Punto punto_medio(Punto a, Punto b) {
     return m;
 }
 
-static int aplanar_curva(Ruta *r, Punto p0, Punto c1, Punto c2, Punto p3, double tol, int prof) {
+static int aplanar_curva(RutaGlifo *r, Punto p0, Punto c1, Punto c2, Punto p3, double tol, int prof) {
     double dx = p3.x - p0.x;
     double dy = p3.y - p0.y;
     double d1 = (c1.x - p0.x) * dy - (c1.y - p0.y) * dx;
     double d2 = (c2.x - p0.x) * dy - (c2.y - p0.y) * dx;
     double largo2 = dx * dx + dy * dy;
     if (prof >= 18 || (d1 * d1 <= tol * tol * largo2 && d2 * d2 <= tol * tol * largo2))
-        return ruta_linea(r, p3);
+        return glifo_linea(r, p3);
     Punto a = punto_medio(p0, c1);
     Punto b = punto_medio(c1, c2);
     Punto c = punto_medio(c2, p3);
@@ -186,39 +186,39 @@ static int aplanar_curva(Ruta *r, Punto p0, Punto c1, Punto c2, Punto p3, double
 }
 
 // Copia `curvas` a `r` escalada por `escala` y con las curvas aplanadas.
-static int aplanar(const Ruta *curvas, double escala, double tol, Ruta *r) {
+static int aplanar(const RutaGlifo *curvas, double escala, double tol, RutaGlifo *r) {
     Punto actual = {0, 0};
     for (size_t k = 0; k < curvas->n; k++) {
-        const RutaSegmento *s = &curvas->segmentos[k];
+        const GlifoSegmento *s = &curvas->segmentos[k];
         Punto destino = {s->destino.x * escala, s->destino.y * escala};
         switch (s->tipo) {
-            case RUTA_MOVER:
-                if (ruta_mover(r, destino) != 0) return -1;
+            case GLIFO_MOVER:
+                if (glifo_mover(r, destino) != 0) return -1;
                 actual = destino;
                 break;
-            case RUTA_LINEA:
-                if (ruta_linea(r, destino) != 0) return -1;
+            case GLIFO_LINEA:
+                if (glifo_linea(r, destino) != 0) return -1;
                 actual = destino;
                 break;
-            case RUTA_CURVA: {
+            case GLIFO_CURVA: {
                 Punto c1 = {s->c1.x * escala, s->c1.y * escala};
                 Punto c2 = {s->c2.x * escala, s->c2.y * escala};
                 if (aplanar_curva(r, actual, c1, c2, destino, tol, 0) != 0) return -1;
                 actual = destino;
                 break;
             }
-            case RUTA_CERRAR:
-                if (ruta_cerrar(r) != 0) return -1;
+            case GLIFO_CERRAR:
+                if (glifo_cerrar(r) != 0) return -1;
                 break;
         }
     }
     return 0;
 }
 
-static int copia_ruta(const Ruta *origen, Ruta *destino) {
-    ruta_inicia(destino);
+static int copia_ruta(const RutaGlifo *origen, RutaGlifo *destino) {
+    glifo_inicia(destino);
     if (origen->n == 0) return 0;
-    if (ruta_reserva(destino, origen->n) != 0) return -1;
+    if (glifo_reserva(destino, origen->n) != 0) return -1;
     memcpy(destino->segmentos, origen->segmentos, origen->n * sizeof *origen->segmentos);
     destino->n = origen->n;
     return 0;
@@ -247,7 +247,7 @@ typedef struct {
 
 typedef struct {
     uint64_t clave;  // (código, tamaño redondeado)
-    Ruta ruta;
+    RutaGlifo ruta;
     Rect caja;
     int usada;
 } EntradaCache;
@@ -495,16 +495,16 @@ static int ttf_avance_gid(const Fuente *f, int gid) {
 
 // ------------------------------------------------------------------ contornos glyf
 
-static int ruta_cuadratica(Ruta *r, Punto control, Punto destino) {
+static int glifo_cuadratica(RutaGlifo *r, Punto control, Punto destino) {
     Punto p0 = {0, 0};
     if (r->n > 0) p0 = r->segmentos[r->n - 1].destino;
     Punto c1 = {p0.x + 2.0 / 3.0 * (control.x - p0.x), p0.y + 2.0 / 3.0 * (control.y - p0.y)};
     Punto c2 = {destino.x + 2.0 / 3.0 * (control.x - destino.x),
                 destino.y + 2.0 / 3.0 * (control.y - destino.y)};
-    return ruta_curva(r, c1, c2, destino);
+    return glifo_curva(r, c1, c2, destino);
 }
 
-static int contorno_a_ruta(const Punto *pts, const uint8_t *curva, int inicio, int fin, Ruta *r) {
+static int contorno_a_ruta(const Punto *pts, const uint8_t *curva, int inicio, int fin, RutaGlifo *r) {
     int n = fin - inicio + 1;
     if (n <= 0) return 0;
     int primero = -1;
@@ -516,39 +516,39 @@ static int contorno_a_ruta(const Punto *pts, const uint8_t *curva, int inicio, i
     if (primero < 0) {
         // todos los puntos fuera de curva: se arranca en el punto medio entre
         // el último y el primero, y cada punto es el control del siguiente
-        if (ruta_mover(r, punto_medio(pts[fin], pts[inicio])) != 0) return -1;
+        if (glifo_mover(r, punto_medio(pts[fin], pts[inicio])) != 0) return -1;
         for (int k = 0; k < n; k++) {
             Punto control = pts[inicio + k];
             Punto siguiente = pts[inicio + (k + 1) % n];
-            if (ruta_cuadratica(r, control, punto_medio(control, siguiente)) != 0) return -1;
+            if (glifo_cuadratica(r, control, punto_medio(control, siguiente)) != 0) return -1;
         }
-        return ruta_cerrar(r);
+        return glifo_cerrar(r);
     }
-    if (ruta_mover(r, pts[inicio + primero]) != 0) return -1;
+    if (glifo_mover(r, pts[inicio + primero]) != 0) return -1;
     int paso = 1;
     while (paso <= n) {
         int idx = (primero + paso) % n;
         int ik = inicio + idx;
         if (curva[ik]) {
-            if (ruta_linea(r, pts[ik]) != 0) return -1;
+            if (glifo_linea(r, pts[ik]) != 0) return -1;
             paso++;
         } else {
             Punto control = pts[ik];
             int isig = (idx + 1) % n;
             if (curva[inicio + isig]) {
-                if (ruta_cuadratica(r, control, pts[inicio + isig]) != 0) return -1;
+                if (glifo_cuadratica(r, control, pts[inicio + isig]) != 0) return -1;
                 paso += 2;
             } else {
-                if (ruta_cuadratica(r, control, punto_medio(control, pts[inicio + isig])) != 0)
+                if (glifo_cuadratica(r, control, punto_medio(control, pts[inicio + isig])) != 0)
                     return -1;
                 paso++;
             }
         }
     }
-    return ruta_cerrar(r);
+    return glifo_cerrar(r);
 }
 
-static int ttf_simple(const uint8_t *p, const uint8_t *fin, int ncontornos, Ruta *r) {
+static int ttf_simple(const uint8_t *p, const uint8_t *fin, int ncontornos, RutaGlifo *r) {
     if (ncontornos <= 0) return 0;
     if ((size_t)(fin - p) < (size_t)ncontornos * 2 + 2) return 0;
     const uint8_t *finales = p;
@@ -649,9 +649,9 @@ truncado:
     return 0;
 }
 
-static int ttf_contorno(Fuente *f, int gid, Ruta *r, int profundidad);
+static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad);
 
-static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, Ruta *r,
+static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, RutaGlifo *r,
                          int profundidad) {
     if (profundidad > GLIFO_PROFUNDIDAD_MAX) return 0;
     for (;;) {
@@ -697,7 +697,7 @@ static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, Ruta *
         size_t desde = r->n;
         if (ttf_contorno(f, gid, r, profundidad + 1) != 0) return -1;
         for (size_t k = desde; k < r->n; k++) {
-            RutaSegmento *s = &r->segmentos[k];
+            GlifoSegmento *s = &r->segmentos[k];
             s->destino = matriz_aplica(m, s->destino);
             s->c1 = matriz_aplica(m, s->c1);
             s->c2 = matriz_aplica(m, s->c2);
@@ -707,7 +707,7 @@ static int ttf_compuesto(Fuente *f, const uint8_t *p, const uint8_t *fin, Ruta *
     return 0;
 }
 
-static int ttf_contorno(Fuente *f, int gid, Ruta *r, int profundidad) {
+static int ttf_contorno(Fuente *f, int gid, RutaGlifo *r, int profundidad) {
     if (gid <= 0 || gid >= f->num_glifos) return 0;
     if (!f->glyf || !f->loca) return 0;
     if (profundidad > GLIFO_PROFUNDIDAD_MAX) return 0;
@@ -898,7 +898,7 @@ static int cff_prepara(Fuente *f, const TablaTTF *tabla) {
 
 typedef struct {
     Fuente *f;
-    Ruta *r;
+    RutaGlifo *r;
     double pila[48];
     int n;
     Punto actual;
@@ -910,7 +910,7 @@ typedef struct {
 static int t2_linea(T2 *t, double dx, double dy) {
     t->actual.x += dx;
     t->actual.y += dy;
-    return ruta_linea(t->r, t->actual);
+    return glifo_linea(t->r, t->actual);
 }
 
 static int t2_curva(T2 *t, double dx1, double dy1, double dx2, double dy2, double dx3,
@@ -918,18 +918,18 @@ static int t2_curva(T2 *t, double dx1, double dy1, double dx2, double dy2, doubl
     Punto c1 = {t->actual.x + dx1, t->actual.y + dy1};
     Punto c2 = {c1.x + dx2, c1.y + dy2};
     Punto p = {c2.x + dx3, c2.y + dy3};
-    if (ruta_curva(t->r, c1, c2, p) != 0) return -1;
+    if (glifo_curva(t->r, c1, c2, p) != 0) return -1;
     t->actual = p;
     return 0;
 }
 
 static int t2_mover(T2 *t) {
     if (t->r->n > 0) {
-        RutaTipo ultimo = t->r->segmentos[t->r->n - 1].tipo;
-        if (ultimo != RUTA_MOVER && ultimo != RUTA_CERRAR)
-            if (ruta_cerrar(t->r) != 0) return -1;
+        GlifoTipo ultimo = t->r->segmentos[t->r->n - 1].tipo;
+        if (ultimo != GLIFO_MOVER && ultimo != GLIFO_CERRAR)
+            if (glifo_cerrar(t->r) != 0) return -1;
     }
-    return ruta_mover(t->r, t->actual);
+    return glifo_mover(t->r, t->actual);
 }
 
 // Descarta el ancho si está presente: es el primer operando cuando sobran
@@ -1166,8 +1166,8 @@ static int t2_ejecuta(T2 *t, const uint8_t *p, const uint8_t *fin) {
                     t->ancho_visto = 1;
                 }
                 t->n = 0;
-                if (t->r->n > 0 && t->r->segmentos[t->r->n - 1].tipo != RUTA_CERRAR)
-                    if (ruta_cerrar(t->r) != 0) return -1;
+                if (t->r->n > 0 && t->r->segmentos[t->r->n - 1].tipo != GLIFO_CERRAR)
+                    if (glifo_cerrar(t->r) != 0) return -1;
                 return 0;
             case 12: {  // escape
                 if (p >= fin) return -1;
@@ -1235,7 +1235,7 @@ static int t2_ejecuta(T2 *t, const uint8_t *p, const uint8_t *fin) {
     return 0;
 }
 
-static int cff_contorno(Fuente *f, int gid, Ruta *r) {
+static int cff_contorno(Fuente *f, int gid, RutaGlifo *r) {
     if (gid < 0 || (uint32_t)gid >= f->cff.ncharstrings) return 0;
     if (!f->cff.charstrings_off) return 0;
     const uint8_t *fin;
@@ -1283,7 +1283,7 @@ static uint8_t *leer_fichero(const char *ruta, size_t *n) {
 
 // Primera candidata de macOS según familia y estilo (0 normal, 1 negrita,
 // 2 cursiva, 3 negrita cursiva). NULL si la familia no la tiene.
-static const char *ruta_mac(int familia, int estilo) {
+static const char *sustituta_mac(int familia, int estilo) {
     static const char *const arial[4] = {
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
@@ -1315,7 +1315,7 @@ static const char *ruta_mac(int familia, int estilo) {
 static void carga_sustituta(Fuente *f) {
     const char *candidatas[8];
     int k = 0;
-    const char *mac = ruta_mac(f->familia, f->estilo);
+    const char *mac = sustituta_mac(f->familia, f->estilo);
     if (mac) candidatas[k++] = mac;
     switch (f->familia) {
         case FAM_HELVETICA:
@@ -1760,7 +1760,7 @@ void fuente_libre(Fuente *f) {
     if (!f) return;
     if (f->sustituta) fuente_libre(f->sustituta);
     free(f->datos_sustituta);
-    for (int k = 0; k < CACHE_TAM; k++) ruta_libre(&f->cache[k].ruta);
+    for (int k = 0; k < CACHE_TAM; k++) glifo_libre(&f->cache[k].ruta);
     free(f);
 }
 
@@ -1789,7 +1789,7 @@ double fuente_interlineado(Fuente *f) {
     return (f && f->upem > 0) ? (double)f->interlineado / f->upem : 0;
 }
 
-static int caja_glifo_estandar(Fuente *f, int unicode, Ruta *r) {
+static int caja_glifo_estandar(Fuente *f, int unicode, RutaGlifo *r) {
     double ancho = fuente_avance(f, unicode);
     if (!(ancho > 0)) ancho = 0.5;
     double y0 = fuente_descendente(f);
@@ -1804,15 +1804,15 @@ static int caja_glifo_estandar(Fuente *f, int unicode, Ruta *r) {
     Punto b = {ancho - margen, y0};
     Punto c = {ancho - margen, y1};
     Punto d = {margen, y1};
-    if (ruta_mover(r, a) != 0 || ruta_linea(r, b) != 0 || ruta_linea(r, c) != 0 ||
-        ruta_linea(r, d) != 0 || ruta_cerrar(r) != 0)
+    if (glifo_mover(r, a) != 0 || glifo_linea(r, b) != 0 || glifo_linea(r, c) != 0 ||
+        glifo_linea(r, d) != 0 || glifo_cerrar(r) != 0)
         return -1;
     return 0;
 }
 
-int fuente_glifo(Fuente *f, int unicode, Ruta *salida, Rect *caja) {
+int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
     if (!f || !salida) return 0;
-    ruta_inicia(salida);
+    glifo_inicia(salida);
     if (caja) *caja = rect_vacio();
     if (f->tipo == TIPO_TTF) {
         int gid = ttf_glifo_por_unicode(f, unicode);
@@ -1822,7 +1822,7 @@ int fuente_glifo(Fuente *f, int unicode, Ruta *salida, Rect *caja) {
         if (f->upem > 0) {
             double e = 1.0 / f->upem;
             for (size_t k = 0; k < salida->n; k++) {
-                RutaSegmento *s = &salida->segmentos[k];
+                GlifoSegmento *s = &salida->segmentos[k];
                 s->destino.x *= e;
                 s->destino.y *= e;
                 s->c1.x *= e;
@@ -1835,16 +1835,16 @@ int fuente_glifo(Fuente *f, int unicode, Ruta *salida, Rect *caja) {
         int dibujado = f->sustituta ? fuente_glifo(f->sustituta, unicode, salida, NULL) : 0;
         if (dibujado < 0) return -1;
         if (dibujado == 0) {
-            ruta_libre(salida);
-            ruta_inicia(salida);
+            glifo_libre(salida);
+            glifo_inicia(salida);
             if (caja_glifo_estandar(f, unicode, salida) != 0) return -1;
         }
     }
-    if (caja) *caja = ruta_caja(salida);
+    if (caja) *caja = glifo_caja(salida);
     return salida->n > 0 ? 1 : 0;
 }
 
-int fuente_glifo_tam(Fuente *f, int unicode, double tam, Ruta *salida, Rect *caja) {
+int fuente_glifo_tam(Fuente *f, int unicode, double tam, RutaGlifo *salida, Rect *caja) {
     if (!f || !salida) return 0;
     if (!(tam > 0)) tam = 1;
     long redondeado = lround(tam * 64.0);
@@ -1857,22 +1857,22 @@ int fuente_glifo_tam(Fuente *f, int unicode, double tam, Ruta *salida, Rect *caj
             return e->ruta.n > 0 ? 1 : 0;
         }
     }
-    Ruta curvas;
+    RutaGlifo curvas;
     int res = fuente_glifo(f, unicode, &curvas, NULL);
-    ruta_inicia(salida);
+    glifo_inicia(salida);
     Rect c = rect_vacio();
     if (res > 0) {
         if (aplanar(&curvas, tam, tam / 500.0, salida) != 0) {
-            ruta_libre(&curvas);
+            glifo_libre(&curvas);
             return -1;
         }
-        c = ruta_caja(salida);
+        c = glifo_caja(salida);
     }
-    ruta_libre(&curvas);
+    glifo_libre(&curvas);
 
     EntradaCache *e = &f->cache[f->siguiente];
     f->siguiente = (f->siguiente + 1) % CACHE_TAM;
-    ruta_libre(&e->ruta);
+    glifo_libre(&e->ruta);
     e->usada = 0;
     if (copia_ruta(salida, &e->ruta) == 0) {
         e->clave = clave;
@@ -1884,26 +1884,26 @@ int fuente_glifo_tam(Fuente *f, int unicode, double tam, Ruta *salida, Rect *caj
 }
 
 double fuente_area_tinta(Fuente *f, int unicode, double tam) {
-    Ruta r;
+    RutaGlifo r;
     int res = fuente_glifo_tam(f, unicode, tam, &r, NULL);
     if (res <= 0) return 0;
     double area = 0, x0 = 0, y0 = 0, xa = 0, ya = 0;
     int abierto = 0;
     for (size_t k = 0; k < r.n; k++) {
-        const RutaSegmento *s = &r.segmentos[k];
+        const GlifoSegmento *s = &r.segmentos[k];
         switch (s->tipo) {
-            case RUTA_MOVER:
+            case GLIFO_MOVER:
                 if (abierto) area += x0 * ya - y0 * xa;
                 x0 = xa = s->destino.x;
                 y0 = ya = s->destino.y;
                 abierto = 1;
                 break;
-            case RUTA_LINEA:
+            case GLIFO_LINEA:
                 if (abierto) area += xa * s->destino.y - ya * s->destino.x;
                 xa = s->destino.x;
                 ya = s->destino.y;
                 break;
-            case RUTA_CERRAR:
+            case GLIFO_CERRAR:
                 if (abierto) {
                     area += xa * y0 - ya * x0;
                     xa = x0;
@@ -1911,13 +1911,13 @@ double fuente_area_tinta(Fuente *f, int unicode, double tam) {
                     abierto = 0;
                 }
                 break;
-            case RUTA_CURVA:
+            case GLIFO_CURVA:
                 // el aplanado no deja curvas
                 break;
         }
     }
     if (abierto) area += xa * y0 - ya * x0;
-    ruta_libre(&r);
+    glifo_libre(&r);
     return fabs(area) / 2;
 }
 

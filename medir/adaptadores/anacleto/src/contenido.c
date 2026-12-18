@@ -652,11 +652,11 @@ static const char *nombre_de(PdfObj *o) {
 }
 
 static double num_de(PdfObj *o, double defecto) {
-    return (o && pdf_tipo(o) == PDF_NUM) ? pdf_num(o) : defecto;
+    return (o && pdf_tipo(o) == PDF_NUM) ? pdf_num(o, defecto) : defecto;
 }
 
 static int bool_de(PdfObj *o, int defecto) {
-    return (o && pdf_tipo(o) == PDF_BOOL) ? pdf_bool(o) : defecto;
+    return (o && pdf_tipo(o) == PDF_BOOL) ? pdf_bool(o, defecto) : defecto;
 }
 
 static Matriz matriz_de(PdfObj *o) {
@@ -665,7 +665,7 @@ static Matriz matriz_de(PdfObj *o) {
         double v[6];
         for (int i = 0; i < 6; i++) {
             PdfObj *x = pdf_array_get(o, i);
-            v[i] = x && pdf_tipo(x) == PDF_NUM ? pdf_num(x) : 0;
+            v[i] = x && pdf_tipo(x) == PDF_NUM ? pdf_num(x, 0) : 0;
         }
         m = (Matriz){v[0], v[1], v[2], v[3], v[4], v[5]};
     }
@@ -678,7 +678,7 @@ static int rect_de(PdfObj *o, Rect *r) {
     for (int i = 0; i < 4; i++) {
         PdfObj *x = pdf_array_get(o, i);
         if (!x || pdf_tipo(x) != PDF_NUM) return 0;
-        v[i] = pdf_num(x);
+        v[i] = pdf_num(x, 0);
     }
     r->x0 = fmin(v[0], v[2]);
     r->x1 = fmax(v[0], v[2]);
@@ -878,7 +878,7 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
         PdfObj *perfil = n > 1 ? resuelve(it, pdf_array_get(cs, 1)) : NULL;
         if (perfil) {
             PdfObj *nn = dget(it, perfil, "N");
-            if (nn && pdf_tipo(nn) == PDF_NUM) nc = (int)pdf_num(nn);
+            if (nn && pdf_tipo(nn) == PDF_NUM) nc = (int)pdf_num(nn, 0);
         }
         e->componentes = nc > 0 ? nc : 1;
         if (nc == 1) e->tipo = ESP_GRIS;
@@ -896,7 +896,7 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
         e->hival = 255;
         if (n > 2) {
             PdfObj *h = resuelve(it, pdf_array_get(cs, 2));
-            if (h && pdf_tipo(h) == PDF_NUM) e->hival = (int)pdf_num(h);
+            if (h && pdf_tipo(h) == PDF_NUM) e->hival = (int)pdf_num(h, 0);
         }
         if (n > 3) {
             PdfObj *p = resuelve(it, pdf_array_get(cs, 3));
@@ -1214,10 +1214,10 @@ static double ancho_simple(Interprete *it, PdfObj *f, unsigned code) {
     PdfObj *first = dget(it, f, "FirstChar");
     PdfObj *widths = dget(it, f, "Widths");
     if (widths && pdf_tipo(widths) == PDF_ARRAY && first && pdf_tipo(first) == PDF_NUM) {
-        int idx = (int)code - (int)pdf_num(first);
+        int idx = (int)code - (int)pdf_num(first, 0);
         if (idx >= 0 && idx < pdf_array_len(widths)) {
             PdfObj *o = resuelve(it, pdf_array_get(widths, idx));
-            if (o && pdf_tipo(o) == PDF_NUM) w = pdf_num(o);
+            if (o && pdf_tipo(o) == PDF_NUM) w = pdf_num(o, 0);
         }
     }
     if (w == 0) w = num_de(dget(it, f, "MissingWidth"), 0);
@@ -1243,22 +1243,22 @@ static double ancho_type0(Interprete *it, PdfObj *f, unsigned code) {
                     i++;
                     continue;
                 }
-                int c1 = (int)pdf_num(a);
+                int c1 = (int)pdf_num(a, 0);
                 PdfObj *b = resuelve(it, pdf_array_get(w, i + 1));
                 if (b && pdf_tipo(b) == PDF_ARRAY) {
                     if ((int)code >= c1) {
                         int idx = (int)code - c1;
                         if (idx < pdf_array_len(b)) {
                             PdfObj *o = resuelve(it, pdf_array_get(b, idx));
-                            if (o && pdf_tipo(o) == PDF_NUM) return pdf_num(o);
+                            if (o && pdf_tipo(o) == PDF_NUM) return pdf_num(o, 0);
                         }
                     }
                     i += 2;
                 } else if (b && pdf_tipo(b) == PDF_NUM && i + 2 < n) {
-                    int c2 = (int)pdf_num(b);
+                    int c2 = (int)pdf_num(b, 0);
                     PdfObj *c = resuelve(it, pdf_array_get(w, i + 2));
                     if ((int)code >= c1 && (int)code <= c2 && c && pdf_tipo(c) == PDF_NUM)
-                        return pdf_num(c);
+                        return pdf_num(c, 0);
                     i += 3;
                 } else {
                     i += 2;
@@ -1379,17 +1379,17 @@ static void aplica_extgstate(Interprete *it, PdfObj *eg) {
     Estado *e = &it->estado;
     PdfObj *o;
     o = dget(it, eg, "CA");
-    if (o && pdf_tipo(o) == PDF_NUM) e->opacidad_t = pdf_num(o);
+    if (o && pdf_tipo(o) == PDF_NUM) e->opacidad_t = pdf_num(o, 0);
     o = dget(it, eg, "ca");
-    if (o && pdf_tipo(o) == PDF_NUM) e->opacidad_r = pdf_num(o);
+    if (o && pdf_tipo(o) == PDF_NUM) e->opacidad_r = pdf_num(o, 0);
     o = dget(it, eg, "LW");
-    if (o && pdf_tipo(o) == PDF_NUM) e->grosor = pdf_num(o);
+    if (o && pdf_tipo(o) == PDF_NUM) e->grosor = pdf_num(o, 0);
     o = dget(it, eg, "LC");
-    if (o && pdf_tipo(o) == PDF_NUM) e->extremo = (int)pdf_num(o);
+    if (o && pdf_tipo(o) == PDF_NUM) e->extremo = (int)pdf_num(o, 0);
     o = dget(it, eg, "LJ");
-    if (o && pdf_tipo(o) == PDF_NUM) e->union_ = (int)pdf_num(o);
+    if (o && pdf_tipo(o) == PDF_NUM) e->union_ = (int)pdf_num(o, 0);
     o = dget(it, eg, "ML");
-    if (o && pdf_tipo(o) == PDF_NUM) e->inglete = pdf_num(o);
+    if (o && pdf_tipo(o) == PDF_NUM) e->inglete = pdf_num(o, 0);
     o = dget(it, eg, "D");
     if (o && pdf_tipo(o) == PDF_ARRAY && pdf_array_len(o) >= 2) {
         PdfObj *arr = pdf_array_get(o, 0);
@@ -1398,10 +1398,10 @@ static void aplica_extgstate(Interprete *it, PdfObj *eg) {
         if (k > 16) k = 16;
         for (int i = 0; i < k; i++) {
             PdfObj *x = pdf_array_get(arr, i);
-            e->guion[i] = x && pdf_tipo(x) == PDF_NUM ? pdf_num(x) : 0;
+            e->guion[i] = x && pdf_tipo(x) == PDF_NUM ? pdf_num(x, 0) : 0;
         }
         e->n_guion = k;
-        e->fase = fase && pdf_tipo(fase) == PDF_NUM ? pdf_num(fase) : 0;
+        e->fase = fase && pdf_tipo(fase) == PDF_NUM ? pdf_num(fase, 0) : 0;
     }
     o = dget(it, eg, "SMask");
     if (o && pdf_tipo(o) == PDF_DICT) {
@@ -1423,7 +1423,7 @@ static void aplica_extgstate(Interprete *it, PdfObj *eg) {
             e->fuente_obj = f;
             e->fuente[0] = 0;
         }
-        if (tam && pdf_tipo(tam) == PDF_NUM) e->tam_fuente = pdf_num(tam);
+        if (tam && pdf_tipo(tam) == PDF_NUM) e->tam_fuente = pdf_num(tam, 0);
     }
     reconciliar_mascara(it);
 }

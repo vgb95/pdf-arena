@@ -1,19 +1,24 @@
-"""Arnés de dibujo de Anacleto: compara sus páginas con las de MuPDF.
+"""Arnés de dibujo de Anacleto: compara sus páginas con las de un lector de referencia.
 
-    python3 medir/test_anacleto.py            # usa las variantes que ya haya en out/
-    python3 medir/test_anacleto.py --generar  # las genera antes con generar.py (en CI)
+    python3 medir/test_anacleto.py                          # usa las variantes que ya haya en out/
+    python3 medir/test_anacleto.py --generar                 # las genera antes con generar.py (en CI)
+    python3 medir/test_anacleto.py --pdfs fractal,babel --lado 600
 
-Cada monstruo se genera en pequeño con --sufijo .peq y se dibuja con lectores/bin/anacleto
-y con lectores/bin/mupdf. Se comparan los PPM: diferencia media por canal, tolerancia propia
-de cada prueba (--tolerancia) y detección de páginas en blanco.
+Cada monstruo se genera en pequeño con --sufijo .peq y se dibuja con los dos lectores de
+--lectores: el primero es la referencia y el segundo el que se compara. Las páginas se
+comparan con comparar_ppm.py, el mismo comparador de las pruebas de CI (se carga por ruta
+porque no es un paquete): diferencia media por canal, tolerancia propia de cada prueba
+(--tolerancia) y detección de páginas en blanco.
 
-Las variantes que falten se generan en out/ si existe out/ o se pasa --generar (en CI se
-pasa --generar porque out/ no existe). Si no, solo se usan las que ya estén.
+Sin --generar no se crea ningún PDF: las variantes que falten se saltan con aviso. Con
+--generar se generan en out/ (en CI se pasa porque out/ no existe). Si faltan binarios,
+también se salta con aviso.
 
-Solo biblioteca estándar. Si faltan los binarios o las variantes, se salta con un aviso.
-Sale con 0 si todo cuadra y con 1 si alguna comparación falla.
+Solo biblioteca estándar. Sale con 0 si todo cuadra (o no hay nada que comparar), con 1 si
+alguna comparación falla y con 2 si los argumentos no son válidos.
 """
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -24,6 +29,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 OUT = RAIZ / 'out'
 BIN = RAIZ / 'lectores' / 'bin'
 GENERAR = RAIZ / 'generar.py'
+COMPARADOR = RAIZ / 'medir' / 'adaptadores' / 'anacleto' / 'pruebas' / 'comparar_ppm.py'
 SUFIJO = '.peq'
 
 # Monstruo: argumentos reducidos de generar.py, páginas que se dibujan y tolerancia de la
@@ -41,41 +47,17 @@ CASOS = {
 }
 
 
-def leer_ppm(ruta):
-    """Lee un PPM binario (P6). Devuelve (ancho, alto, píxeles RGB de 8 bits)."""
-    datos = Path(ruta).read_bytes()
-    campos, pos = [], 0
-    while len(campos) < 4:
-        # Salta blancos y comentarios de la cabecera.
-        while pos < len(datos) and (datos[pos:pos + 1].isspace() or datos[pos:pos + 1] == b'#'):
-            if datos[pos:pos + 1] == b'#':
-                while pos < len(datos) and datos[pos:pos + 1] != b'\n':
-                    pos += 1
-            else:
-                pos += 1
-        inicio = pos
-        while pos < len(datos) and not datos[pos:pos + 1].isspace():
-            pos += 1
-        if inicio == pos:
-            raise ValueError(f'cabecera PPM incompleta en {ruta}')
-        campos.append(datos[inicio:pos])
-    if campos[0] != b'P6':
-        raise ValueError(f'{ruta} no es un PPM binario (P6)')
-    ancho, alto = int(campos[1]), int(campos[2])
-    if int(campos[3]) != 255:
-        raise ValueError(f'{ruta} no tiene 8 bits por muestra')
-    pixeles = datos[pos + 1:pos + 1 + ancho * alto * 3]
-    if len(pixeles) != ancho * alto * 3:
-        raise ValueError(f'{ruta} está truncado')
-    return ancho, alto, pixeles
+def cargar_comparador(ruta=COMPARADOR):
+    """Carga comparar_ppm.py por ruta: no es un paquete y no se duplica su código."""
+    especificacion = importlib.util.spec_from_file_location('comparar_ppm', ruta)
+    if especificacion is None or especificacion.loader is None:
+        raise ImportError(f'no se puede cargar {ruta}')
+    modulo = importlib.util.module_from_spec(especificacion)
+    especificacion.loader.exec_module(modulo)
+    return modulo
 
 
-def comparar(a, b, n):
-    """Diferencia media por canal, por canal, y fracción de píxeles con algún canal muy distinto."""
-    dif = [abs(x - y) for x, y in zip(a, b)]
-    canales = [sum(dif[c::3]) / n for c in range(3)]
-    distintos = sum(1 for i in range(n) if max(dif[3 * i:3 * i + 3]) > 32) / n
-    return sum(canales) / 3, canales, distintos
+comparar_ppm = cargar_comparador()
 
 
 def blanca(pixeles):
@@ -128,40 +110,93 @@ def dibujar(binario, pdf, lado, prefijo, paginas, limite):
     return salida
 
 
-def comparar_pagina(ruta_ref, ruta_mia, tolerancia):
-    """Compara una página. Devuelve (correcto, texto para el resumen)."""
+def resumir(resultado, tolerancia):
+    """Texto del comparador: media, canales, máximo, píxeles distintos y bbox."""
+    texto = (f'{resultado["media"]:.2f} de diferencia media (tolerancia {tolerancia:g}), '
+             f'canales {resultado["medias"][0]:.1f}/{resultado["medias"][1]:.1f}/'
+             f'{resultado["medias"][2]:.1f}, máximo {resultado["maximo"]}, '
+             f'{100 * resultado["fraccion"]:.2f} % de píxeles distintos')
+    if resultado['caja'] is not None:
+        x0, y0, x1, y1 = resultado['caja']
+        texto += f', bbox x {x0}..{x1}, y {y0}..{y1}'
+    return texto
+
+
+def comparar_pagina(ruta_ref, ruta_mia, tolerancia, nombre_ref, nombre_mia):
+    """Compara una página con comparar_ppm. Devuelve (correcto, texto del comparador)."""
     if isinstance(ruta_ref, str):
-        return False, f'la referencia no dibujó: {ruta_ref}'
+        return False, f'{nombre_ref} no dibujó: {ruta_ref}'
     if isinstance(ruta_mia, str):
-        return False, f'Anacleto no dibujó: {ruta_mia}'
+        return False, f'{nombre_mia} no dibujó: {ruta_mia}'
     try:
-        ancho_ref, alto_ref, ref = leer_ppm(ruta_ref)
-        ancho, alto, mio = leer_ppm(ruta_mia)
-    except ValueError as e:
+        ancho_ref, alto_ref, ref = comparar_ppm.leer_ppm(ruta_ref)
+        ancho, alto, mia = comparar_ppm.leer_ppm(ruta_mia)
+    except comparar_ppm.ErrorPPM as e:
         return False, str(e)
     if (ancho_ref, alto_ref) != (ancho, alto):
-        return False, f'tamaños distintos: referencia {ancho_ref}x{alto_ref}, Anacleto {ancho}x{alto}'
-    if blanca(mio) and not blanca(ref):
-        return False, 'Anacleto deja la página en blanco'
-    if blanca(ref) and not blanca(mio):
-        return False, 'la referencia sale en blanco (revisa la variante)'
-    media, canales, distintos = comparar(ref, mio, ancho * alto)
-    texto = (f'{media:.2f} de diferencia media (tolerancia {tolerancia:g}), '
-             f'canales {canales[0]:.1f}/{canales[1]:.1f}/{canales[2]:.1f}, '
-             f'{100 * distintos:.2f} % de píxeles distintos')
-    return media <= tolerancia, texto
+        return False, (f'tamaños distintos: {nombre_ref} {ancho_ref}x{alto_ref}, '
+                       f'{nombre_mia} {ancho}x{alto}')
+    if blanca(mia) and not blanca(ref):
+        return False, f'{nombre_mia} deja la página en blanco'
+    if blanca(ref) and not blanca(mia):
+        return False, f'{nombre_ref} sale en blanco (revisa la variante)'
+    try:
+        resultado = comparar_ppm.comparar(ancho_ref, alto_ref, ref, mia)
+    except ValueError as e:
+        return False, str(e)
+    return resultado['media'] <= tolerancia, resumir(resultado, tolerancia)
+
+
+def lista(texto, permitidos, opcion, ap):
+    """Parte 'a,b' y comprueba que todos los nombres están entre los permitidos."""
+    nombres = [nombre.strip() for nombre in texto.split(',') if nombre.strip()]
+    if not nombres:
+        ap.error(f'--{opcion} no puede estar vacío')
+    desconocidos = [nombre for nombre in nombres if nombre not in permitidos]
+    if desconocidos:
+        ap.error(f'--{opcion}: no conozco {", ".join(desconocidos)}; '
+                 f'usa {", ".join(permitidos)}')
+    return nombres
+
+
+def lista_lectores(texto, ap):
+    """Parte 'a,b': exactamente dos binarios distintos de lectores/bin."""
+    nombres = [nombre.strip() for nombre in texto.split(',') if nombre.strip()]
+    if len(nombres) != 2 or nombres[0] == nombres[1]:
+        ap.error('--lectores necesita dos lectores distintos: a,b')
+    for nombre in nombres:
+        if nombre in ('.', '..') or nombre != Path(nombre).name:
+            ap.error(f'--lectores: nombre de lector no válido: {nombre!r}')
+    return nombres
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description='Compara el dibujo de Anacleto con el de MuPDF en variantes pequeñas de los monstruos.')
+        description='Compara el dibujo de Anacleto con el de un lector de referencia '
+                    'en variantes pequeñas de los monstruos.')
     ap.add_argument('--generar', action='store_true',
-                    help='genera las variantes con generar.py antes de dibujar (en CI se pasa)')
+                    help='genera las variantes con generar.py antes de dibujar (en CI se '
+                         'pasa; sin esto no se crea ningún PDF)')
+    ap.add_argument('--pdfs', default=','.join(CASOS), metavar='A,B',
+                    help='monstruos que se prueban, separados por comas '
+                         f'(por defecto todos: {",".join(CASOS)})')
+    ap.add_argument('--lectores', default='mupdf,anacleto', metavar='A,B',
+                    help='lectores separados por comas (nombres de lectores/bin): el primero '
+                         'es la referencia y el segundo el que se compara '
+                         '(por defecto mupdf,anacleto)')
     ap.add_argument('--lado', type=int, default=300, help='lado mayor en píxeles (por defecto 300)')
     ap.add_argument('--limite', type=float, default=180.0, help='segundos por dibujo (por defecto 180)')
     ap.add_argument('--tolerancia', action='append', default=[], metavar='MONSTRUO=VALOR',
                     help='cambia la tolerancia de un monstruo (repetible; p. ej. ovillo=30)')
     args = ap.parse_args(argv)
+
+    if args.lado <= 0:
+        ap.error(f'--lado debe ser positivo, no {args.lado}')
+    if args.limite <= 0:
+        ap.error(f'--limite debe ser positivo, no {args.limite:g}')
+
+    pdfs = list(dict.fromkeys(lista(args.pdfs, CASOS, 'pdfs', ap)))
+    nombre_ref, nombre_mia = lista_lectores(args.lectores, ap)
 
     tolerancias = {nombre: caso['tolerancia'] for nombre, caso in CASOS.items()}
     for cambio in args.tolerancia:
@@ -174,20 +209,20 @@ def main(argv=None):
         except ValueError:
             ap.error(f'tolerancia no numérica: {cambio!r}')
 
-    anacleto, mupdf = BIN / 'anacleto', BIN / 'mupdf'
-    faltan = [str(binario) for binario in (anacleto, mupdf) if not binario.exists()]
+    binarios = {nombre: BIN / nombre for nombre in (nombre_ref, nombre_mia)}
+    faltan = [str(ruta) for ruta in binarios.values() if not ruta.exists()]
     if faltan:
         print(f'Anacleto: faltan binarios ({", ".join(faltan)}); no hay nada que comparar.')
         print('  Compílalos con: python3 medir/arena.py compilar')
         return 0
 
-    puede_generar = args.generar or OUT.is_dir()
     comparaciones = saltadas = fallos = 0
 
-    for nombre, caso in CASOS.items():
+    for nombre in pdfs:
+        caso = CASOS[nombre]
         pdf = OUT / f'singularidad_{nombre}{SUFIJO}.pdf'
         if not pdf.exists():
-            if not puede_generar:
+            if not args.generar:
                 print(f'{nombre}: saltado (falta {pdf.name}; usa --generar)')
                 saltadas += 1
                 continue
@@ -196,11 +231,15 @@ def main(argv=None):
                 continue
         with tempfile.TemporaryDirectory(prefix=f'anacleto_{nombre}_') as tmp:
             tmp = Path(tmp)
-            referencia = dibujar(mupdf, pdf, args.lado, tmp / 'mupdf', caso['paginas'], args.limite)
-            dibujo = dibujar(anacleto, pdf, args.lado, tmp / 'anacleto', caso['paginas'], args.limite)
+            referencia = dibujar(binarios[nombre_ref], pdf, args.lado,
+                                 tmp / nombre_ref, caso['paginas'], args.limite)
+            dibujo = dibujar(binarios[nombre_mia], pdf, args.lado,
+                             tmp / nombre_mia, caso['paginas'], args.limite)
             for n in caso['paginas']:
                 comparaciones += 1
-                correcto, texto = comparar_pagina(referencia[n], dibujo[n], tolerancias[nombre])
+                correcto, texto = comparar_pagina(referencia[n], dibujo[n],
+                                                  tolerancias[nombre],
+                                                  nombre_ref, nombre_mia)
                 print(f'{nombre} p{n}: {"OK   " if correcto else "FALLO"} {texto}')
                 if not correcto:
                     fallos += 1

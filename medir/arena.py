@@ -101,6 +101,7 @@ LECTORES = {
     'quijote': 'MuPDF más motores propios contra los molinos de viento',
     'sioyek': 'su motor, MuPDF 1.20.0, con sus pasos',
     'churro': 'PHP puro: ni una extensión de dibujo, solo zlib',
+    'anacleto': 'motor propio, desde cero',
 }
 
 
@@ -111,13 +112,14 @@ AUTORES = {
     'quijote': 'DVerdeV',
     'churro': 'williamgds',
     'kret-pdf-engine': 'no0bie',
+    'anacleto': 'vgb95',
 }
 
 def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'quijote', 'sioyek'):
+                  'kret-pdf-engine', 'quijote', 'sioyek', 'anacleto'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -171,6 +173,14 @@ def compilar(_args):
                                      os.path.join(rel, 'libmupdf.a'), '-lz',
                                      os.path.join(rel, 'libmupdf-third.a'), '-lm',
                                      '-o', os.path.join(BIN, 'quijote')]))
+    # Anacleto: motor propio en C11, sin MuPDF ni PDFium; el adaptador de la arena y todos los
+    # módulos de src/ se enlazan juntos.
+    fuentes = sorted(glob.glob(os.path.join(ADAPT, 'anacleto', 'src', '*.c')))
+    trabajos.append(('anacleto', ['cc', '-std=c11', '-O3', '-Wall', '-Wextra', '-pthread',
+                                  '-I', os.path.join(ADAPT, 'anacleto', 'include'),
+                                  '-I', os.path.join(ADAPT, 'anacleto', 'src'),
+                                  os.path.join(ADAPT, 'anacleto', 'anacleto.c'), *fuentes,
+                                  '-lm', '-o', os.path.join(BIN, 'anacleto')]))
     # El MuPDF modificado que va en el repositorio de SumatraPDF (la versión sale del nombre de la carpeta).
     sumatra = primero('sumatrapdf/sumatrapdf-*')
     rel = os.path.join(LECT, 'sumatrapdf', 'motor', 'build/release')
@@ -459,6 +469,9 @@ TEXTO_LECTORES = (
     '[Churro](medir/adaptadores/churro/README.md) está escrito en PHP puro, sin librerías de dibujo (solo el zlib '
     'de PHP): analizador, rasterizador e intérprete propios; se mide con PHP 8.6.0 compilado desde su código fuente, '
     'con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`). '
+    '[Anacleto](medir/adaptadores/anacleto/README.md) está escrito desde cero en C11: analizador, intérprete y '
+    'rasterizador propios, sin MuPDF ni PDFium, con su propio pool de hilos; se compila desde su código fuente con '
+    '`cc` y se mide como los demás adaptadores. '
     'Ghostscript dibuja con suavizado (`-dGraphicsAlphaBits=4`), como en los visores. Xpdf no tiene librería: cada '
     'paso es un proceso nuevo (`pdfinfo` para abrir y `pdftoppm` para cada página), que vuelve a abrir el documento.'
 )

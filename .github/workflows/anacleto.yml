@@ -1,6 +1,7 @@
 # Pruebas de Anacleto: compila los módulos de medir/adaptadores/anacleto, enlaza cada
 # prueba con su módulo y la ejecuta en Linux y macOS. Sin dependencias externas, así que
-# no hay nada que cachear.
+# no hay nada que cachear. En Ubuntu se añaden dos jobs con sanitizadores: ASan+UBSan
+# sobre toda la batería y TSan solo para las pruebas de hilos y de perfil.
 name: Anacleto
 
 on:
@@ -51,6 +52,104 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: registros-${{ matrix.os }}
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Toda la batería con ASan y UBSan. ejecutar.sh acepta CC por entorno pero fija sus
+  # banderas, así que se le pasa un envoltorio de cc que añade los sanitizadores tanto a
+  # la compilación como al enlace, sin duplicar el bucle del script.
+  saneado:
+    name: ASan y UBSan (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Compilar y ejecutar con ASan y UBSan
+        shell: bash
+        timeout-minutes: 30
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -o pipefail
+          mkdir -p registros
+          envoltorio="$RUNNER_TEMP/cc-saneado"
+          cat > "$envoltorio" <<'FIN'
+          #!/bin/sh
+          exec cc -fsanitize=address,undefined -fno-sanitize-recover=all -g "$@"
+          FIN
+          chmod +x "$envoltorio"
+          CC="$envoltorio" sh medir/adaptadores/anacleto/pruebas/ejecutar.sh 2>&1 \
+            | tee registros/asan-ubsan.txt
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-asan-ubsan
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # TSan solo donde hay concurrencia: test_hilos (pool de hilos) y test_perfil
+  # (contadores atómicos). ejecutar.sh ejecuta todas las pruebas, así que aquí el bucle
+  # de compilación va en el propio yml.
+  tsan:
+    name: TSan (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Preparar el entorno de TSan
+        run: |
+          # TSan no soporta la aleatorización de direcciones alta que trae Ubuntu.
+          if [ -e /proc/sys/vm/mmap_rnd_bits ]; then
+            sudo sysctl -w vm.mmap_rnd_bits=28
+          fi
+
+      - name: Compilar y ejecutar test_hilos y test_perfil con TSan
+        shell: bash
+        timeout-minutes: 10
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -u -o pipefail
+          mkdir -p registros
+          fallos=0
+          for modulo in hilos perfil; do
+            echo "== TSan: test_$modulo =="
+            if ! cc -std=c11 -g -O1 -Wall -Wextra -fsanitize=thread \
+                 -I medir/adaptadores/anacleto/include -I medir/adaptadores/anacleto/src \
+                 "medir/adaptadores/anacleto/pruebas/test_$modulo.c" \
+                 "medir/adaptadores/anacleto/src/$modulo.c" \
+                 -o "registros/test_$modulo" -lm -pthread; then
+              echo "FALLO compilando test_$modulo"
+              fallos=$((fallos + 1))
+              continue
+            fi
+            if ! "./registros/test_$modulo" 2>&1 | tee "registros/tsan_$modulo.txt"; then
+              echo "FALLO test_$modulo"
+              fallos=$((fallos + 1))
+            fi
+          done
+          [ "$fallos" -eq 0 ]
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-tsan
           path: registros/
           if-no-files-found: ignore
           retention-days: 7

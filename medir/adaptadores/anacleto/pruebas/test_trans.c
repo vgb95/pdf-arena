@@ -35,6 +35,12 @@ static void comprueba(int condicion, const char *que) {
     anota(condicion != 0, que, 0.0, 0.0);
 }
 
+// Igualdad de enteros con los dos valores a la vista: `comprueba` imprime dos
+// ceros cuando falla y no dice qué valor se salió.
+static void igual_entero(int valor, int esperado, const char *que) {
+    anota(valor == esperado, que, valor, esperado);
+}
+
 // ------------------------------------------------------------------ referencia ingenua
 
 // Las fórmulas de la especificación, escritas aparte y en doble precisión,
@@ -409,6 +415,41 @@ static void prueba_modos_8bits(void) {
 
 // ------------------------------------------------------------------ compuesta aleatoria
 
+// x/255 redondeado: el mismo redondeo que hace trans.c (ya probado
+// exhaustivamente en el modo Normal). Aquí solo sirve para reproducir el
+// escalado de la fuente por la opacidad y la máscara.
+static unsigned div255_ref(unsigned x) {
+    return (x + 128u + ((x + 128u) >> 8)) >> 8;
+}
+
+// Mayor desviación de B al mover Cb (si mueve_fondo) o Cs dentro de su caja de
+// error de ±paso por componente, con el otro color fijo: estima cuánto
+// amplifica el modo un error de cuantización de sus entradas.
+static double amplifica_modo(ModoFusion modo, const double cb[3], const double cs[3],
+                             int mueve_fondo, double paso) {
+    double b0[3], b1[3], peor = 0.0;
+    color_ref(modo, cb, cs, b0);
+    for (int esquina = 0; esquina < 8; esquina++) {
+        double q[3];
+        memcpy(q, mueve_fondo ? cb : cs, sizeof q);
+        for (int c = 0; c < 3; c++) {
+            q[c] += (esquina & (1 << c)) ? paso : -paso;
+            if (q[c] < 0.0) q[c] = 0.0;
+            if (q[c] > 1.0) q[c] = 1.0;
+        }
+        if (mueve_fondo) {
+            color_ref(modo, q, cs, b1);
+        } else {
+            color_ref(modo, cb, q, b1);
+        }
+        for (int c = 0; c < 3; c++) {
+            double diferencia = fabs(b1[c] - b0[c]);
+            if (diferencia > peor) peor = diferencia;
+        }
+    }
+    return peor;
+}
+
 static void prueba_compuesta_aleatoria(void) {
     enum { N = 1024 };
     Lienzo destino, fuente;
@@ -444,50 +485,54 @@ static void prueba_compuesta_aleatoria(void) {
         memcpy(original, fuente.datos, sizeof original);
         trans_mezcla(&destino, &fuente, 0, 0, modo, alfa,
                      con_mascara ? &mascara : NULL);
+        // La fuente se escala a 8 bits antes de componer, con la opacidad ya
+        // redondeada; la referencia parte de esa misma fuente premultiplicada
+        // para juzgar la composición y no el redondeo del escalado (div255 ya
+        // se prueba exhaustivamente en el modo Normal).
+        unsigned k8 = (unsigned)(alfa * 255.f + 0.5f);
         for (int i = 0; i < N; i++) {
             const uint8_t *pd = fondo + (size_t)i * 4;
             const uint8_t *ps = original + (size_t)i * 4;
+            unsigned f = con_mascara ? div255_ref(k8 * gris[i]) : k8;
             float ff[4], fs[4];
-            double k = alfa * (con_mascara ? gris[i] / 255.0 : 1.0);
             for (int c = 0; c < 4; c++) {
                 ff[c] = pd[c] / 255.f;
-                fs[c] = (float)(ps[c] / 255.0 * k);
+                fs[c] = div255_ref(ps[c] * f) / 255.f;
             }
             double esperado[4];
             compone_ref(ff, fs, modo, esperado);
             const uint8_t *pr = destino.datos + (size_t)i * 4;
 
-            // Cerca de una discontinuidad de B (por ejemplo ColorDodge con Cs
-            // casi 1) un paso de 8 bits cambia mucho el resultado: ahí no se
-            // compara, que la precisión de 8 bits es la que es.
+            // La implementación desmultiplica el fondo y la fuente a 8 bits:
+            // hasta 1/255 por componente. B puede amplificar ese error
+            // (SetSat divide por la separación entre canales; ClipColor, por
+            // la distancia al borde), así que se mide cuánto cambia B con ese
+            // paso, pesado por el alfa, y no se compara donde deja de ser
+            // redondeo.
             double ab = pd[3] / 255.0;
-            double cb[3], cs[3], b0[3], b1[3], b2[3];
-            double cb_mas[3], cb_menos[3], cs_mas[3], cs_menos[3];
+            double as = fs[3];
+            double cb[3], cs[3];
             for (int c = 0; c < 3; c++) {
                 cb[c] = ab > 0.0 ? pd[c] / 255.0 / ab : 0.0;
-                cs[c] = ps[3] > 0 ? ps[c] / (double)ps[3] : 0.0;
-                cb_mas[c] = fmin(cb[c] + 1.0 / 255.0, 1.0);
-                cb_menos[c] = fmax(cb[c] - 1.0 / 255.0, 0.0);
-                cs_mas[c] = fmin(cs[c] + 1.0 / 255.0, 1.0);
-                cs_menos[c] = fmax(cs[c] - 1.0 / 255.0, 0.0);
+                cs[c] = as > 0.0 ? fs[c] / as : 0.0;
             }
-            color_ref(modo, cb, cs, b0);
-            color_ref(modo, cb_mas, cs_mas, b1);
-            color_ref(modo, cb_menos, cs_menos, b2);
-            double dispersion = 0.0;
-            for (int c = 0; c < 3; c++) {
-                dispersion = fmax(dispersion, fabs(b1[c] - b0[c]));
-                dispersion = fmax(dispersion, fabs(b2[c] - b0[c]));
-            }
-            if (dispersion > 2.0 / 255.0) continue;
+            double paso = 1.0 / 255.0;
+            double amplifica = amplifica_modo(modo, cb, cs, 1, paso) +
+                               amplifica_modo(modo, cb, cs, 0, paso);
+            if (amplifica * as * ab > paso) continue;
 
             char que[96];
             for (int c = 0; c < 3; c++) {
                 snprintf(que, sizeof que, "compuesta aleatoria (%s, canal %d)",
                          trans_nombre_modo(modo), c);
-                casi_igual(pr[c] / 255.0, esperado[c], 3.0 / 255.0, que);
+                // Lo que queda tras la guarda: 1/255 del error de
+                // desmultiplica, 1/255 de B redondeada a 8 bits (la tabla se
+                // calcula en float), 0,5 de mul255_3 y 0,5 de div255, más
+                // 1/255 de margen: 4/255.
+                casi_igual(pr[c] / 255.0, esperado[c], 4.0 / 255.0, que);
             }
-            snprintf(que, sizeof que, "compuesta aleatoria: alfa (%s)", trans_nombre_modo(modo));
+            snprintf(que, sizeof que, "compuesta aleatoria: alfa (%s)",
+                     trans_nombre_modo(modo));
             casi_igual(pr[3] / 255.0, esperado[3], 2.0 / 255.0, que);
         }
     }
@@ -724,11 +769,11 @@ static void prueba_grupos(void) {
 // ------------------------------------------------------------------ utilidades
 
 static void prueba_utilidades(void) {
-    comprueba(trans_luminancia(0, 0, 0) == 0, "luminancia: negro");
-    comprueba(trans_luminancia(255, 255, 255) == 255, "luminancia: blanco");
-    comprueba(trans_luminancia(255, 0, 0) == 77, "luminancia: rojo");
-    comprueba(trans_luminancia(0, 255, 0) == 150, "luminancia: verde");
-    comprueba(trans_luminancia(0, 0, 255) == 28, "luminancia: azul");
+    igual_entero(trans_luminancia(0, 0, 0), 0, "luminancia: negro");
+    igual_entero(trans_luminancia(255, 255, 255), 255, "luminancia: blanco");
+    igual_entero(trans_luminancia(255, 0, 0), 77, "luminancia: rojo");
+    igual_entero(trans_luminancia(0, 255, 0), 150, "luminancia: verde");
+    igual_entero(trans_luminancia(0, 0, 255), 28, "luminancia: azul");
 
     comprueba(trans_modo_por_nombre("Multiply") == TRANS_MULTIPLICAR, "nombre: Multiply");
     comprueba(trans_modo_por_nombre("Compatible") == TRANS_NORMAL, "nombre: Compatible");

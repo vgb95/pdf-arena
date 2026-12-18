@@ -21,35 +21,35 @@
 // Tipo de segmento de una ruta de glifo. Las curvas se guardan siempre como
 // cúbicas: las cuadráticas de TrueType se convierten de forma exacta.
 typedef enum {
-    RUTA_MOVER,
-    RUTA_LINEA,
-    RUTA_CURVA,
-    RUTA_CERRAR,
-} RutaTipo;
+    GLIFO_MOVER,
+    GLIFO_LINEA,
+    GLIFO_CURVA,
+    GLIFO_CERRAR,
+} GlifoTipo;
 
 typedef struct {
-    RutaTipo tipo;
+    GlifoTipo tipo;
     Punto destino;  // punto final del segmento
-    Punto c1, c2;   // puntos de control de RUTA_CURVA
-} RutaSegmento;
+    Punto c1, c2;   // puntos de control de GLIFO_CURVA
+} GlifoSegmento;
 
 typedef struct {
-    RutaSegmento *segmentos;
+    GlifoSegmento *segmentos;
     size_t n, cap;
-} Ruta;
+} RutaGlifo;
 
 // Las funciones de salida inicializan la ruta: el llamante debe liberarla con
-// ruta_libre y no reutilizarla sin liberarla antes.
-void ruta_inicia(Ruta *r);
-void ruta_libre(Ruta *r);
-int ruta_mover(Ruta *r, Punto p);
-int ruta_linea(Ruta *r, Punto p);
-int ruta_curva(Ruta *r, Punto c1, Punto c2, Punto p);
-int ruta_cerrar(Ruta *r);
+// glifo_libre y no reutilizarla sin liberarla antes.
+void glifo_inicia(RutaGlifo *r);
+void glifo_libre(RutaGlifo *r);
+int glifo_mover(RutaGlifo *r, Punto p);
+int glifo_linea(RutaGlifo *r, Punto p);
+int glifo_curva(RutaGlifo *r, Punto c1, Punto c2, Punto p);
+int glifo_cerrar(RutaGlifo *r);
 
 // Caja que encierra el trazo (extremos exactos de las curvas). Vacía si no hay
 // segmentos.
-Rect ruta_caja(const Ruta *r);
+Rect glifo_caja(const RutaGlifo *r);
 
 // ------------------------------------------------------------------ fuentes
 
@@ -77,12 +77,12 @@ double fuente_avance(Fuente *f, int unicode);
 // Contorno del glifo en coordenadas de glifo normalizadas: 1.0 = em, y hacia
 // arriba. Devuelve 1 si hay contorno, 0 si el glifo no existe o no tiene trazo
 // (un espacio) y -1 si falta memoria. `caja` puede ser NULL.
-int fuente_glifo(Fuente *f, int unicode, Ruta *salida, Rect *caja);
+int fuente_glifo(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja);
 
 // Igual, pero escalado a `tam` puntos y con las curvas aplanadas con una
 // tolerancia de tam/500. El resultado se guarda en la caché de la fuente, por
 // (código, tamaño redondeado a 1/64 de punto).
-int fuente_glifo_tam(Fuente *f, int unicode, double tam, Ruta *salida, Rect *caja);
+int fuente_glifo_tam(Fuente *f, int unicode, double tam, RutaGlifo *salida, Rect *caja);
 
 // Área de tinta aproximada del glifo a tamaño `tam` (puntos²). Para un glifo
 // menor que un píxel sirve de cobertura: área / (tam² · ancho · alto de la caja).

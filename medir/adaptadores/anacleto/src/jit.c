@@ -961,8 +961,8 @@ static void invertir(double *p, int64_t n) {
 static int64_t ay_roll(double *pila, int64_t m) {
     if (m < 2) return -1;
     int64_t n, j;
-    if (!valor_entero(pila[m - 1], &n) || n < 0 || n > m - 2) return -1;
-    if (!valor_entero(pila[m - 2], &j)) return -1;
+    // PostScript dice `n j roll` y j se apila al final: arriba está j y debajo n.
+    if (!valor_entero(pila[m - 1], &j) || !valor_entero(pila[m - 2], &n) || n < 0 || n > m - 2) return -1;
     if (n > 0) {
         j %= n;
         if (j < 0) j += n;

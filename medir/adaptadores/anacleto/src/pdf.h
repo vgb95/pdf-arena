@@ -96,9 +96,9 @@ int pdf_tipo(const PdfObj *o);
 double pdf_num(const PdfObj *o, double por_defecto);
 int pdf_bool(const PdfObj *o, int por_defecto);
 
-// Nombre como bytes (sin la barra inicial) y su longitud; terminado en cero.
-// NULL si no es un nombre.
-const char *pdf_nombre(const PdfObj *o, size_t *n);
+// Nombre como bytes (sin la barra inicial); terminado en cero. NULL si no es
+// un nombre.
+const char *pdf_nombre(const PdfObj *o);
 
 // Cadena como bytes y su longitud. NULL si no es una cadena.
 const uint8_t *pdf_cadena(const PdfObj *o, size_t *n);
@@ -106,14 +106,14 @@ const uint8_t *pdf_cadena(const PdfObj *o, size_t *n);
 int pdf_array_len(const PdfObj *o);
 
 // Elemento i del array (sigue referencias). NULL fuera de rango.
-const PdfObj *pdf_array_get(const PdfDoc *d, const PdfObj *o, int i);
+const PdfObj *pdf_array_get(const PdfObj *o, int i);
 
 // Valor de `clave` en el diccionario (o en el diccionario de un flujo),
 // siguiendo referencias. NULL si no está.
-const PdfObj *pdf_dict_get(const PdfDoc *d, const PdfObj *o, const char *clave);
+const PdfObj *pdf_dict_get(const PdfObj *o, const char *clave);
 
 // Datos de un flujo ya decodificados. DCTDecode y JPXDecode se devuelven en
 // bruto (decide quien dibuja). Lo libera quien llama con free().
-uint8_t *pdf_stream(const PdfDoc *d, const PdfObj *o, size_t *n);
+uint8_t *pdf_stream(const PdfObj *o, size_t *n);
 
 #endif  // ANACLETO_PDF_H

@@ -11,7 +11,7 @@ set -u
 
 raiz=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cc=${CC:-cc}
-banderas="-std=c11 -O2 -g -Wall -Wextra"
+banderas="-std=c11 -O2 -g -Wall -Wextra -DANACLETO_PRUEBAS"
 
 trabajo=$(mktemp -d "${TMPDIR:-/tmp}/anacleto_pruebas.XXXXXX") || exit 1
 trap 'rm -rf "$trabajo"' EXIT INT TERM

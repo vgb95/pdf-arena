@@ -1,0 +1,935 @@
+// Pruebas de raster.c: lienzos U8 y F32, rellenos con las dos reglas, trazos
+// con uniones y extremos, guiones con fase, recorte acumulado y en pila,
+// matrices de escala y giro, opacidad, color y bandas de filas.
+//
+// Sin frameworks: main devuelve 0 si todo pasa. Los valores que se pueden
+// calcular a mano (rectángulos, recortes, transformaciones enteras) se piden
+// exactos; donde decide el suavizado se comprueban propiedades: área cubierta,
+// simetría y suma de alfa.
+#include "raster.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fallos;
+static int comprobaciones;
+
+static void comprueba(int condicion, const char *que) {
+    comprobaciones++;
+    if (!condicion) {
+        fallos++;
+        printf("FALLO: %s\n", que);
+    }
+}
+
+// Píxel de un lienzo U8 (RGBA premultiplicado, 4 bytes).
+static const uint8_t *pixel(const Lienzo *l, int x, int y) {
+    return lienzo_datos_const(l) + (size_t)y * (size_t)lienzo_paso(l) + (size_t)x * 4;
+}
+
+// Píxel de un lienzo F32 (4 floats).
+static const float *pixel_float(const Lienzo *l, int x, int y) {
+    return (const float *)lienzo_datos_const(l) + (size_t)y * (size_t)(lienzo_paso(l) / 4) +
+           (size_t)x * 4;
+}
+
+static void espera_alfa(const Lienzo *l, int x, int y, int esperado, int tolerancia,
+                       const char *que) {
+    int v = pixel(l, x, y)[3];
+    comprobaciones++;
+    if (abs(v - esperado) > tolerancia) {
+        fallos++;
+        printf("FALLO: %s: alfa(%d,%d) = %d, esperado %d ±%d\n", que, x, y, v, esperado,
+               tolerancia);
+    }
+}
+
+static void espera_pixel(const Lienzo *l, int x, int y, int rr, int gg, int bb, int aa,
+                        int tolerancia, const char *que) {
+    const uint8_t *q = pixel(l, x, y);
+    comprobaciones++;
+    if (abs(q[0] - rr) > tolerancia || abs(q[1] - gg) > tolerancia ||
+        abs(q[2] - bb) > tolerancia || abs(q[3] - aa) > tolerancia) {
+        fallos++;
+        printf("FALLO: %s: (%d,%d) = %d,%d,%d,%d; esperado %d,%d,%d,%d ±%d\n", que, x, y, q[0],
+               q[1], q[2], q[3], rr, gg, bb, aa, tolerancia);
+    }
+}
+
+static void espera_float(float valor, float esperado, float tolerancia, const char *que) {
+    comprobaciones++;
+    if (fabsf(valor - esperado) > tolerancia) {
+        fallos++;
+        printf("FALLO: %s: %g, esperado %g ±%g\n", que, (double)valor, (double)esperado,
+               (double)tolerancia);
+    }
+}
+
+static long suma_alfa(const Lienzo *l) {
+    long suma = 0;
+    for (int y = 0; y < lienzo_alto(l); y++)
+        for (int x = 0; x < lienzo_ancho(l); x++) suma += pixel(l, x, y)[3];
+    return suma;
+}
+
+// Dos lienzos con las mismas dimensiones, paso y contenido byte a byte.
+static int lienzos_iguales(const Lienzo *a, const Lienzo *b) {
+    if (lienzo_ancho(a) != lienzo_ancho(b) || lienzo_alto(a) != lienzo_alto(b) ||
+        lienzo_formato(a) != lienzo_formato(b) || lienzo_paso(a) != lienzo_paso(b))
+        return 0;
+    size_t bytes = (size_t)lienzo_paso(a) * (size_t)lienzo_alto(a);
+    return memcmp(lienzo_datos_const(a), lienzo_datos_const(b), bytes) == 0;
+}
+
+// ------------------------------------------------------------------ escenas
+
+typedef struct {
+    Lienzo *l;
+    Pintor *p;
+    Ruta *r;
+} Escena;
+
+static Escena escena_u8(int ancho, int alto) {
+    Escena e;
+    e.l = lienzo_nuevo(ancho, alto);
+    e.p = pintor_nuevo(e.l);
+    e.r = ruta_nueva();
+    return e;
+}
+
+static Escena escena_f32(int ancho, int alto) {
+    Escena e;
+    e.l = lienzo_nuevo_float(ancho, alto);
+    e.p = pintor_nuevo(e.l);
+    e.r = ruta_nueva();
+    return e;
+}
+
+static void escena_libre(Escena e) {
+    ruta_libre(e.r);
+    pintor_libre(e.p);
+    lienzo_libre(e.l);
+}
+
+// ------------------------------------------------------------------ rutas
+
+// Triángulo rectángulo (0,0)-(4,0)-(0,4): la hipotenusa corta cada fila
+// dejando medio píxel en la columna de la diagonal.
+static void ruta_triangulo(Ruta *r) {
+    ruta_mover(r, 0, 0);
+    ruta_linea(r, 4, 0);
+    ruta_linea(r, 0, 4);
+    ruta_cerrar(r);
+}
+
+// Círculo con las cuatro curvas Bézier cúbicas habituales (k = 0.5522847...).
+static void ruta_circulo(Ruta *r, double cx, double cy, double radio) {
+    const double k = 0.5522847498307936 * radio;
+    ruta_mover(r, cx + radio, cy);
+    ruta_curva(r, cx + radio, cy + k, cx + k, cy + radio, cx, cy + radio);
+    ruta_curva(r, cx - k, cy + radio, cx - radio, cy + k, cx - radio, cy);
+    ruta_curva(r, cx - radio, cy - k, cx - k, cy - radio, cx, cy - radio);
+    ruta_curva(r, cx + k, cy - radio, cx + radio, cy - k, cx + radio, cy);
+    ruta_cerrar(r);
+}
+
+// ------------------------------------------------------------------ nulos
+
+static void prueba_nulos(void) {
+    comprueba(lienzo_nuevo(0, 4) == NULL, "lienzo: ancho 0 no crea nada");
+    comprueba(lienzo_nuevo(4, 0) == NULL, "lienzo: alto 0 no crea nada");
+    comprueba(pintor_nuevo(NULL) == NULL, "pintor: sin lienzo no se crea");
+    Ruta *r = ruta_nueva();
+    comprueba(r != NULL, "ruta: se crea vacía");
+    ruta_libre(r);
+    ruta_libre(NULL);
+    lienzo_libre(NULL);
+
+    Lienzo *l = lienzo_nuevo(1, 1);
+    Pintor *p = pintor_nuevo(l);
+    pintor_trazar(p, NULL);
+    pintor_rellenar(p, NULL, REGLA_NO_NULA);
+    espera_alfa(l, 0, 0, 0, 0, "nulos: dibujar sin ruta no toca el lienzo");
+    pintor_libre(p);
+    lienzo_libre(l);
+}
+
+// ------------------------------------------------------------------ relleno
+
+// Rectángulo entero: el atajo de rectángulos alineados cubre justo sus píxeles.
+static void prueba_rect_exacto(void) {
+    Escena e = escena_u8(16, 16);
+    comprueba(lienzo_ancho(e.l) == 16 && lienzo_alto(e.l) == 16 && lienzo_paso(e.l) == 64,
+              "rect: dimensiones y paso por defecto");
+    comprueba(lienzo_formato(e.l) == LIENZO_U8, "rect: formato U8");
+    comprueba(lienzo_datos(e.l) == lienzo_datos_const(e.l), "rect: los dos accesos coinciden");
+    ruta_rect(e.r, 2, 3, 5, 4);
+    Rect caja = ruta_caja(e.r);
+    comprueba(caja.x0 == 2 && caja.y0 == 3 && caja.x1 == 7 && caja.y1 == 7,
+              "rect: la caja de la ruta es 2,3-7,7");
+    comprueba(!ruta_rota(e.r), "rect: la ruta no está rota");
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 2, 3, 255, 0, "rect: esquina superior izquierda");
+    espera_alfa(e.l, 6, 6, 255, 0, "rect: esquina inferior derecha");
+    espera_alfa(e.l, 1, 3, 0, 0, "rect: columna anterior");
+    espera_alfa(e.l, 7, 3, 0, 0, "rect: columna siguiente");
+    espera_alfa(e.l, 2, 2, 0, 0, "rect: fila anterior");
+    espera_alfa(e.l, 2, 7, 0, 0, "rect: fila siguiente");
+    comprueba(suma_alfa(e.l) == 20 * 255, "rect: 5x4 píxeles a 255");
+    escena_libre(e);
+}
+
+// Borde parcial: x de 2.5 a 7.5 deja medio píxel en las columnas 2 y 7.
+static void prueba_rect_parcial(void) {
+    Escena e = escena_u8(16, 16);
+    ruta_rect(e.r, 2.5, 3, 5, 4);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 2, 3, 128, 0, "parcial: borde izquierdo a media cobertura");
+    espera_alfa(e.l, 3, 3, 255, 0, "parcial: interior pleno");
+    espera_alfa(e.l, 6, 6, 255, 0, "parcial: interior abajo a la derecha");
+    espera_alfa(e.l, 7, 3, 128, 0, "parcial: borde derecho a media cobertura");
+    espera_alfa(e.l, 8, 3, 0, 0, "parcial: fuera por la derecha");
+    // 4 filas de 128 + 4*255 + 128 = 5104; el área real es 20 píxeles.
+    long suma = suma_alfa(e.l);
+    comprueba(suma >= 20 * 255 - 8 && suma <= 20 * 255 + 8,
+              "parcial: la suma de alfa da el área");
+    escena_libre(e);
+}
+
+static void prueba_recorte(void) {
+    Escena e = escena_u8(16, 16);
+    ruta_rect(e.r, 0, 0, 16, 16);
+    pintor_clip_rect(e.p, (Rect){4, 4, 12, 12});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 3, 4, 0, 0, "recorte: fuera por la izquierda");
+    espera_alfa(e.l, 4, 4, 255, 0, "recorte: esquina interior");
+    espera_alfa(e.l, 11, 11, 255, 0, "recorte: esquina opuesta");
+    espera_alfa(e.l, 12, 11, 0, 0, "recorte: fuera por la derecha");
+    espera_alfa(e.l, 4, 12, 0, 0, "recorte: fuera por abajo");
+    comprueba(suma_alfa(e.l) == 64 * 255, "recorte: quedan 8x8 píxeles");
+
+    // Acumulado: la segunda zona se interseca con la primera.
+    lienzo_borrar(e.l);
+    pintor_clip_rect(e.p, (Rect){8, 8, 16, 16});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 16 * 255, "recorte acumulado: intersección 4x4");
+    espera_alfa(e.l, 7, 8, 0, 0, "recorte acumulado: fuera por la izquierda");
+    espera_alfa(e.l, 8, 8, 255, 0, "recorte acumulado: dentro");
+    espera_alfa(e.l, 11, 11, 255, 0, "recorte acumulado: dentro abajo");
+    espera_alfa(e.l, 12, 12, 0, 0, "recorte acumulado: fuera por abajo");
+
+    // Reinicio: se vuelve a dibujar todo el lienzo.
+    lienzo_borrar(e.l);
+    pintor_clip_reiniciar(e.p);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 256 * 255, "recorte reiniciado: se dibuja todo");
+
+    // Una zona fuera del lienzo no dibuja nada.
+    lienzo_borrar(e.l);
+    pintor_clip_rect(e.p, (Rect){20, 20, 30, 30});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 0, "recorte: una zona fuera del lienzo no dibuja nada");
+    escena_libre(e);
+}
+
+static void prueba_pila_recorte(void) {
+    Escena e = escena_u8(16, 16);
+    ruta_rect(e.r, 0, 0, 16, 16);
+    pintor_clip_rect(e.p, (Rect){2, 2, 14, 14});
+    pintor_clip_guardar(e.p);
+    pintor_clip_rect(e.p, (Rect){6, 6, 10, 10});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 16 * 255, "pila: manda el recorte más reciente");
+
+    pintor_clip_restaurar(e.p);
+    lienzo_borrar(e.l);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 144 * 255, "pila: al restaurar vuelve el recorte anterior");
+
+    // Restaurar de más no cambia nada.
+    pintor_clip_restaurar(e.p);
+    lienzo_borrar(e.l);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 144 * 255, "pila: restaurar de más no cambia el recorte");
+    escena_libre(e);
+}
+
+static void prueba_mascara_recorte(void) {
+    Escena e = escena_u8(4, 2);
+    ruta_rect(e.r, 0, 0, 4, 2);
+    static const uint8_t mascara[8] = {255, 128, 0, 64, 0, 255, 64, 128};
+    pintor_clip_mascara(e.p, mascara, 4);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 0, 0, 255, 0, "máscara: 255 deja pasar todo");
+    espera_alfa(e.l, 1, 0, 128, 0, "máscara: 128 deja medio");
+    espera_alfa(e.l, 2, 0, 0, 0, "máscara: 0 tapa");
+    espera_alfa(e.l, 3, 0, 64, 0, "máscara: 64 deja un cuarto");
+    espera_alfa(e.l, 0, 1, 0, 0, "máscara: segunda fila, 0");
+    espera_alfa(e.l, 1, 1, 255, 0, "máscara: segunda fila, 255");
+    espera_alfa(e.l, 2, 1, 64, 0, "máscara: segunda fila, 64");
+
+    pintor_clip_mascara(e.p, NULL, 0);
+    lienzo_borrar(e.l);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 8 * 255, "máscara: al quitarla se dibuja todo");
+    escena_libre(e);
+}
+
+// Triángulo: los píxeles plenos valen 255 y los de la diagonal media cobertura.
+static void prueba_triangulo(void) {
+    Lienzo *a = lienzo_nuevo(8, 8);
+    Lienzo *b = lienzo_nuevo(8, 8);
+    Pintor *pa = pintor_nuevo(a);
+    Pintor *pb = pintor_nuevo(b);
+    Ruta *r = ruta_nueva();
+    ruta_triangulo(r);
+    pintor_rellenar(pa, r, REGLA_NO_NULA);
+    pintor_rellenar(pb, r, REGLA_PAR_IMPAR);
+
+    // Calculado a mano: fila 0 llena 0..2 y medio píxel en 3; fila 1, 0..1 y
+    // medio en 2; fila 2, 0 y medio en 1; fila 3, medio en 0.
+    espera_alfa(a, 0, 0, 255, 0, "triángulo: fila 0 plena");
+    espera_alfa(a, 1, 0, 255, 0, "triángulo: fila 0, columna 1");
+    espera_alfa(a, 2, 0, 255, 0, "triángulo: fila 0, columna 2");
+    espera_alfa(a, 3, 0, 128, 1, "triángulo: borde diagonal en (3,0)");
+    espera_alfa(a, 4, 0, 0, 0, "triángulo: fuera de la fila 0");
+    espera_alfa(a, 1, 1, 255, 0, "triángulo: fila 1, columna 1");
+    espera_alfa(a, 2, 1, 128, 1, "triángulo: borde diagonal en (2,1)");
+    espera_alfa(a, 3, 1, 0, 0, "triángulo: fuera de la fila 1");
+    espera_alfa(a, 1, 2, 128, 1, "triángulo: borde diagonal en (1,2)");
+    espera_alfa(a, 0, 3, 128, 1, "triángulo: borde diagonal en (0,3)");
+    espera_alfa(a, 1, 3, 0, 0, "triángulo: fuera de la fila 3");
+    espera_alfa(a, 4, 4, 0, 0, "triángulo: fuera del todo");
+
+    long suma = suma_alfa(a);
+    comprueba(suma >= 8 * 255 - 8 && suma <= 8 * 255 + 8,
+              "triángulo: la suma de alfa da los 8 píxeles del área");
+    comprueba(lienzos_iguales(a, b),
+              "triángulo: con un solo devanado, no nula y par-impar coinciden");
+    ruta_libre(r);
+    pintor_libre(pa);
+    pintor_libre(pb);
+    lienzo_libre(a);
+    lienzo_libre(b);
+}
+
+// Dos rectángulos anidados en el mismo sentido: no nula rellena el interior,
+// par-impar lo deja como agujero.
+static void prueba_reglas_anidadas(void) {
+    Lienzo *a = lienzo_nuevo(16, 16);
+    Lienzo *b = lienzo_nuevo(16, 16);
+    Pintor *pa = pintor_nuevo(a);
+    Pintor *pb = pintor_nuevo(b);
+    Ruta *r = ruta_nueva();
+    ruta_rect(r, 2, 2, 8, 8);
+    ruta_rect(r, 4, 4, 4, 4);
+    pintor_rellenar(pa, r, REGLA_NO_NULA);
+    pintor_rellenar(pb, r, REGLA_PAR_IMPAR);
+    espera_alfa(a, 5, 5, 255, 0, "no nula: el interior también se rellena");
+    espera_alfa(b, 5, 5, 0, 0, "par-impar: el interior es un agujero");
+    espera_alfa(a, 3, 3, 255, 0, "no nula: el borde exterior se rellena");
+    espera_alfa(b, 3, 3, 255, 0, "par-impar: el borde exterior se rellena");
+    espera_alfa(a, 1, 1, 0, 0, "no nula: fuera no hay nada");
+    espera_alfa(b, 1, 1, 0, 0, "par-impar: fuera no hay nada");
+    comprueba(suma_alfa(a) == 64 * 255, "no nula: los 8x8 píxeles del cuadrado");
+    comprueba(suma_alfa(b) == 48 * 255, "par-impar: el anillo de 8x8 menos 4x4");
+    ruta_libre(r);
+    pintor_libre(pa);
+    pintor_libre(pb);
+    lienzo_libre(a);
+    lienzo_libre(b);
+}
+
+// Círculo por curvas: no hay valores exactos, pero sí simetría y área.
+static void prueba_circulo(void) {
+    Escena e = escena_u8(20, 20);
+    ruta_circulo(e.r, 10, 10, 6);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 10, 10, 255, 0, "círculo: el centro está lleno");
+    espera_alfa(e.l, 2, 10, 0, 0, "círculo: fuera por la izquierda");
+    espera_alfa(e.l, 17, 10, 0, 0, "círculo: fuera por la derecha");
+    espera_alfa(e.l, 10, 2, 0, 0, "círculo: fuera por arriba");
+    espera_alfa(e.l, 10, 17, 0, 0, "círculo: fuera por abajo");
+
+    int simetrico = 1;
+    for (int y = 0; y < 20; y++)
+        for (int x = 0; x < 20; x++) {
+            if (abs(pixel(e.l, x, y)[3] - pixel(e.l, 19 - x, y)[3]) > 1) simetrico = 0;
+            if (abs(pixel(e.l, x, y)[3] - pixel(e.l, x, 19 - y)[3]) > 1) simetrico = 0;
+        }
+    comprueba(simetrico, "círculo: simétrico respecto del centro");
+
+    const double pi = 3.14159265358979323846;
+    long ideal = (long)(pi * 36 * 255);  // 28840
+    long suma = suma_alfa(e.l);
+    comprueba(labs(suma - ideal) <= 260, "círculo: el área cubierta es pi*r^2");
+    escena_libre(e);
+}
+
+// ------------------------------------------------------------------ trazo
+
+// Codo de dos segmentos (10,10)-(30,10)-(30,30) con grosor 8.
+static Lienzo *codo(TipoUnion union_, double limite) {
+    Lienzo *l = lienzo_nuevo(48, 48);
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    pintor_grosor(p, 8);
+    pintor_union(p, union_);
+    pintor_limite_miter(p, limite);
+    ruta_mover(r, 10, 10);
+    ruta_linea(r, 30, 10);
+    ruta_linea(r, 30, 30);
+    pintor_trazar(p, r);
+    ruta_libre(r);
+    pintor_libre(p);
+    return l;
+}
+
+static void prueba_uniones(void) {
+    Lienzo *miter = codo(UNION_MITER, 10);
+    Lienzo *redonda = codo(UNION_REDONDA, 10);
+    Lienzo *bisel = codo(UNION_BISEL, 10);
+    Lienzo *limitado = codo(UNION_MITER, 1);
+
+    // El segmento horizontal es un rectángulo exacto en los tres.
+    espera_alfa(miter, 20, 10, 255, 0, "miter: el segmento se pinta entero");
+    espera_alfa(miter, 20, 5, 0, 0, "miter: nada por encima del segmento");
+    espera_alfa(miter, 20, 13, 255, 0, "miter: última fila del segmento");
+    espera_alfa(miter, 20, 14, 0, 0, "miter: nada por debajo del segmento");
+
+    // La esquina exterior (33,6): solo llega el inglete.
+    espera_alfa(miter, 33, 6, 255, 0, "miter: llega a la esquina del inglete");
+    espera_alfa(redonda, 33, 6, 0, 0, "redonda: el arco no llega a la esquina");
+    espera_alfa(bisel, 33, 6, 0, 0, "bisel: el corte no llega a la esquina");
+    espera_alfa(limitado, 33, 6, 0, 0, "miter con límite 1 se convierte en bisel");
+
+    // El centro de la esquina (31,7): inglete y redonda sí, bisel a medias.
+    espera_alfa(miter, 31, 7, 255, 0, "miter: rellena el centro de la esquina");
+    espera_alfa(redonda, 31, 7, 255, 0, "redonda: rellena el centro de la esquina");
+    espera_alfa(bisel, 31, 7, 128, 1, "bisel: deja medio píxel en la diagonal");
+
+    // (32,7): el arco redondo llega y el bisel no.
+    espera_alfa(redonda, 32, 7, 255, 0, "redonda: cubre (32,7)");
+    espera_alfa(bisel, 32, 7, 0, 0, "bisel: no cubre (32,7)");
+
+    lienzo_libre(miter);
+    lienzo_libre(redonda);
+    lienzo_libre(bisel);
+    lienzo_libre(limitado);
+}
+
+// Segmento horizontal (10,10)-(30,10) de grosor 8 con un extremo dado.
+static Lienzo *segmento(TipoExtremo extremo) {
+    Lienzo *l = lienzo_nuevo(48, 32);
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    pintor_grosor(p, 8);
+    pintor_extremo(p, extremo);
+    ruta_mover(r, 10, 10);
+    ruta_linea(r, 30, 10);
+    pintor_trazar(p, r);
+    ruta_libre(r);
+    pintor_libre(p);
+    return l;
+}
+
+static void prueba_extremos(void) {
+    Lienzo *recto = segmento(EXTREMO_RECTO);
+    Lienzo *cuadrado = segmento(EXTREMO_CUADRADO);
+    Lienzo *redondo = segmento(EXTREMO_REDONDO);
+
+    espera_alfa(recto, 29, 10, 255, 0, "recto: el segmento llega al final");
+    espera_alfa(recto, 8, 10, 0, 0, "recto: no sobresale por delante");
+    espera_alfa(recto, 30, 10, 0, 0, "recto: acaba justo en el extremo");
+    espera_alfa(recto, 31, 10, 0, 0, "recto: el otro extremo tampoco sobresale");
+
+    espera_alfa(cuadrado, 8, 10, 255, 0, "cuadrado: sobresale medio grosor");
+    espera_alfa(cuadrado, 6, 13, 255, 0, "cuadrado: esquina viva");
+    espera_alfa(cuadrado, 5, 10, 0, 0, "cuadrado: no pasa de medio grosor");
+    espera_alfa(cuadrado, 31, 10, 255, 0, "cuadrado: el otro extremo también");
+
+    espera_alfa(redondo, 8, 10, 255, 0, "redondo: cubre el centro del casquete");
+    espera_alfa(redondo, 6, 13, 0, 0, "redondo: la esquina del cuadrado queda fuera");
+    espera_alfa(redondo, 31, 10, 255, 0, "redondo: el otro extremo también");
+
+    lienzo_libre(recto);
+    lienzo_libre(cuadrado);
+    lienzo_libre(redondo);
+}
+
+// Subcamino de longitud cero: el extremo decide si se dibuja un disco, un
+// cuadrado o nada.
+static void prueba_extremo_punto(void) {
+    Escena e = escena_u8(32, 32);
+    pintor_grosor(e.p, 8);
+    ruta_mover(e.r, 16, 16);
+    pintor_extremo(e.p, EXTREMO_RECTO);
+    pintor_trazar(e.p, e.r);
+    comprueba(suma_alfa(e.l) == 0, "punto: el extremo recto no dibuja nada");
+    pintor_extremo(e.p, EXTREMO_REDONDO);
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 16, 16, 255, 0, "punto: el extremo redondo dibuja un disco");
+    espera_alfa(e.l, 12, 12, 0, 0, "punto: la esquina del disco queda fuera");
+    lienzo_borrar(e.l);
+    pintor_extremo(e.p, EXTREMO_CUADRADO);
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 16, 16, 255, 0, "punto: el extremo cuadrado dibuja un cuadrado");
+    espera_alfa(e.l, 12, 12, 255, 0, "punto: el cuadrado llega a la esquina");
+    escena_libre(e);
+}
+
+// Rectángulo trazado y cerrado: marco de 24x14 menos el agujero de 16x6.
+static void prueba_trazo_cerrado(void) {
+    Escena e = escena_u8(40, 30);
+    pintor_grosor(e.p, 4);
+    pintor_union(e.p, UNION_MITER);
+    ruta_rect(e.r, 10, 10, 20, 10);
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 9, 9, 255, 0, "trazo cerrado: la esquina se extiende");
+    espera_alfa(e.l, 20, 9, 255, 0, "trazo cerrado: el marco superior se pinta");
+    espera_alfa(e.l, 20, 11, 255, 0, "trazo cerrado: el marco se pinta");
+    espera_alfa(e.l, 20, 13, 0, 0, "trazo cerrado: el agujero central queda vacío");
+    comprueba(suma_alfa(e.l) == 240 * 255, "trazo cerrado: el marco mide 24x14 - 16x6");
+    escena_libre(e);
+}
+
+// ------------------------------------------------------------------ guiones
+
+static void prueba_guiones(void) {
+    const double patron[2] = {10, 10};
+    const double impar[1] = {5};
+    const double par[2] = {5, 5};
+    Escena e = escena_u8(128, 24);
+    pintor_grosor(e.p, 2);
+    ruta_mover(e.r, 0, 12);
+    ruta_linea(e.r, 128, 12);
+
+    pintor_guion(e.p, patron, 2, 0);
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 7, 11, 255, 0, "guion: fase 0 enciende 0-10");
+    espera_alfa(e.l, 17, 11, 0, 0, "guion: fase 0 apaga 10-20");
+    espera_alfa(e.l, 27, 11, 255, 0, "guion: fase 0 vuelve a encender");
+
+    Lienzo *fase5 = lienzo_nuevo(128, 24);
+    Pintor *p5 = pintor_nuevo(fase5);
+    pintor_grosor(p5, 2);
+    pintor_guion(p5, patron, 2, 5);
+    pintor_trazar(p5, e.r);
+    espera_alfa(fase5, 7, 11, 0, 0, "guion: fase 5 apaga antes");
+    espera_alfa(fase5, 17, 11, 255, 0, "guion: fase 5 enciende antes");
+
+    // La fase se repite con el periodo: 20 == 0 y 12 == 2.
+    Lienzo *fase20 = lienzo_nuevo(128, 24);
+    Pintor *p20 = pintor_nuevo(fase20);
+    pintor_grosor(p20, 2);
+    pintor_guion(p20, patron, 2, 20);
+    pintor_trazar(p20, e.r);
+    comprueba(lienzos_iguales(e.l, fase20), "guion: fase 20 es la misma que fase 0");
+
+    Lienzo *fase2 = lienzo_nuevo(128, 24);
+    Lienzo *fase12 = lienzo_nuevo(128, 24);
+    Pintor *p2 = pintor_nuevo(fase2);
+    Pintor *p12 = pintor_nuevo(fase12);
+    pintor_grosor(p2, 2);
+    pintor_grosor(p12, 2);
+    pintor_guion(p2, patron, 2, 2);
+    pintor_guion(p12, patron, 2, 12);
+    pintor_trazar(p2, e.r);
+    pintor_trazar(p12, e.r);
+    comprueba(lienzos_iguales(fase2, fase12), "guion: fase 12 es la misma que fase 2");
+
+    // Un patrón impar se repite: {5} equivale a {5,5}.
+    Lienzo *a = lienzo_nuevo(64, 24);
+    Lienzo *b = lienzo_nuevo(64, 24);
+    Pintor *pa = pintor_nuevo(a);
+    Pintor *pb = pintor_nuevo(b);
+    pintor_grosor(pa, 2);
+    pintor_grosor(pb, 2);
+    pintor_guion(pa, impar, 1, 0);
+    pintor_guion(pb, par, 2, 0);
+    pintor_trazar(pa, e.r);
+    pintor_trazar(pb, e.r);
+    espera_alfa(a, 2, 11, 255, 0, "guion impar: enciende 0-5");
+    espera_alfa(a, 7, 11, 0, 0, "guion impar: apaga 5-10");
+    espera_alfa(a, 12, 11, 255, 0, "guion impar: vuelve a encender");
+    comprueba(lienzos_iguales(a, b), "guion impar: {5} equivale a {5,5}");
+
+    // Sin guion vuelve a ser una línea continua.
+    pintor_sin_guion(pa);
+    lienzo_borrar(a);
+    pintor_trazar(pa, e.r);
+    espera_alfa(a, 7, 11, 255, 0, "guion: al quitarlo la línea es continua");
+    espera_alfa(a, 17, 11, 255, 0, "guion: al quitarlo no hay huecos");
+
+    ruta_libre(e.r);
+    pintor_libre(e.p);
+    lienzo_libre(e.l);
+    pintor_libre(p5);
+    lienzo_libre(fase5);
+    pintor_libre(p20);
+    lienzo_libre(fase20);
+    pintor_libre(p2);
+    pintor_libre(p12);
+    lienzo_libre(fase2);
+    lienzo_libre(fase12);
+    pintor_libre(pa);
+    pintor_libre(pb);
+    lienzo_libre(a);
+    lienzo_libre(b);
+}
+
+// ------------------------------------------------------------------ matrices
+
+static Lienzo *rect_matriz(Matriz m, double x, double y, double ancho, double alto, int ancho_l,
+                           int alto_l) {
+    Lienzo *l = lienzo_nuevo(ancho_l, alto_l);
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    pintor_matriz(p, m);
+    ruta_rect(r, x, y, ancho, alto);
+    pintor_rellenar(p, r, REGLA_NO_NULA);
+    ruta_libre(r);
+    pintor_libre(p);
+    return l;
+}
+
+static void prueba_matrices(void) {
+    // Escala 2: (1,2)-(4,4) pasa a (2,4)-(8,8), 6x4 píxeles.
+    Lienzo *escala2 = rect_matriz((Matriz){2, 0, 0, 2, 0, 0}, 1, 2, 3, 2, 20, 20);
+    espera_alfa(escala2, 2, 4, 255, 0, "escala 2: esquina superior izquierda");
+    espera_alfa(escala2, 7, 7, 255, 0, "escala 2: esquina inferior derecha");
+    espera_alfa(escala2, 1, 4, 0, 0, "escala 2: antes no hay nada");
+    espera_alfa(escala2, 8, 7, 0, 0, "escala 2: después no hay nada");
+    comprueba(suma_alfa(escala2) == 24 * 255, "escala 2: 6x4 píxeles");
+
+    // Escala 0.5: (4,4)-(12,8) pasa a (2,2)-(6,4), 4x2 píxeles.
+    Lienzo *escala_media = rect_matriz((Matriz){0.5, 0, 0, 0.5, 0, 0}, 4, 4, 8, 4, 20, 20);
+    espera_alfa(escala_media, 2, 2, 255, 0, "escala 0.5: esquina");
+    espera_alfa(escala_media, 5, 3, 255, 0, "escala 0.5: esquina opuesta");
+    espera_alfa(escala_media, 6, 3, 0, 0, "escala 0.5: fuera");
+    comprueba(suma_alfa(escala_media) == 8 * 255, "escala 0.5: 4x2 píxeles");
+
+    // Giro de 90°: (x,y) -> (-y+8, x); (2,2)-(8,5) pasa a (3,2)-(6,8), 3x6.
+    Lienzo *giro90 = rect_matriz((Matriz){0, 1, -1, 0, 8, 0}, 2, 2, 6, 3, 20, 20);
+    espera_alfa(giro90, 3, 2, 255, 0, "giro 90: esquina");
+    espera_alfa(giro90, 5, 7, 255, 0, "giro 90: esquina opuesta");
+    espera_alfa(giro90, 2, 2, 0, 0, "giro 90: fuera por la izquierda");
+    espera_alfa(giro90, 6, 2, 0, 0, "giro 90: fuera por la derecha");
+    comprueba(suma_alfa(giro90) == 18 * 255, "giro 90: 3x6 píxeles");
+
+    // Giro de 180°: (x,y) -> (10-x, 10-y); (2,3)-(6,5) pasa a (4,5)-(8,7).
+    Lienzo *giro180 = rect_matriz((Matriz){-1, 0, 0, -1, 10, 10}, 2, 3, 4, 2, 20, 20);
+    espera_alfa(giro180, 4, 5, 255, 0, "giro 180: esquina");
+    espera_alfa(giro180, 7, 6, 255, 0, "giro 180: esquina opuesta");
+    comprueba(suma_alfa(giro180) == 8 * 255, "giro 180: 4x2 píxeles");
+
+    // Giro de 45°: sin valores exactos, pero el área se conserva.
+    const double c = sqrt(0.5);
+    Lienzo *giro45 = rect_matriz((Matriz){c, c, -c, c, 8, 8}, 0, 0, 8, 4, 32, 32);
+    long suma = suma_alfa(giro45);
+    comprueba(labs(suma - 32 * 255) <= 160, "giro 45: el área se conserva");
+
+    // La matriz actual se lee como se escribió.
+    Lienzo *l = lienzo_nuevo(4, 4);
+    Pintor *p = pintor_nuevo(l);
+    pintor_matriz(p, (Matriz){1, 2, 3, 4, 5, 6});
+    Matriz m = pintor_matriz_actual(p);
+    comprueba(m.a == 1 && m.b == 2 && m.c == 3 && m.d == 4 && m.e == 5 && m.f == 6,
+              "matriz: pintor_matriz_actual devuelve la puesta");
+    pintor_libre(p);
+    lienzo_libre(l);
+
+    lienzo_libre(escala2);
+    lienzo_libre(escala_media);
+    lienzo_libre(giro90);
+    lienzo_libre(giro180);
+    lienzo_libre(giro45);
+}
+
+// ------------------------------------------------------------------ color
+
+static void prueba_color_y_opacidad(void) {
+    Escena e = escena_u8(4, 4);
+    ruta_rect(e.r, 0, 0, 4, 4);
+
+    // 0.5, 0.25 y 0.75 en 8 bits son 128, 64 y 191.
+    pintor_color_relleno(e.p, (Color){0.5f, 0.25f, 0.75f, 1.0f});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_pixel(e.l, 1, 1, 128, 64, 191, 255, 0, "color: 0.5,0.25,0.75 opaco");
+
+    lienzo_borrar(e.l);
+    pintor_color_relleno(e.p, (Color){0, 0, 0, 1});
+    pintor_opacidad(e.p, 0.5f);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_pixel(e.l, 1, 1, 0, 0, 0, 128, 0, "opacidad: 0.5 deja alfa 128");
+
+    lienzo_borrar(e.l);
+    pintor_opacidad(e.p, 1);
+    pintor_color_relleno(e.p, (Color){1, 0, 0, 0.5f});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_pixel(e.l, 1, 1, 255, 0, 0, 128, 0, "color: el alfa del color también cuenta");
+
+    // Segunda pasada: blanco al 50% sobre negro deja gris 128 y alfa 255.
+    lienzo_borrar(e.l);
+    pintor_color_relleno(e.p, (Color){0, 0, 0, 1});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    pintor_color_relleno(e.p, (Color){1, 1, 1, 1});
+    pintor_opacidad(e.p, 0.5f);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_pixel(e.l, 1, 1, 128, 128, 128, 255, 0, "mezcla: blanco al 50% sobre negro");
+
+    // Opacidad 0 no dibuja nada.
+    lienzo_borrar(e.l);
+    pintor_opacidad(e.p, 0);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 0, "opacidad 0: no se dibuja nada");
+    escena_libre(e);
+}
+
+// ------------------------------------------------------------------ lienzo F32
+
+static void prueba_lienzo_float(void) {
+    Escena e = escena_f32(8, 8);
+    comprueba(lienzo_formato(e.l) == LIENZO_F32, "float: el formato es F32");
+    comprueba(lienzo_paso(e.l) == 8 * 16, "float: 16 bytes por píxel");
+    pintor_color_relleno(e.p, (Color){0.25f, 0.5f, 0.75f, 0.8f});
+    ruta_rect(e.r, 1, 1, 4, 4);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    const float *q = pixel_float(e.l, 1, 1);
+    espera_float(q[0], 0.25f, 1e-5f, "float: rojo premultiplicado");
+    espera_float(q[1], 0.5f, 1e-5f, "float: verde premultiplicado");
+    espera_float(q[2], 0.75f, 1e-5f, "float: azul premultiplicado");
+    espera_float(q[3], 0.8f, 1e-5f, "float: alfa");
+    espera_float(pixel_float(e.l, 0, 0)[3], 0.0f, 0.0f, "float: fuera no hay nada");
+
+    // La opacidad pasa por la cobertura de 8 bits: 128/255.
+    lienzo_borrar(e.l);
+    pintor_opacidad(e.p, 0.5f);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_float(pixel_float(e.l, 2, 2)[3], 0.8f * 128.0f / 255.0f, 1e-4f,
+                 "float: la opacidad escala el alfa");
+
+    // a_rgb compone sobre blanco: (0.2+0.2, 0.4+0.2, 0.6+0.2)*255.
+    lienzo_borrar(e.l);
+    pintor_opacidad(e.p, 1);
+    ruta_reiniciar(e.r);
+    ruta_rect(e.r, 0, 0, 8, 8);
+    pintor_color_relleno(e.p, (Color){0.2f, 0.4f, 0.6f, 0.8f});
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    uint8_t rgb[8 * 8 * 3];
+    lienzo_a_rgb(e.l, rgb);
+    comprueba(abs((int)rgb[0] - 102) <= 1 && abs((int)rgb[1] - 153) <= 1 &&
+                  abs((int)rgb[2] - 204) <= 1,
+              "float: a_rgb compone sobre blanco");
+    escena_libre(e);
+}
+
+// ------------------------------------------------------------------ paso
+
+static void prueba_paso(void) {
+    Lienzo *l = lienzo_nuevo_paso(4, 4, 32);
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    comprueba(lienzo_paso(l) == 32, "paso: se respeta el paso pedido");
+    ruta_rect(r, 0, 0, 4, 4);
+    pintor_rellenar(p, r, REGLA_NO_NULA);
+    int relleno = 1;
+    for (int y = 0; y < 4; y++)
+        for (int k = 16; k < 32; k++)
+            if (lienzo_datos_const(l)[(size_t)y * 32 + (size_t)k] != 0) relleno = 0;
+    comprueba(relleno, "paso: los bytes de relleno siguen a cero");
+    espera_alfa(l, 3, 3, 255, 0, "paso: la última columna se escribe donde toca");
+    ruta_libre(r);
+    pintor_libre(p);
+    lienzo_libre(l);
+
+    Lienzo *f = lienzo_nuevo_float_paso(4, 4, 80);
+    comprueba(lienzo_paso(f) == 80, "paso float: se respeta el paso pedido");
+    Pintor *pf = pintor_nuevo(f);
+    Ruta *rf = ruta_nueva();
+    ruta_rect(rf, 0, 0, 4, 4);
+    pintor_color_relleno(pf, (Color){0.5f, 0.5f, 0.5f, 0.5f});
+    pintor_rellenar(pf, rf, REGLA_NO_NULA);
+    const float *ultimo = pixel_float(f, 3, 3);
+    espera_float(ultimo[3], 0.5f, 1e-5f, "paso float: la última columna con paso 80");
+    int relleno_f = 1;
+    for (int y = 0; y < 4; y++)
+        for (int k = 16; k < 20; k++)
+            if (pixel_float(f, 0, y)[k] != 0.0f) relleno_f = 0;
+    comprueba(relleno_f, "paso float: el relleno no se toca");
+    ruta_libre(rf);
+    pintor_libre(pf);
+    lienzo_libre(f);
+}
+
+static void prueba_limpiar_zona(void) {
+    Escena e = escena_u8(8, 8);
+    ruta_rect(e.r, 0, 0, 8, 8);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    lienzo_limpiar_zona(e.l, (Rect){2, 2, 4, 4});
+    espera_alfa(e.l, 1, 1, 255, 0, "limpiar: fuera de la zona no cambia");
+    espera_alfa(e.l, 2, 2, 0, 0, "limpiar: la zona queda transparente");
+    espera_alfa(e.l, 3, 3, 0, 0, "limpiar: la zona entera");
+    espera_alfa(e.l, 4, 4, 255, 0, "limpiar: después de la zona no toca");
+    lienzo_limpiar_zona(e.l, (Rect){-5, -5, 2, 2});
+    espera_alfa(e.l, 0, 0, 0, 0, "limpiar: la zona se recorta al lienzo");
+    escena_libre(e);
+}
+
+static void prueba_a_rgb(void) {
+    Lienzo *l = lienzo_nuevo(2, 1);
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    ruta_rect(r, 0, 0, 1, 1);
+    pintor_color_relleno(p, (Color){1, 0, 0, 1});
+    pintor_rellenar(p, r, REGLA_NO_NULA);
+    ruta_reiniciar(r);
+    ruta_rect(r, 1, 0, 1, 1);
+    pintor_opacidad(p, 0.5f);
+    pintor_color_relleno(p, (Color){0, 0, 0, 1});
+    pintor_rellenar(p, r, REGLA_NO_NULA);
+    uint8_t rgb[6];
+    lienzo_a_rgb(l, rgb);
+    comprueba(rgb[0] == 255 && rgb[1] == 0 && rgb[2] == 0, "a_rgb: rojo opaco tal cual");
+    comprueba(rgb[3] == 127 && rgb[4] == 127 && rgb[5] == 127,
+              "a_rgb: negro al 50% sobre blanco da 127");
+    ruta_libre(r);
+    pintor_libre(p);
+    lienzo_libre(l);
+}
+
+// ------------------------------------------------------------------ bandas
+
+// El rango de filas se puede repartir en bandas: juntas dan exactamente lo
+// mismo que el rango completo.
+static void prueba_bandas(void) {
+    Ruta *r = ruta_nueva();
+    ruta_circulo(r, 10, 10, 6);
+
+    Lienzo *completo = lienzo_nuevo(20, 20);
+    Pintor *pc = pintor_nuevo(completo);
+    pintor_rellenar(pc, r, REGLA_NO_NULA);
+
+    Lienzo *bandas = lienzo_nuevo(20, 20);
+    Pintor *pb = pintor_nuevo(bandas);
+    pintor_rellenar_rango(pb, r, REGLA_NO_NULA, 0, 7);
+    pintor_rellenar_rango(pb, r, REGLA_NO_NULA, 7, 13);
+    pintor_rellenar_rango(pb, r, REGLA_NO_NULA, 13, 20);
+    comprueba(lienzos_iguales(completo, bandas),
+              "bandas: tres bandas dan exactamente lo mismo que el rango completo");
+
+    // Una sola banda solo escribe sus filas, y las escribe igual.
+    Lienzo *una = lienzo_nuevo(20, 20);
+    Pintor *pu = pintor_nuevo(una);
+    pintor_rellenar_rango(pu, r, REGLA_NO_NULA, 6, 10);
+    int solo_su_banda = 1;
+    for (int y = 0; y < 20; y++)
+        for (int x = 0; x < 20; x++) {
+            int a = pixel(una, x, y)[3];
+            if (y >= 6 && y < 10) {
+                if (a != pixel(completo, x, y)[3]) solo_su_banda = 0;
+            } else if (a != 0) {
+                solo_su_banda = 0;
+            }
+        }
+    comprueba(solo_su_banda,
+              "bandas: una banda solo escribe sus filas y coincide con el total");
+
+    // Un rango que desborda el lienzo equivale al completo; uno vacío no toca.
+    Lienzo *fuera = lienzo_nuevo(20, 20);
+    Pintor *pf = pintor_nuevo(fuera);
+    pintor_rellenar_rango(pf, r, REGLA_NO_NULA, -5, 100);
+    comprueba(lienzos_iguales(completo, fuera),
+              "bandas: un rango que desborda el lienzo dibuja todo");
+    pintor_rellenar_rango(pf, r, REGLA_NO_NULA, 10, 5);
+    comprueba(lienzos_iguales(completo, fuera), "bandas: un rango vacío no dibuja nada");
+
+    // En F32 las bandas coinciden bit a bit.
+    Lienzo *fc = lienzo_nuevo_float(20, 20);
+    Pintor *pfc = pintor_nuevo(fc);
+    pintor_color_relleno(pfc, (Color){0.3f, 0.6f, 0.9f, 0.7f});
+    pintor_rellenar(pfc, r, REGLA_NO_NULA);
+    Lienzo *fb = lienzo_nuevo_float(20, 20);
+    Pintor *pfb = pintor_nuevo(fb);
+    pintor_color_relleno(pfb, (Color){0.3f, 0.6f, 0.9f, 0.7f});
+    pintor_rellenar_rango(pfb, r, REGLA_NO_NULA, 0, 7);
+    pintor_rellenar_rango(pfb, r, REGLA_NO_NULA, 7, 13);
+    pintor_rellenar_rango(pfb, r, REGLA_NO_NULA, 13, 20);
+    comprueba(lienzos_iguales(fc, fb), "bandas float: coinciden bit a bit");
+
+    ruta_libre(r);
+    pintor_libre(pc);
+    pintor_libre(pb);
+    pintor_libre(pu);
+    pintor_libre(pf);
+    pintor_libre(pfc);
+    pintor_libre(pfb);
+    lienzo_libre(completo);
+    lienzo_libre(bandas);
+    lienzo_libre(una);
+    lienzo_libre(fuera);
+    lienzo_libre(fc);
+    lienzo_libre(fb);
+}
+
+static void prueba_bandas_trazo(void) {
+    Ruta *r = ruta_nueva();
+    ruta_mover(r, 10, 10);
+    ruta_linea(r, 30, 10);
+    ruta_linea(r, 30, 30);
+
+    Lienzo *completo = lienzo_nuevo(48, 48);
+    Pintor *pc = pintor_nuevo(completo);
+    pintor_grosor(pc, 8);
+    pintor_trazar(pc, r);
+
+    Lienzo *bandas = lienzo_nuevo(48, 48);
+    Pintor *pb = pintor_nuevo(bandas);
+    pintor_grosor(pb, 8);
+    pintor_trazar_rango(pb, r, 0, 15);
+    pintor_trazar_rango(pb, r, 15, 40);
+    pintor_trazar_rango(pb, r, 40, 48);
+    comprueba(lienzos_iguales(completo, bandas),
+              "bandas: el trazo por bandas coincide con el trazo completo");
+
+    ruta_libre(r);
+    pintor_libre(pc);
+    pintor_libre(pb);
+    lienzo_libre(completo);
+    lienzo_libre(bandas);
+}
+
+// ------------------------------------------------------------------ main
+
+int main(void) {
+    prueba_nulos();
+    prueba_rect_exacto();
+    prueba_rect_parcial();
+    prueba_recorte();
+    prueba_pila_recorte();
+    prueba_mascara_recorte();
+    prueba_triangulo();
+    prueba_reglas_anidadas();
+    prueba_circulo();
+    prueba_uniones();
+    prueba_extremos();
+    prueba_extremo_punto();
+    prueba_trazo_cerrado();
+    prueba_guiones();
+    prueba_matrices();
+    prueba_color_y_opacidad();
+    prueba_lienzo_float();
+    prueba_paso();
+    prueba_limpiar_zona();
+    prueba_a_rgb();
+    prueba_bandas();
+    prueba_bandas_trazo();
+    if (fallos == 0) {
+        printf("raster: %d comprobaciones, todo correcto\n", comprobaciones);
+        return 0;
+    }
+    printf("raster: %d fallo(s) en %d comprobaciones\n", fallos, comprobaciones);
+    return 1;
+}
