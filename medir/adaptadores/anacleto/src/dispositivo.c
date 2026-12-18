@@ -2425,6 +2425,34 @@ static int camino_cuad_convexo(const RutaContenido *r, Matriz m, double a[4],
     return 1;
 }
 
+static int cuad_rango_fila(const double qa[4], const double qb[4], const double qc[4],
+                           double py, int w, double x_base, int *ix0, int *ix1) {
+    double xmin = x_base;
+    double xmax = x_base + (double)(w - 1);
+    for (int k = 0; k < 4; k++) {
+        double a = qa[k];
+        double rhs = -0.5 - (qb[k] * py + qc[k]);
+        if (a > 1e-12) {
+            double v = rhs / a;
+            if (v > xmin) xmin = v;
+        } else if (a < -1e-12) {
+            double v = rhs / a;
+            if (v < xmax) xmax = v;
+        } else if (rhs > 0.0) {
+            return 0;
+        }
+        if (xmin > xmax) return 0;
+    }
+    int c0 = (int)ceil(xmin - x_base);
+    int c1 = (int)floor(xmax - x_base);
+    if (c0 < 0) c0 = 0;
+    if (c1 >= w) c1 = w - 1;
+    if (c0 > c1) return 0;
+    *ix0 = c0;
+    *ix1 = c1;
+    return 1;
+}
+
 static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
                              Matriz m_pat, const RutaContenido *r, int regla,
                              Matriz ctm, Rect area, double opacidad) {
@@ -2498,16 +2526,19 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
     for (int fy = 0; fy < h; fy++) {
         double py_dev = d->origen.y + (double)(y0 + fy) + 0.5;
         double px_dev0 = d->origen.x + (double)x0 + 0.5;
-        double d_ed[4];
+        int fx0 = 0, fx1 = w - 1;
+        double d_ed[4] = {0};
         if (es_cuad) {
-            for (int k = 0; k < 4; k++) d_ed[k] = qa[k] * px_dev0 + qb[k] * py_dev + qc[k];
+            if (!cuad_rango_fila(qa, qb, qc, py_dev, w, px_dev0, &fx0, &fx1)) continue;
+            double px_start = px_dev0 + (double)fx0;
+            for (int k = 0; k < 4; k++) d_ed[k] = qa[k] * px_start + qb[k] * py_dev + qc[k];
         }
-        Punto u0 = matriz_aplica(inv, (Punto){(double)x0 + 0.5, (double)(y0 + fy) + 0.5});
+        Punto u0 = matriz_aplica(inv, (Punto){(double)(x0 + fx0) + 0.5, (double)(y0 + fy) + 0.5});
         double ux = u0.x - caja.x0, uy = u0.y - caja.y0;
         double dux = inv.a, duy = inv.b;
-        uint8_t *df = dest + (size_t)(y0 + fy) * (size_t)dpaso + (size_t)x0 * 4u;
+        uint8_t *df = dest + (size_t)(y0 + fy) * (size_t)dpaso + (size_t)(x0 + fx0) * 4u;
         const uint8_t *mf = alfa_m ? alfa_m + (size_t)fy * (size_t)w : NULL;
-        for (int fx = 0; fx < w; fx++, ux += dux, uy += duy, df += 4) {
+        for (int fx = fx0; fx <= fx1; fx++, ux += dux, uy += duy, df += 4) {
             int ma = 255;
             if (es_cuad) {
                 double mmin = d_ed[0];
@@ -2596,7 +2627,7 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
         rellenar(ctx, r, regla, patron_fondo_de(p), e->opacidad_relleno, clip);
         return;
     }
-    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 32.0) {
+    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 64.0) {
         int idx_p = patron_indice_de(d, patron->objeto, 0);
         if (idx_p >= 0 && d->patrones[idx_p].tex &&
             patron_pintar_tex(d, &d->patrones[idx_p], m_pat, r, regla, e->ctm,
@@ -2628,7 +2659,8 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
             Lienzo *ml = NULL;
             Pintor *mp = NULL;
             uint8_t *alfa_m = NULL;
-            Lienzo *tmp = lienzo_nuevo(w, h);
+            Pintor *pincel_tmp = NULL;
+            Lienzo *tmp = lienzo_tomar(d, w, h, &pincel_tmp);
             if (!es_cuad) {
                 ml = lienzo_nuevo(w, h);
                 mp = ml ? pintor_nuevo(ml) : NULL;
@@ -2675,19 +2707,22 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                 Matriz m_pat_tmp = matriz_mul(patron->matriz,
                                               matriz_mul(e->ctm, traslacion(-orig_tmp.x, -orig_tmp.y)));
                 dispositivo_guardar(&d->base);
+                Rect sucio_tmp = rect_vacio();
                 if (d->n_estado > base_n) {
                     d->destino = tmp;
                     d->origen = orig_tmp;
                     d->sucio = rect_vacio();
-                    d->pincel = NULL;
-                    d->pincel_lienzo = NULL;
+                    d->pincel = pincel_tmp;
+                    d->pincel_lienzo = pincel_tmp ? tmp : NULL;
                     estado_actual(d)->clip = rect_trasladar((Rect){0, 0, (double)w, (double)h},
                                                             orig_tmp.x, orig_tmp.y);
                     patron_pintar(d->pintor_patron, p, m_pat_tmp,
                                   (Rect){0, 0, (double)w, (double)h}, celda_pintar, &d->celda);
                     while (d->n_estado > base_n) dispositivo_restaurar(&d->base);
+                    sucio_tmp = d->sucio;
                 }
-                if (d->pincel) pintor_libre(d->pincel);
+                if (d->pincel_lienzo == tmp) pincel_tmp = d->pincel;
+                else if (d->pincel) pintor_libre(d->pincel);
                 d->destino = dest_ant;
                 d->origen = orig_ant;
                 d->sucio = sucio_ant;
@@ -2704,11 +2739,14 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                     for (int yy = 0; yy < h; yy++) {
                         double py_dev = orig_tmp.y + (double)yy + 0.5;
                         double px_dev0 = orig_tmp.x + 0.5;
+                        int xx0 = 0, xx1 = w - 1;
+                        if (!cuad_rango_fila(qa, qb, qc, py_dev, w, px_dev0, &xx0, &xx1)) continue;
+                        double px_start = px_dev0 + (double)xx0;
                         double ed[4];
-                        for (int k = 0; k < 4; k++) ed[k] = qa[k] * px_dev0 + qb[k] * py_dev + qc[k];
-                        const uint8_t *sf = src_d + (size_t)yy * (size_t)src_p;
-                        uint8_t *df = dst_d + (size_t)(y0 + yy) * (size_t)dst_p + (size_t)x0 * 4u;
-                        for (int xx = 0; xx < w; xx++, sf += 4, df += 4) {
+                        for (int k = 0; k < 4; k++) ed[k] = qa[k] * px_start + qb[k] * py_dev + qc[k];
+                        const uint8_t *sf = src_d + (size_t)yy * (size_t)src_p + (size_t)xx0 * 4u;
+                        uint8_t *df = dst_d + (size_t)(y0 + yy) * (size_t)dst_p + (size_t)(x0 + xx0) * 4u;
+                        for (int xx = xx0; xx <= xx1; xx++, sf += 4, df += 4) {
                             double mmin = ed[0];
                             if (ed[1] < mmin) mmin = ed[1];
                             if (ed[2] < mmin) mmin = ed[2];
@@ -2736,6 +2774,8 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                 } else {
                     LienzoTrans destino, fuente;
                     if (lienzo_trans_de(d->destino, &destino) && lienzo_trans_de(tmp, &fuente)) {
+                        fuente.ancho = w;
+                        fuente.alto = h;
                         MascaraSuave ms = {w, h, (ptrdiff_t)w, alfa_m};
                         EntrePaso paso;
                         memset(&paso, 0, sizeof paso);
@@ -2748,13 +2788,13 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                     }
                 }
                 free(alfa_m);
-                lienzo_libre(tmp);
+                lienzo_devolver(d, tmp, sucio_tmp, pincel_tmp);
                 return;
             }
             free(alfa_m);
             pintor_libre(mp);
             lienzo_libre(ml);
-            lienzo_libre(tmp);
+            lienzo_devolver(d, tmp, rect_vacio(), pincel_tmp);
         }
     }
 

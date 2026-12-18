@@ -2386,7 +2386,7 @@ static JitFunc *generar_nativo(const Bloque *raiz, int maximo_pila) {
         return NULL;
     }
     escribir_codigo(mem, c.datos, c.n);
-    JitFunc *f = a_malloc(sizeof *f);
+    JitFunc *f = a_calloc(1, sizeof *f);
     if (!f) {
         munmap(mem, tam);
         codigo_libre(&c);

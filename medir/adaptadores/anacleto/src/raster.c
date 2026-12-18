@@ -2091,7 +2091,6 @@ static void aguja_acumula_f(float *area, int ancho_buf, int r0, int r1, int c0, 
     float t = t0;
     float factor = a->factor;
     int max_pasos = (r1 - r0) + (c1 - c0 + 1) + 4;
-    float *base = area - (size_t)r0 * (size_t)ancho_buf - c0;
     for (int paso = 0; paso < max_pasos && t < t1; paso++) {
         float tsig = tnx < tny ? tnx : tny;
         if (tsig > t1) tsig = t1;
@@ -2099,7 +2098,8 @@ static void aguja_acumula_f(float *area, int ancho_buf, int r0, int r1, int c0, 
         if (dt > 0.0f && ix >= c0 && ix <= c1 && iy >= r0 && iy < r1) {
             float peso = 1.0f - 0.5f * (t + tsig);
             if (peso > 0.0f)
-                base[(size_t)iy * (size_t)ancho_buf + (size_t)ix] += factor * dt * peso;
+                area[(size_t)(iy - r0) * (size_t)ancho_buf + (size_t)(ix - c0)] +=
+                    factor * dt * peso;
         }
         t = tsig;
         if (tnx <= tny) {
@@ -3124,6 +3124,209 @@ void pintor_trazar(Pintor *p, const Ruta *r) {
     pintor_trazar_rango(p, r, 0, p->lienzo->alto);
 }
 
+static void mezclar_u8_const(uint8_t *d, int n, uint32_t s, int aa) {
+    if (aa <= 0 || n <= 0) return;
+    if (aa >= 255 && (s >> 24) == 255) {
+        llenar_u8(d, n, s);
+        return;
+    }
+    int inv = 255 - aa;
+    int sr = (int)(s & 255) * aa;
+    int sg = (int)((s >> 8) & 255) * aa;
+    int sb = (int)((s >> 16) & 255) * aa;
+    int sa = (int)((s >> 24) & 255) * aa;
+#if RASTER_NEON
+    uint16x8_t pre = vmulq_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(s))), vdupq_n_u16((uint16_t)aa));
+    uint16x8_t vinv = vdupq_n_u16((uint16_t)inv);
+    uint16x8_t c1 = vdupq_n_u16(1);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint16x8_t dlo = vmovl_u8(vld1_u8(d));
+        uint16x8_t dhi = vmovl_u8(vld1_u8(d + 8));
+        uint16x8_t tlo = vaddq_u16(pre, vmulq_u16(dlo, vinv));
+        uint16x8_t thi = vaddq_u16(pre, vmulq_u16(dhi, vinv));
+        tlo = vaddq_u16(tlo, vaddq_u16(c1, vshrq_n_u16(tlo, 8)));
+        thi = vaddq_u16(thi, vaddq_u16(c1, vshrq_n_u16(thi, 8)));
+        vst1_u8(d, vshrn_n_u16(tlo, 8));
+        vst1_u8(d + 8, vshrn_n_u16(thi, 8));
+        d += 16;
+    }
+    for (; i < n; i++) {
+        d[0] = (uint8_t)div255(sr + d[0] * inv);
+        d[1] = (uint8_t)div255(sg + d[1] * inv);
+        d[2] = (uint8_t)div255(sb + d[2] * inv);
+        d[3] = (uint8_t)div255(sa + d[3] * inv);
+        d += 4;
+    }
+#else
+    for (int i = 0; i < n; i++) {
+        d[0] = (uint8_t)div255(sr + d[0] * inv);
+        d[1] = (uint8_t)div255(sg + d[1] * inv);
+        d[2] = (uint8_t)div255(sb + d[2] * inv);
+        d[3] = (uint8_t)div255(sa + d[3] * inv);
+        d += 4;
+    }
+#endif
+}
+
+// Restringe el intervalo [x0, x1] de x tal que a*x + k >= umbral.
+// Devuelve 0 si el intervalo queda vacío.
+static inline int semiplano_x(double a, double k, double umbral, double *x0, double *x1) {
+    double rhs = umbral - k;
+    if (a > 1e-12) {
+        double v = rhs / a;
+        if (v > *x0) *x0 = v;
+    } else if (a < -1e-12) {
+        double v = rhs / a;
+        if (v < *x1) *x1 = v;
+    } else if (k < umbral) {
+        return 0;
+    }
+    return *x0 <= *x1;
+}
+
+// Relleno analítico directo de un segmento recto con extremos rectos en RGBA8:
+// evita construir contornos, listas de aristas y ordenación de cruces.
+static int trazo_recto_u8(Pintor *p, const Ruta *r, int y0, int y1, double mitad, float duty) {
+    if (r->n != 2 || r->np < 2 || r->cmd[0] != CMD_MOVER || r->cmd[1] != CMD_LINEA) return 0;
+    if (p->extremo != EXTREMO_RECTO || p->lienzo->formato != LIENZO_U8 || p->mascara) return 0;
+    float op = p->opacidad * duty;
+    if (op <= 0.0f) return 1;
+    if (op > 1.0f) op = 1.0f;
+
+    Punto p0 = matriz_aplica(p->m, ruta_punto(r, 0));
+    Punto p1 = matriz_aplica(p->m, ruta_punto(r, 1));
+    if (!isfinite(p0.x) || !isfinite(p0.y) || !isfinite(p1.x) || !isfinite(p1.y)) return 0;
+    double dx = p1.x - p0.x, dy = p1.y - p0.y;
+    double len = hypot(dx, dy);
+    if (!(len > 0.0) || !isfinite(len) || !isfinite(mitad) || !(mitad > 0.0)) return 0;
+    double ux = dx / len, uy = dy / len;
+    double nx = -uy, ny = ux;
+
+    Lienzo *l = p->lienzo;
+    double cx0 = 0.0, cy0 = 0.0, cx1 = (double)l->ancho, cy1 = (double)l->alto;
+    if (p->hay_clip) {
+        if (p->clip.x0 > cx0) cx0 = p->clip.x0;
+        if (p->clip.y0 > cy0) cy0 = p->clip.y0;
+        if (p->clip.x1 < cx1) cx1 = p->clip.x1;
+        if (p->clip.y1 < cy1) cy1 = p->clip.y1;
+    }
+    if (cy0 < (double)y0) cy0 = (double)y0;
+    if (cy1 > (double)y1) cy1 = (double)y1;
+    if (!(cx0 < cx1) || !(cy0 < cy1)) return 1;
+
+    double ex = fabs(nx) * mitad, ey = fabs(ny) * mitad;
+    double bx0 = (p0.x < p1.x ? p0.x : p1.x) - ex;
+    double bx1 = (p0.x > p1.x ? p0.x : p1.x) + ex;
+    double by0 = (p0.y < p1.y ? p0.y : p1.y) - ey;
+    double by1 = (p0.y > p1.y ? p0.y : p1.y) + ey;
+    if (bx0 > cx0) cx0 = bx0;
+    if (bx1 < cx1) cx1 = bx1;
+    if (by0 > cy0) cy0 = by0;
+    if (by1 < cy1) cy1 = by1;
+    if (!(cx0 < cx1) || !(cy0 < cy1)) return 1;
+
+    int r0 = (int)floor(cy0);
+    int r1 = (int)ceil(cy1);
+    int c0 = (int)floor(cx0);
+    int c1 = (int)ceil(cx1) - 1;
+    if (r0 < 0) r0 = 0;
+    if (r1 > l->alto) r1 = l->alto;
+    if (c0 < 0) c0 = 0;
+    if (c1 >= l->ancho) c1 = l->ancho - 1;
+    if (r0 >= r1 || c0 > c1) return 1;
+
+    // Cuatro semiplanos unitarios a[k]*x + b[k]*y + c[k] >= 0 dentro del rectángulo.
+    double a0 = ux, b0 = uy, k0_c = -(ux * p0.x + uy * p0.y);
+    double a1 = -ux, b1 = -uy, k1_c = len + (ux * p0.x + uy * p0.y);
+    double a2 = -nx, b2 = -ny, k2_c = mitad + (nx * p0.x + ny * p0.y);
+    double a3 = nx, b3 = ny, k3_c = mitad - (nx * p0.x + ny * p0.y);
+
+    uint32_t srgb = color_a_8(p->trazo);
+    int alfa_lleno = (int)(255.0f * op + 0.5f);
+    if (alfa_lleno > 255) alfa_lleno = 255;
+    uint8_t *datos = (uint8_t *)l->datos;
+    int paso = l->paso;
+    int sr = (int)(srgb & 255), sg = (int)((srgb >> 8) & 255);
+    int sb = (int)((srgb >> 16) & 255), sa = (int)((srgb >> 24) & 255);
+
+    for (int y = r0; y < r1; y++) {
+        double py = (double)y + 0.5;
+        double k0 = b0 * py + k0_c;
+        double k1 = b1 * py + k1_c;
+        double k2 = b2 * py + k2_c;
+        double k3 = b3 * py + k3_c;
+        double xmin = (double)c0 + 0.5, xmax = (double)c1 + 0.5;
+        if (!semiplano_x(a0, k0, -0.5, &xmin, &xmax) ||
+            !semiplano_x(a1, k1, -0.5, &xmin, &xmax) ||
+            !semiplano_x(a2, k2, -0.5, &xmin, &xmax) ||
+            !semiplano_x(a3, k3, -0.5, &xmin, &xmax))
+            continue;
+        int ix0 = (int)ceil(xmin - 0.5);
+        int ix1 = (int)floor(xmax - 0.5);
+        if (ix0 < c0) ix0 = c0;
+        if (ix1 > c1) ix1 = c1;
+        if (ix0 > ix1) continue;
+
+        double fmin = (double)ix0 + 0.5, fmax = (double)ix1 + 0.5;
+        int hay_lleno = semiplano_x(a0, k0, 0.5, &fmin, &fmax) &&
+                        semiplano_x(a1, k1, 0.5, &fmin, &fmax) &&
+                        semiplano_x(a2, k2, 0.5, &fmin, &fmax) &&
+                        semiplano_x(a3, k3, 0.5, &fmin, &fmax);
+        int fx0 = ix1 + 1, fx1 = ix0 - 1;
+        if (hay_lleno) {
+            fx0 = (int)ceil(fmin - 0.5);
+            fx1 = (int)floor(fmax - 0.5);
+            if (fx0 < ix0) fx0 = ix0;
+            if (fx1 > ix1) fx1 = ix1;
+            if (fx0 > fx1) hay_lleno = 0;
+        }
+
+        uint8_t *fila = datos + (size_t)y * (size_t)paso;
+        int izq_fin = hay_lleno ? fx0 : (ix1 + 1);
+        for (int x = ix0; x < izq_fin; x++) {
+            double px = (double)x + 0.5;
+            double m = a0 * px + k0;
+            double v1 = a1 * px + k1; if (v1 < m) m = v1;
+            double v2 = a2 * px + k2; if (v2 < m) m = v2;
+            double v3 = a3 * px + k3; if (v3 < m) m = v3;
+            if (m <= -0.5) continue;
+            float cov = m >= 0.5 ? 1.0f : (float)(m + 0.5);
+            int aa = (int)(cov * 255.0f * op + 0.5f);
+            if (aa <= 0) continue;
+            if (aa > 255) aa = 255;
+            int inv = 255 - aa;
+            uint8_t *d = fila + (size_t)x * 4u;
+            d[0] = (uint8_t)div255(sr * aa + d[0] * inv);
+            d[1] = (uint8_t)div255(sg * aa + d[1] * inv);
+            d[2] = (uint8_t)div255(sb * aa + d[2] * inv);
+            d[3] = (uint8_t)div255(sa * aa + d[3] * inv);
+        }
+        if (hay_lleno) {
+            mezclar_u8_const(fila + (size_t)fx0 * 4u, fx1 - fx0 + 1, srgb, alfa_lleno);
+            for (int x = fx1 + 1; x <= ix1; x++) {
+                double px = (double)x + 0.5;
+                double m = a0 * px + k0;
+                double v1 = a1 * px + k1; if (v1 < m) m = v1;
+                double v2 = a2 * px + k2; if (v2 < m) m = v2;
+                double v3 = a3 * px + k3; if (v3 < m) m = v3;
+                if (m <= -0.5) continue;
+                float cov = m >= 0.5 ? 1.0f : (float)(m + 0.5);
+                int aa = (int)(cov * 255.0f * op + 0.5f);
+                if (aa <= 0) continue;
+                if (aa > 255) aa = 255;
+                int inv = 255 - aa;
+                uint8_t *d = fila + (size_t)x * 4u;
+                d[0] = (uint8_t)div255(sr * aa + d[0] * inv);
+                d[1] = (uint8_t)div255(sg * aa + d[1] * inv);
+                d[2] = (uint8_t)div255(sb * aa + d[2] * inv);
+                d[3] = (uint8_t)div255(sa * aa + d[3] * inv);
+            }
+        }
+    }
+    return 1;
+}
+
 void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
     if (!p || !p->lienzo || !r || r->n == 0) return;
     if (r->rota) return;  // camino truncado: no se pinta a medias
@@ -3132,15 +3335,28 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
     if (p->grosor <= 0) ancho = 1.0;
     double mitad = ancho / 2;
     if (mitad <= 0) return;
+    double periodo = p->n_guion > 0 ? guion_total(p) : 0;
+    int con_guion = p->n_guion > 0 && periodo > 0;
+    if (con_guion && periodo < 0.5) {
+        double encendido = 0;
+        int tramos = 0;
+        for (int i = 0; i < p->n_guion; i += 2) {
+            encendido += p->guion[i];
+            tramos++;
+        }
+        double duty = (p->extremo == EXTREMO_RECTO)
+                          ? encendido / periodo
+                          : (encendido + ancho * tramos) / periodo;
+        if (duty > 1) duty = 1;
+        if (duty < 0) duty = 0;
+        if (trazo_recto_u8(p, r, y0, y1, mitad, (float)duty)) return;
+    }
     // Holgura de la banda: el contorno del trazo sobresale como mucho el
     // inglete (mitad * límite) o el remate (mitad).
     Banda banda = {(double)y0, (double)y1, mitad * p->limite + 1.0};
 
     Ruta *contorno = ruta_nueva();
     if (!contorno) return;
-
-    double periodo = p->n_guion > 0 ? guion_total(p) : 0;
-    int con_guion = p->n_guion > 0 && periodo > 0;
 
     if (!con_guion) {
         ReceptorTrazo rt;
