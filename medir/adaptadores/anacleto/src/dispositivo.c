@@ -254,6 +254,8 @@ typedef struct {
     const PdfObj *objeto;
     Patron *patron;
     uint8_t *contenido;
+    uint8_t *tex;
+    int tex_w, tex_h;
     Color media;
     int tiene_media;
     int calculando_media;
@@ -1070,7 +1072,7 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
     if (!ruta) return;
     marcar_sucio(d, area);
     Color c = color_con_alfa(color, opacidad);
-    int n = bandas_para(d, area);
+    int n = r->n <= 8 ? 1 : bandas_para(d, area);
     double t0 = perfil_ahora();
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, e->grosor, e->guion,
@@ -1114,7 +1116,7 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
     if (!ruta) return;
     marcar_sucio(d, area);
     Color c = color_con_alfa(color, opacidad);
-    int n = bandas_para(d, area);
+    int n = r->n <= 8 ? 1 : bandas_para(d, area);
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, grosor, guion, n_guion,
                                    fase, rect_trasladar(area, -d->origen.x, -d->origen.y));
@@ -2287,6 +2289,21 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
             double inv = 1.0 / (255.0 * (double)L * (double)L);
             media = (Color){(float)(sr * inv), (float)(sg * inv),
                             (float)(sb * inv), (float)(sa * inv)};
+            uint8_t *tex = a_malloc((size_t)L * (size_t)L * 4u);
+            if (tex) {
+                for (int y = 0; y < L; y++)
+                    memcpy(tex + (size_t)y * (size_t)L * 4u,
+                           px + (size_t)y * (size_t)paso, (size_t)L * 4u);
+                int idx_t = patron_indice_de(d, obj, profundidad);
+                if (idx_t >= 0) {
+                    free(d->patrones[idx_t].tex);
+                    d->patrones[idx_t].tex = tex;
+                    d->patrones[idx_t].tex_w = L;
+                    d->patrones[idx_t].tex_h = L;
+                } else {
+                    free(tex);
+                }
+            }
             lienzo_libre(tmp);
         }
     }
@@ -2373,6 +2390,112 @@ static int camino_es_rect_alineado(const RutaContenido *r, Matriz m) {
     return 1;
 }
 
+static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
+                             Matriz m_pat, const RutaContenido *r, int regla,
+                             Matriz ctm, Rect area, double opacidad) {
+    if (!pc || !pc->tex || pc->tex_w <= 0 || pc->tex_h <= 0 || !d->destino) return 0;
+    if (lienzo_formato(d->destino) != LIENZO_U8) return 0;
+    const Patron *p = pc->patron;
+    Rect caja = patron_bbox_de(p);
+    double sx = fabs(patron_xstep_de(p)), sy = fabs(patron_ystep_de(p));
+    double bw = caja.x1 - caja.x0, bh = caja.y1 - caja.y0;
+    if (!(sx > 1e-12) || !(sy > 1e-12) || !(bw > 0) || !(bh > 0)) return 0;
+    if (bw > sx) bw = sx;
+    if (bh > sy) bh = sy;
+    Matriz inv;
+    if (!matriz_inversa_d(m_pat, &inv)) return 0;
+    Rect dst_area = rect_pixeles(rect_interseca(rect_trasladar(area, -d->origen.x, -d->origen.y),
+                                                rect_lienzo(d->destino)));
+    if (rect_vacio_p(dst_area)) return 1;
+    int x0 = (int)dst_area.x0, y0 = (int)dst_area.y0;
+    int w = pixeles_de(dst_area.x1 - dst_area.x0);
+    int h = pixeles_de(dst_area.y1 - dst_area.y0);
+    if (w <= 0 || h <= 0) return 1;
+
+    uint8_t *alfa_m = NULL;
+    if (!camino_es_rect_alineado(r, ctm)) {
+        if ((int64_t)w * h > 4194304) return 0;
+        Lienzo *ml = lienzo_nuevo(w, h);
+        Pintor *mp = ml ? pintor_nuevo(ml) : NULL;
+        alfa_m = a_malloc((size_t)w * (size_t)h);
+        if (!ml || !mp || !alfa_m) {
+            free(alfa_m);
+            pintor_libre(mp);
+            lienzo_libre(ml);
+            return 0;
+        }
+        Punto orig_tmp = {d->origen.x + (double)x0, d->origen.y + (double)y0};
+        pintor_matriz(mp, matriz_mul(ctm, traslacion(-orig_tmp.x, -orig_tmp.y)));
+        Ruta *rr = ruta_raster_de(r);
+        if (rr) {
+            pintor_clip_ruta(mp, rr, regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA);
+            ruta_libre(rr);
+        }
+        pintor_matriz(mp, matriz_identidad());
+        pintor_color_relleno(mp, (Color){1, 1, 1, 1});
+        Ruta *cuadro = ruta_nueva();
+        if (cuadro) {
+            ruta_rect(cuadro, 0, 0, (double)w, (double)h);
+            pintor_rellenar(mp, cuadro, REGLA_NO_NULA);
+            ruta_libre(cuadro);
+        }
+        const uint8_t *md = lienzo_datos_const(ml);
+        int mpaso = lienzo_paso(ml);
+        for (int yy = 0; yy < h; yy++) {
+            const uint8_t *fila = md + (size_t)yy * (size_t)mpaso;
+            uint8_t *dst = alfa_m + (size_t)yy * (size_t)w;
+            for (int xx = 0; xx < w; xx++) dst[xx] = fila[xx * 4 + 3];
+        }
+        pintor_libre(mp);
+        lienzo_libre(ml);
+    }
+
+    uint8_t *dest = lienzo_datos(d->destino);
+    int dpaso = lienzo_paso(d->destino);
+    const uint8_t *tex = pc->tex;
+    int tw = pc->tex_w, th = pc->tex_h;
+    double inv_sx = 1.0 / sx, inv_sy = 1.0 / sy;
+    double esc_x = (double)tw / bw, esc_y = (double)th / bh;
+    float op = (float)opacidad;
+    for (int fy = 0; fy < h; fy++) {
+        Punto u0 = matriz_aplica(inv, (Punto){(double)x0 + 0.5, (double)(y0 + fy) + 0.5});
+        double ux = u0.x - caja.x0, uy = u0.y - caja.y0;
+        double dux = inv.a, duy = inv.b;
+        uint8_t *df = dest + (size_t)(y0 + fy) * (size_t)dpaso + (size_t)x0 * 4u;
+        const uint8_t *mf = alfa_m ? alfa_m + (size_t)fy * (size_t)w : NULL;
+        for (int fx = 0; fx < w; fx++, ux += dux, uy += duy, df += 4) {
+            int ma = mf ? mf[fx] : 255;
+            if (ma == 0) continue;
+            double tx = ux - floor(ux * inv_sx) * sx;
+            double ty = uy - floor(uy * inv_sy) * sy;
+            if (tx >= bw || ty >= bh) continue;
+            int ix = (int)(tx * esc_x);
+            int iy = (int)(ty * esc_y);
+            if (ix < 0) ix = 0; else if (ix >= tw) ix = tw - 1;
+            if (iy < 0) iy = 0; else if (iy >= th) iy = th - 1;
+            const uint8_t *sp = tex + ((size_t)iy * (size_t)tw + (size_t)ix) * 4u;
+            unsigned sa = sp[3];
+            if (sa == 0) continue;
+            float cov = ((float)sa / 255.0f) * ((float)ma / 255.0f) * op;
+            if (cov >= 0.999f) {
+                df[0] = sp[0]; df[1] = sp[1]; df[2] = sp[2]; df[3] = 255;
+            } else {
+                float k = ((float)ma / 255.0f) * op;
+                float ia = 1.0f - cov;
+                for (int c = 0; c < 3; c++) {
+                    float v = (float)sp[c] * k + (float)df[c] * ia;
+                    df[c] = v >= 255.0f ? 255 : (uint8_t)(v + 0.5f);
+                }
+                float va = cov * 255.0f + (float)df[3] * ia;
+                df[3] = va >= 255.0f ? 255 : (uint8_t)(va + 0.5f);
+            }
+        }
+    }
+    free(alfa_m);
+    marcar_sucio(d, area);
+    return 1;
+}
+
 static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int regla,
                                        const PatronRelleno *patron, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)ctx;
@@ -2400,6 +2523,13 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
     if (lado_p > 0.0 && lado_p < umbral_p) {
         rellenar(ctx, r, regla, patron_fondo_de(p), e->opacidad_relleno, clip);
         return;
+    }
+    if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 32.0) {
+        int idx_p = patron_indice_de(d, patron->objeto, 0);
+        if (idx_p >= 0 && d->patrones[idx_p].tex &&
+            patron_pintar_tex(d, &d->patrones[idx_p], m_pat, r, regla, e->ctm,
+                              area, e->opacidad_relleno))
+            return;
     }
     if (!d->pintor_patron) {
         d->pintor_patron = pintor_patron_nuevo(PATRON_PROFUNDIDAD);
@@ -2982,6 +3112,7 @@ void dispositivo_libre(Dispositivo *base) {
     for (int i = 0; i < d->n_patrones; i++) {
         patron_libre(d->patrones[i].patron);
         free(d->patrones[i].contenido);
+        free(d->patrones[i].tex);
     }
     free(d->patrones);
     if (d->pincel) pintor_libre(d->pincel);

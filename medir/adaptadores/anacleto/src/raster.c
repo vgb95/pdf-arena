@@ -298,6 +298,11 @@ enum {
 // abajo): las bandas de una misma operación la comparten.
 typedef struct CacheAristas CacheAristas;
 
+typedef struct {
+    float ax, ay, bx, by, w;
+    float xmin, xmax, ymin, ymax;
+} Aguja;
+
 struct Ruta {
     union {
         double *d;
@@ -311,6 +316,12 @@ struct Ruta {
     Punto actual, inicio;
     Rect caja;
     CacheAristas *cache;      // aplanados compartibles de esta ruta
+    Aguja *agujas;            // triángulos aguja pretransformados (compartidos)
+    int agujas_n;
+    int agujas_ok;            // 0 sin probar, 1 listo, -1 no es agujas
+    int agujas_usos;
+    Matriz agujas_m;
+    unsigned long agujas_gen;
     pthread_mutex_t cache_cerrojo;
     _Atomic int cache_estado;  // 0 sin cerrojo, 1 creándolo, 2 listo, 3 falló
     unsigned long generacion;  // sube con cada cambio de la ruta
@@ -1287,7 +1298,7 @@ static void cache_construye(Ruta *r, CacheAristas *c) {
 
 // Devuelve el aplanado compartido de la ruta para esta matriz y tolerancia,
 // construyéndolo si es el primero: los demás hilos esperan al cerrojo.
-static CacheAristas *cache_toma(Ruta *r, Matriz m, double tol) {
+static int ruta_asegurar_cerrojo(Ruta *r) {
     int e = atomic_load(&r->cache_estado);
     if (e == 0) {
         int esperado = 0;
@@ -1299,7 +1310,11 @@ static CacheAristas *cache_toma(Ruta *r, Matriz m, double tol) {
             }
         }
     }
-    if (e != 2) return NULL;
+    return e == 2;
+}
+
+static CacheAristas *cache_toma(Ruta *r, Matriz m, double tol) {
+    if (!ruta_asegurar_cerrojo(r)) return NULL;
     pthread_mutex_lock(&r->cache_cerrojo);
     CacheAristas *c = r->cache;
     while (c) {
@@ -1347,6 +1362,10 @@ static void cache_ruta_libre(Ruta *r) {
         c = s;
     }
     r->cache = NULL;
+    free(r->agujas);
+    r->agujas = NULL;
+    r->agujas_n = 0;
+    r->agujas_ok = 0;
 }
 
 typedef struct {
@@ -2101,24 +2120,22 @@ static void aguja_acumula(float *area, int ancho_buf, int r0, int r1, int c0, in
     }
 }
 
-static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, int c0, int c1) {
-    if (rz->destino) return 0;
-    // Cada triángulo tiene exactamente 3 puntos y 3 o 4 comandos (con o sin cierre).
-    if (r->np < AGUJAS_MIN * 3 || (r->np % 3) != 0) return 0;
+static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
+    *out = NULL;
+    *out_n = 0;
+    if (r->np < AGUJAS_MIN * 3 || (r->np % 3) != 0) return -1;
     int ntri = r->np / 3;
-    if (r->n < ntri * 3 || r->n > ntri * 4) return 0;
-    // Verificación rápida de comandos: mezcla arbitraria de MOVER,LINEA,LINEA y MOVER,LINEA,LINEA,CERRAR.
+    if (r->n < ntri * 3 || r->n > ntri * 4) return -1;
     int vista = 0;
     for (int i = 0; i < r->n; ) {
         if (i + 3 > r->n || r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
             r->cmd[i + 2] != CMD_LINEA)
-            return 0;
+            return -1;
         i += 3;
         if (i < r->n && r->cmd[i] == CMD_CERRAR) i++;
         vista++;
     }
-    if (vista != ntri) return 0;
-    // Muestra distribuida de hasta 64 triángulos para confirmar geometría de aguja.
+    if (vista != ntri) return -1;
     int muestras = ntri < 64 ? ntri : 64;
     int paso_m = ntri / muestras;
     if (paso_m < 1) paso_m = 1;
@@ -2129,7 +2146,7 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         double w;
         if (idx_tri == sig_m * paso_m) {
             int paso = tri_subcamino(r, i, &k, m, q);
-            if (!paso) return 0;
+            if (!paso) return -1;
             if (aguja_de_triangulo(q, &a, &b, &w)) validas++;
             sig_m++;
             i += paso;
@@ -2140,17 +2157,11 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         }
         idx_tri++;
     }
-    if (validas * 10 < muestras * 9) return 0;
-
-    int ancho = c1 - c0 + 1;
-    int alto = r1 - r0;
-    if (ancho <= 0 || alto <= 0) return 1;
-    if ((size_t)ancho > SIZE_MAX / (size_t)alto / sizeof(float)) return 0;
-    float *area = a_calloc((size_t)ancho * (size_t)alto, sizeof(float));
-    if (!area) return 0;
-
-    double fy0 = (double)r0, fy1 = (double)r1;
-    double fx0 = (double)c0, fx1 = (double)(c1 + 1);
+    if (validas * 10 < muestras * 9) return -1;
+    if ((size_t)ntri > SIZE_MAX / sizeof(Aguja)) return -1;
+    Aguja *ag = a_malloc((size_t)ntri * sizeof(Aguja));
+    if (!ag) return -1;
+    int n_ag = 0;
     k = 0;
     for (int i = 0; i < r->n; ) {
         Punto q[3], a, b;
@@ -2158,21 +2169,122 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         int paso = tri_subcamino(r, i, &k, m, q);
         if (!paso) break;
         i += paso;
-        double ymin = q[0].y < q[1].y ? q[0].y : q[1].y;
-        if (q[2].y < ymin) ymin = q[2].y;
-        if (ymin >= fy1) continue;
-        double ymax = q[0].y > q[1].y ? q[0].y : q[1].y;
-        if (q[2].y > ymax) ymax = q[2].y;
-        if (ymax < fy0) continue;
-        double xmin = q[0].x < q[1].x ? q[0].x : q[1].x;
-        if (q[2].x < xmin) xmin = q[2].x;
-        if (xmin >= fx1) continue;
-        double xmax = q[0].x > q[1].x ? q[0].x : q[1].x;
-        if (q[2].x > xmax) xmax = q[2].x;
-        if (xmax < fx0) continue;
-        if (aguja_de_triangulo(q, &a, &b, &w))
-            aguja_acumula(area, ancho, r0, r1, c0, c1, a, b, w);
+        if (aguja_de_triangulo(q, &a, &b, &w)) {
+            float ax = (float)a.x, ay = (float)a.y;
+            float bx = (float)b.x, by = (float)b.y;
+            float wf = (float)w;
+            Aguja item;
+            item.ax = ax; item.ay = ay; item.bx = bx; item.by = by; item.w = wf;
+            item.xmin = (ax < bx ? ax : bx) - wf;
+            item.xmax = (ax > bx ? ax : bx) + wf;
+            item.ymin = (ay < by ? ay : by) - wf;
+            item.ymax = (ay > by ? ay : by) + wf;
+            ag[n_ag++] = item;
+        }
     }
+    *out = ag;
+    *out_n = n_ag;
+    return 1;
+}
+
+static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, int c0, int c1) {
+    if (rz->destino) return 0;
+    if (r->np < AGUJAS_MIN * 3 || (r->np % 3) != 0) return 0;
+
+    Ruta *rc = (Ruta *)r;
+    const Aguja *ag = NULL;
+    int n_ag = 0;
+    int prestado = 0;
+    Aguja *propio = NULL;
+    if (ruta_asegurar_cerrojo(rc)) {
+        pthread_mutex_lock(&rc->cache_cerrojo);
+        if (rc->agujas_ok == -1 && rc->agujas_gen == rc->generacion &&
+            memcmp(&rc->agujas_m, &m, sizeof m) == 0) {
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+            return 0;
+        }
+        if (rc->agujas_ok == 1 && rc->agujas_gen == rc->generacion &&
+            memcmp(&rc->agujas_m, &m, sizeof m) == 0) {
+            ag = rc->agujas;
+            n_ag = rc->agujas_n;
+            rc->agujas_usos++;
+            prestado = 1;
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+        } else if (rc->agujas_usos == 0) {
+            free(rc->agujas);
+            rc->agujas = NULL;
+            rc->agujas_n = 0;
+            int est = agujas_construir(r, m, &rc->agujas, &rc->agujas_n);
+            rc->agujas_ok = est;
+            rc->agujas_gen = rc->generacion;
+            rc->agujas_m = m;
+            if (est != 1) {
+                pthread_mutex_unlock(&rc->cache_cerrojo);
+                return 0;
+            }
+            ag = rc->agujas;
+            n_ag = rc->agujas_n;
+            rc->agujas_usos++;
+            prestado = 1;
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+        } else {
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+        }
+    }
+    if (!prestado) {
+        if (agujas_construir(r, m, &propio, &n_ag) != 1) {
+            free(propio);
+            return 0;
+        }
+        ag = propio;
+    }
+
+    int ancho = c1 - c0 + 1;
+    int alto = r1 - r0;
+    if (ancho <= 0 || alto <= 0) {
+        if (prestado) {
+            pthread_mutex_lock(&rc->cache_cerrojo);
+            rc->agujas_usos--;
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+        }
+        free(propio);
+        return 1;
+    }
+    if ((size_t)ancho > SIZE_MAX / (size_t)alto / sizeof(float)) {
+        if (prestado) {
+            pthread_mutex_lock(&rc->cache_cerrojo);
+            rc->agujas_usos--;
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+        }
+        free(propio);
+        return 0;
+    }
+    float *area = a_calloc((size_t)ancho * (size_t)alto, sizeof(float));
+    if (!area) {
+        if (prestado) {
+            pthread_mutex_lock(&rc->cache_cerrojo);
+            rc->agujas_usos--;
+            pthread_mutex_unlock(&rc->cache_cerrojo);
+        }
+        free(propio);
+        return 0;
+    }
+
+    float fy0 = (float)r0, fy1 = (float)r1;
+    float fx0 = (float)c0, fx1 = (float)(c1 + 1);
+    for (int i = 0; i < n_ag; i++) {
+        const Aguja *a = &ag[i];
+        if (a->ymax < fy0 || a->ymin >= fy1 || a->xmax < fx0 || a->xmin >= fx1) continue;
+        aguja_acumula(area, ancho, r0, r1, c0, c1,
+                      (Punto){a->ax, a->ay}, (Punto){a->bx, a->by}, (double)a->w);
+    }
+
+    if (prestado) {
+        pthread_mutex_lock(&rc->cache_cerrojo);
+        rc->agujas_usos--;
+        pthread_mutex_unlock(&rc->cache_cerrojo);
+    }
+    free(propio);
 
     uint8_t alfas[256];
     for (int y = 0; y < alto; y++) {
@@ -2182,8 +2294,8 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
             float ar = fila[x];
             int alfa = 0;
             if (ar > 0.0f) {
-                double cov = 1.0 - exp(-(double)ar);
-                alfa = (int)(cov * 255.0 * (double)rz->opacidad + 0.5);
+                float cov = 1.0f - expf(-ar);
+                alfa = (int)(cov * 255.0f * rz->opacidad + 0.5f);
                 if (alfa > 255) alfa = 255;
                 if (alfa && rz->mascara)
                     alfa = div255(alfa * rz->mascara[(size_t)(r0 + y) * (size_t)rz->paso_mascara + (size_t)(c0 + x)]);
