@@ -473,8 +473,10 @@ static void prueba_uniones(void) {
     espera_alfa(redonda, 31, 7, 255, 0, "redonda: rellena el centro de la esquina");
     espera_alfa(bisel, 31, 7, 128, 1, "bisel: deja medio píxel en la diagonal");
 
-    // (32,7): el arco redondo llega y el bisel no.
-    espera_alfa(redonda, 32, 7, 255, 0, "redonda: cubre (32,7)");
+    // (32,7): el arco redondo llega (parcialmente: el área exacta del círculo
+    // dentro del píxel es ~0,94, y el polígono queda algo más dentro) y el
+    // bisel no.
+    espera_alfa(redonda, 32, 7, 224, 32, "redonda: cubre (32,7)");
     espera_alfa(bisel, 32, 7, 0, 0, "bisel: no cubre (32,7)");
 
     lienzo_libre(miter);
@@ -1186,6 +1188,41 @@ static void prueba_bandas(void) {
     lienzo_libre(fb);
 }
 
+// La memoria de dif/dif_neg se limpia entre bandas también cuando hay
+// devanados de los dos signos: el resultado por bandas coincide con el total.
+static void prueba_bandas_signos(void) {
+    Ruta *r = ruta_nueva();
+    // Cuadrado positivo y cuadrado de sentido contrario que lo solapa.
+    ruta_rect(r, 2, 2, 12, 12);
+    ruta_mover(r, 8, 8);
+    ruta_linea(r, 8, 18);
+    ruta_linea(r, 18, 18);
+    ruta_linea(r, 18, 8);
+    ruta_cerrar(r);
+
+    for (int regla = 0; regla < 2; regla++) {
+        ReglaRelleno rr = regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA;
+        Lienzo *completo = lienzo_nuevo(24, 24);
+        Pintor *pc = pintor_nuevo(completo);
+        pintor_rellenar(pc, r, rr);
+
+        Lienzo *bandas = lienzo_nuevo(24, 24);
+        Pintor *pb = pintor_nuevo(bandas);
+        pintor_rellenar_rango(pb, r, rr, 0, 7);
+        pintor_rellenar_rango(pb, r, rr, 7, 13);
+        pintor_rellenar_rango(pb, r, rr, 13, 24);
+        comprueba(lienzos_iguales(completo, bandas),
+                  regla ? "bandas con signos (par-impar): coinciden con el total"
+                        : "bandas con signos (no nula): coinciden con el total");
+
+        pintor_libre(pc);
+        pintor_libre(pb);
+        lienzo_libre(completo);
+        lienzo_libre(bandas);
+    }
+    ruta_libre(r);
+}
+
 // La memoria de relleno que se conserva en el pintor no arrastra restos entre
 // dibujos: rellenar dos formas seguidas da lo mismo que estrenar pintor.
 static void prueba_memoria_reutilizada(void) {
@@ -1289,6 +1326,7 @@ int main(void) {
     prueba_a_rgb();
     prueba_a_rgb_ancho();
     prueba_bandas();
+    prueba_bandas_signos();
     prueba_memoria_reutilizada();
     prueba_bandas_trazo();
     if (fallos == 0) {

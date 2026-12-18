@@ -22,6 +22,16 @@
 //
 // El recorte preciso vive en la pila del rasterizador, por lienzo. Al entrar en
 // un grupo se hereda la caja del recorte, no su forma exacta.
+//
+// Máscaras suaves (/SMask): el formulario /G se pinta en un lienzo de la reserva
+// del mismo tamaño que el del grupo y se guarda como un canal gris que
+// trans_componer aplica al cerrar. El valor es la luminancia del color
+// premultiplicado, 0,3 R + 0,59 G + 0,11 B (con /S /Alpha, el alfa). Los pesos
+// suman 1, así que sobre un color premultiplicado la fórmula ya lleva el alfa.
+// Límites: el formulario se ajusta al grupo con su /BBox (no se conoce la CTM
+// con que se aplicó la máscara, así que un grupo girado o torcido sale
+// aproximado); su /Group no se abre (ni /CS ni /I); una /SMask que sea imagen no
+// se aplica; y si no se puede pintar, el grupo se compone sin máscara.
 #ifndef ANACLETO_DISPOSITIVO_H
 #define ANACLETO_DISPOSITIVO_H
 

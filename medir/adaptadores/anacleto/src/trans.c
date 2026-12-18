@@ -30,7 +30,7 @@ static int neon_activo = 1;
 #define NEON_ACTIVO() 0
 #endif
 
-#ifdef TRANS_PRUEBAS
+#ifdef ANACLETO_PRUEBAS
 void trans_ruta_neon(int activo) {
 #if TRANS_NEON
     neon_activo = activo ? 1 : 0;
@@ -698,6 +698,28 @@ void trans_mascara_suave(LienzoTrans *l, const MascaraSuave *m) {
         }
         memset(f + (size_t)ancho * 4, 0, (size_t)(l->ancho - ancho) * 4);
     }
+}
+
+MascaraSuave trans_mascara_de_lienzo(LienzoTrans *l, int ancho, int alto, int luminancia) {
+    MascaraSuave m = {0, 0, 0, NULL};
+    if (!lienzo_valido(l)) return m;
+    if (ancho > l->ancho) ancho = l->ancho;
+    if (alto > l->alto) alto = l->alto;
+    if (ancho <= 0 || alto <= 0) return m;
+    for (int y = 0; y < alto; y++) {
+        uint8_t *f = l->datos + (ptrdiff_t)y * l->zancada;
+        // El valor se escribe en el primer byte del píxel x, que ya se leyó:
+        // x <= 4x, así que nunca pisa un píxel que falte por leer.
+        for (int x = 0; x < ancho; x++) {
+            const uint8_t *p = f + (size_t)x * 4;
+            f[x] = luminancia ? trans_luminancia(p[0], p[1], p[2]) : p[3];
+        }
+    }
+    m.ancho = ancho;
+    m.alto = alto;
+    m.zancada = l->zancada;
+    m.datos = l->datos;
+    return m;
 }
 
 // ------------------------------------------------------------------ ventanas

@@ -942,7 +942,7 @@ static void prueba_utilidades(void) {
 
 // ------------------------------------------------------------------ NEON
 
-#ifdef TRANS_PRUEBAS
+#ifdef ANACLETO_PRUEBAS
 static void prueba_neon(void) {
     enum { N = 257 };  // píxeles: bytes que no son múltiplo de 16
     uint8_t escalar[N * 4], neon[N * 4], fuente8[N * 4];
@@ -1046,7 +1046,7 @@ int main(void) {
     prueba_grupos();
     prueba_reutilizacion();
     prueba_utilidades();
-#ifdef TRANS_PRUEBAS
+#ifdef ANACLETO_PRUEBAS
     prueba_neon();
 #endif
     printf("%d comprobaciones, %d fallos\n", total, fallos);

@@ -139,7 +139,7 @@ typedef struct {
     int n_clips;
 } Grabador;
 
-static void apunta_punto(Grabador *g, const Ruta *ruta) {
+static void apunta_punto(Grabador *g, const RutaContenido *ruta) {
     if (!ruta || ruta->n == 0 || g->n_puntos >= MAX_APUNTES) return;
     g->puntos[g->n_puntos++] = ruta->seg[0].p0;
 }
@@ -151,7 +151,7 @@ static void apunta_clip(Grabador *g, const Clip *clip) {
     g->n_clips++;
 }
 
-static void cb_rellenar(void *ctx, const Ruta *ruta, int regla, Color color,
+static void cb_rellenar(void *ctx, const RutaContenido *ruta, int regla, Color color,
                         double opacidad, const Clip *clip) {
     Grabador *g = ctx;
     (void)regla;
@@ -162,7 +162,7 @@ static void cb_rellenar(void *ctx, const Ruta *ruta, int regla, Color color,
     apunta_clip(g, clip);
 }
 
-static void cb_trazar(void *ctx, const Ruta *ruta, Color color, double opacidad,
+static void cb_trazar(void *ctx, const RutaContenido *ruta, Color color, double opacidad,
                       double grosor, int extremo, int union_, double inglete,
                       const double *guion, int n_guion, double fase, const Clip *clip) {
     Grabador *g = ctx;
@@ -180,7 +180,7 @@ static void cb_trazar(void *ctx, const Ruta *ruta, Color color, double opacidad,
     apunta_clip(g, clip);
 }
 
-static void cb_recortar(void *ctx, const Ruta *ruta, int regla) {
+static void cb_recortar(void *ctx, const RutaContenido *ruta, int regla) {
     Grabador *g = ctx;
     (void)ruta;
     (void)regla;
@@ -344,6 +344,9 @@ static void prueba_diez_megas(void) {
 
 static void prueba_qq_profundo(void) {
     Buf b = {0};
+    // Color de fuera: tras los 10.000 Q el estado debe volver a este rojo, no
+    // quedarse en el verde que se fija dentro.
+    b_texto(&b, "1 0 0 rg ");
     for (int i = 0; i < 10000; i++) b_texto(&b, "q ");
     b_texto(&b, "2 0 0 2 0 0 cm 0 1 0 rg ");
     for (int i = 0; i < 10000; i++) b_texto(&b, "Q ");

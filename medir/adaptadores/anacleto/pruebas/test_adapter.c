@@ -10,7 +10,18 @@
 // El PDF mínimo se escribe a mano en un fichero temporal: xref clásica, dos
 // páginas con cajas distintas, /Rotate 90 y /UserUnit 2 en la segunda.
 
+// En macOS, _POSIX_C_SOURCE deja sin declarar las extensiones BSD como
+// mkdtemp(); _DARWIN_C_SOURCE expone todo lo de Darwin (POSIX incluido). En el
+// resto de sistemas basta con POSIX 2008, que es donde vive mkdtemp().
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#else
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 
 #include <errno.h>
 #include <signal.h>

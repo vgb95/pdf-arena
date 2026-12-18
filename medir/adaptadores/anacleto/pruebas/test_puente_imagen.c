@@ -150,7 +150,10 @@ static PdfDoc *abrir_buf(const Buf *b, const char *que) {
     PdfDoc *d = NULL;
     AEstado e = pdf_abrir(t.ruta, &d);
     temporal_borrar(&t);
-    if (e != A_OK || !d) fprintf(stderr, "FALLO abriendo %s (%d)\n", que, (int)e);
+    if (e != A_OK || !d) {
+        fprintf(stderr, "FALLO abriendo %s (%d)\n", que, (int)e);
+        return NULL;
+    }
     return d;
 }
 
@@ -318,7 +321,8 @@ static void prueba_indexed(void) {
     COMPROBAR_IGUAL(f.n_entradas, 2);
     COMPROBAR_IGUAL(f.componentes, 1);
     COMPROBAR(f.espacio == IM_ESPACIO_RGB);
-    COMPROBAR(f.paleta != NULL && f.n_paleta == 6);
+    COMPROBAR(f.paleta != NULL);
+    COMPROBAR_IGUAL(f.n_paleta, 6);
     if (f.paleta) {
         COMPROBAR(f.paleta[0] == 255 && f.paleta[1] == 0 && f.paleta[2] == 0);
         COMPROBAR(f.paleta[3] == 0 && f.paleta[4] == 255 && f.paleta[5] == 0);
@@ -343,7 +347,10 @@ static void prueba_paleta_larga(void) {
     FuenteImagen f;
     COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
     COMPROBAR_IGUAL(f.n_entradas, 2);
-    COMPROBAR_IGUAL(f.n_paleta, 9);
+    // La cadena tiene 8 bytes: sobran 2 para las 2 entradas RGB, y se declaran
+    // todos, no solo los que se usarían (2 x 3 = 6).
+    COMPROBAR_IGUAL(f.n_paleta, 8);
+    if (f.paleta) COMPROBAR(f.paleta[7] == 2);
     liberar_fuente(&f);
     pdf_cerrar(d);
 }
@@ -366,7 +373,8 @@ static void prueba_mascara(void) {
     COMPROBAR(f.espacio == IM_ESPACIO_GRAY);
     COMPROBAR_IGUAL(f.n_decodifica, 2);
     COMPROBAR(f.relleno.a == 1.0f);
-    COMPROBAR(f.datos != NULL && f.n_datos == 1);
+    COMPROBAR(f.datos != NULL);
+    COMPROBAR_IGUAL(f.n_datos, 1);
     liberar_fuente(&f);
     pdf_cerrar(d);
 }
@@ -396,7 +404,8 @@ static void prueba_smask(void) {
     if (f.smask) {
         COMPROBAR_IGUAL(f.smask->ancho, 1);
         COMPROBAR_IGUAL(f.smask->bpc, 8);
-        COMPROBAR(f.smask->datos != NULL && f.smask->n_datos == 1);
+        COMPROBAR(f.smask->datos != NULL);
+        COMPROBAR_IGUAL(f.smask->n_datos, 1);
         if (f.smask->datos) COMPROBAR(f.smask->datos[0] == 128);
         COMPROBAR(f.smask->smask == NULL);
         COMPROBAR(f.smask->decodifica != NULL && f.smask->decodifica[0] == 0.0);
@@ -471,7 +480,6 @@ static void prueba_filtros(void) {
 }
 
 static void prueba_longitudes(void) {
-    static const uint8_t uno[1] = {0};
     static const uint8_t cuatro[4] = {0, 0, 0, 0};
     static const uint8_t tres[3] = {0, 0, 0};
     Buf c[3] = {{0}, {0}, {0}};

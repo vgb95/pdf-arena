@@ -92,7 +92,7 @@ static void arena_rebobina(Arena *a, MarcaArena m) {
 // decodificado por PdfObj y es dueña de esos datos hasta termina.
 
 typedef struct {
-    PdfObj *objeto;
+    const PdfObj *objeto;
     uint8_t *datos;
     size_t n;
 } FlujoCacheado;
@@ -115,7 +115,8 @@ static size_t hash_objeto(const PdfObj *o) {
     return (size_t)x;
 }
 
-static int cache_busca(const CacheFlujos *c, PdfObj *o, const uint8_t **datos, size_t *n) {
+static int cache_busca(const CacheFlujos *c, const PdfObj *o, const uint8_t **datos,
+                       size_t *n) {
     if (!c->capacidad) return 0;
     size_t i = hash_objeto(o) & (c->capacidad - 1);
     while (c->tabla[i].objeto) {
@@ -131,7 +132,7 @@ static int cache_busca(const CacheFlujos *c, PdfObj *o, const uint8_t **datos, s
 
 // Devuelve 1 si la caché se queda con `datos`; 0 si quien llama sigue siendo su
 // dueño (falló el crecimiento o ya había una entrada para ese objeto).
-static int cache_guarda(CacheFlujos *c, PdfObj *o, uint8_t *datos, size_t n) {
+static int cache_guarda(CacheFlujos *c, const PdfObj *o, uint8_t *datos, size_t n) {
     if (n > CACHE_BYTES_MAX - c->bytes) return 0;
     if (c->usadas * 4 >= c->capacidad * 3) {
         size_t ncap = c->capacidad ? c->capacidad * 2 : 64;
@@ -650,12 +651,12 @@ typedef struct {
     int n_guion;
     int extremo, union_;
     double opacidad_r, opacidad_t;
-    PdfObj *smask;
+    const PdfObj *smask;
     int smask_lum;
     Matriz tm, tlm;
     double tam_fuente;
     char fuente[64];
-    PdfObj *fuente_obj;
+    const PdfObj *fuente_obj;
     double interletra, interpalabra, escala_h, subida, leading;
     int modo_render;
     size_t n_recortes;
@@ -668,7 +669,7 @@ typedef struct {
 
 typedef struct {
     Lexico lex;
-    PdfObj *recursos;
+    const PdfObj *recursos;
     int cierra_q;
     int cierra_grupo;
     int n_estado_base;
@@ -694,7 +695,7 @@ typedef struct {
     Valor *pila;
     int n_pila, cap_pila;
 
-    Ruta camino;
+    RutaContenido camino;
     Punto actual, inicio;
 
     Recorte *recortes;
@@ -707,7 +708,7 @@ typedef struct {
     int64_t operaciones, limite_operaciones;
     int profundidad_maxima;
 
-    PdfObj *mascara_actual;
+    const PdfObj *mascara_actual;
     int cerrando;
 
     AEstado error;
@@ -720,41 +721,41 @@ typedef struct {
 
 // ------------------------------------------------------------------ auxiliares
 
-static PdfObj *resuelve(Interprete *it, PdfObj *o) {
+static const PdfObj *resuelve(Interprete *it, const PdfObj *o) {
     if (!o) return NULL;
     return it->doc ? pdf_resolver(it->doc, o) : o;
 }
 
-static PdfObj *dict_get(PdfObj *o, const char *clave) {
+static const PdfObj *dict_get(const PdfObj *o, const char *clave) {
     if (!o) return NULL;
     PdfTipo t = pdf_tipo(o);
     if (t != PDF_DICT && t != PDF_STREAM) return NULL;
     return pdf_dict_get(o, clave);
 }
 
-static PdfObj *dget(Interprete *it, PdfObj *o, const char *clave) {
+static const PdfObj *dget(Interprete *it, const PdfObj *o, const char *clave) {
     o = resuelve(it, o);
     return resuelve(it, dict_get(o, clave));
 }
 
-static const char *nombre_de(PdfObj *o) {
+static const char *nombre_de(const PdfObj *o) {
     return (o && pdf_tipo(o) == PDF_NOMBRE) ? pdf_nombre(o) : NULL;
 }
 
-static double num_de(PdfObj *o, double defecto) {
+static double num_de(const PdfObj *o, double defecto) {
     return (o && pdf_tipo(o) == PDF_NUM) ? pdf_num(o, defecto) : defecto;
 }
 
-static int bool_de(PdfObj *o, int defecto) {
+static int bool_de(const PdfObj *o, int defecto) {
     return (o && pdf_tipo(o) == PDF_BOOL) ? pdf_bool(o, defecto) : defecto;
 }
 
-static Matriz matriz_de(PdfObj *o) {
+static Matriz matriz_de(const PdfObj *o) {
     Matriz m = matriz_identidad();
     if (o && pdf_tipo(o) == PDF_ARRAY && pdf_array_len(o) >= 6) {
         double v[6];
         for (int i = 0; i < 6; i++) {
-            PdfObj *x = pdf_array_get(o, i);
+            const PdfObj *x = pdf_array_get(o, i);
             v[i] = x && pdf_tipo(x) == PDF_NUM ? pdf_num(x, 0) : 0;
         }
         m = (Matriz){v[0], v[1], v[2], v[3], v[4], v[5]};
@@ -762,11 +763,11 @@ static Matriz matriz_de(PdfObj *o) {
     return m;
 }
 
-static int rect_de(PdfObj *o, Rect *r) {
+static int rect_de(const PdfObj *o, Rect *r) {
     if (!o || pdf_tipo(o) != PDF_ARRAY || pdf_array_len(o) < 4) return 0;
     double v[4];
     for (int i = 0; i < 4; i++) {
-        PdfObj *x = pdf_array_get(o, i);
+        const PdfObj *x = pdf_array_get(o, i);
         if (!x || pdf_tipo(x) != PDF_NUM) return 0;
         v[i] = pdf_num(x, 0);
     }
@@ -786,9 +787,9 @@ static Rect rect_transforma(Matriz m, Rect r) {
     return salida;
 }
 
-static PdfObj *recurso(Interprete *it, const char *categoria, const char *nombre) {
+static const PdfObj *recurso(Interprete *it, const char *categoria, const char *nombre) {
     if (it->n_marcos <= 0) return NULL;
-    PdfObj *rec = it->marcos[it->n_marcos - 1].recursos;
+    const PdfObj *rec = it->marcos[it->n_marcos - 1].recursos;
     return dget(it, dget(it, rec, categoria), nombre);
 }
 
@@ -947,7 +948,7 @@ static void analiza_nombre(const char *n, Espacio *e) {
     }
 }
 
-static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof) {
+static void analiza_espacio_obj(Interprete *it, const PdfObj *cs, Espacio *e, int prof) {
     memset(e, 0, sizeof *e);
     e->tipo = ESP_OTRO;
     e->componentes = 1;
@@ -960,14 +961,14 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
     if (pdf_tipo(cs) != PDF_ARRAY) return;
     int n = pdf_array_len(cs);
     if (n < 1) return;
-    PdfObj *f0 = resuelve(it, pdf_array_get(cs, 0));
+    const PdfObj *f0 = resuelve(it, pdf_array_get(cs, 0));
     if (!f0 || pdf_tipo(f0) != PDF_NOMBRE) return;
     const char *f = pdf_nombre(f0);
     if (!strcmp(f, "ICCBased")) {
         int nc = 3;
-        PdfObj *perfil = n > 1 ? resuelve(it, pdf_array_get(cs, 1)) : NULL;
+        const PdfObj *perfil = n > 1 ? resuelve(it, pdf_array_get(cs, 1)) : NULL;
         if (perfil) {
-            PdfObj *nn = dget(it, perfil, "N");
+            const PdfObj *nn = dget(it, perfil, "N");
             if (nn && pdf_tipo(nn) == PDF_NUM) nc = (int)pdf_num(nn, 0);
         }
         e->componentes = nc > 0 ? nc : 1;
@@ -985,7 +986,7 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
         e->comp_base = base.componentes > 0 ? base.componentes : 1;
         e->hival = 255;
         if (n > 2) {
-            PdfObj *h = resuelve(it, pdf_array_get(cs, 2));
+            const PdfObj *h = resuelve(it, pdf_array_get(cs, 2));
             if (h && pdf_tipo(h) == PDF_NUM) {
                 // hival es un índice de paleta: se acota en double antes de
                 // convertirlo (un valor enorme no debe desbordar el int).
@@ -996,7 +997,7 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
             }
         }
         if (n > 3) {
-            PdfObj *p = resuelve(it, pdf_array_get(cs, 3));
+            const PdfObj *p = resuelve(it, pdf_array_get(cs, 3));
             if (p && pdf_tipo(p) == PDF_CADENA) {
                 size_t np = 0;
                 const uint8_t *q = pdf_cadena(p, &np);
@@ -1025,7 +1026,7 @@ static void analiza_espacio_obj(Interprete *it, PdfObj *cs, Espacio *e, int prof
     if (!strcmp(f, "Separation") || !strcmp(f, "DeviceN")) {
         e->componentes = 1;
         if (!strcmp(f, "DeviceN") && n > 1) {
-            PdfObj *nombres = resuelve(it, pdf_array_get(cs, 1));
+            const PdfObj *nombres = resuelve(it, pdf_array_get(cs, 1));
             int k = nombres && pdf_tipo(nombres) == PDF_ARRAY ? pdf_array_len(nombres) : 1;
             if (k > 0) e->componentes = k;
         }
@@ -1056,7 +1057,7 @@ static void analiza_espacio_valor(Interprete *it, const Valor *v, Espacio *e, in
     e->componentes = 1;
     if (!v || prof > 8) return;
     if (v->tipo == V_NOMBRE) {
-        PdfObj *cs = recurso(it, "ColorSpace", (const char *)v->u.texto.p);
+        const PdfObj *cs = recurso(it, "ColorSpace", (const char *)v->u.texto.p);
         if (cs) analiza_espacio_obj(it, cs, e, prof);
         else analiza_nombre((const char *)v->u.texto.p, e);
         return;
@@ -1125,7 +1126,7 @@ static void analiza_espacio_valor(Interprete *it, const Valor *v, Espacio *e, in
 
 // ------------------------------------------------------------------ recortes
 
-static void clip_registra(Interprete *it, const Ruta *r, int regla) {
+static void clip_registra(Interprete *it, const RutaContenido *r, int regla) {
     if (it->n_recortes == it->cap_recortes) {
         size_t ncap = it->cap_recortes ? it->cap_recortes * 2 : 8;
         Recorte *nuevo = (Recorte *)arena_toma(&it->arena, ncap * sizeof(Recorte));
@@ -1145,8 +1146,8 @@ static void clip_registra(Interprete *it, const Ruta *r, int regla) {
 }
 
 // Copia la ruta a la arena de recortes (se rebobina al salir del ámbito).
-static void clip_apunta(Interprete *it, const Ruta *r, int regla) {
-    Ruta *c = (Ruta *)arena_toma(&it->arena_clip, sizeof(Ruta));
+static void clip_apunta(Interprete *it, const RutaContenido *r, int regla) {
+    RutaContenido *c = (RutaContenido *)arena_toma(&it->arena_clip, sizeof(RutaContenido));
     if (!c) {
         it->error = A_ERR_MEMORIA;
         return;
@@ -1317,19 +1318,19 @@ static void copia_nombre(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
-static int fuente_type0(PdfObj *f) {
+static int fuente_type0(const PdfObj *f) {
     const char *s = nombre_de(dict_get(f, "Subtype"));
     return s && strcmp(s, "Type0") == 0;
 }
 
-static double ancho_simple(Interprete *it, PdfObj *f, unsigned code) {
+static double ancho_simple(Interprete *it, const PdfObj *f, unsigned code) {
     double w = 0;
-    PdfObj *first = dget(it, f, "FirstChar");
-    PdfObj *widths = dget(it, f, "Widths");
+    const PdfObj *first = dget(it, f, "FirstChar");
+    const PdfObj *widths = dget(it, f, "Widths");
     if (widths && pdf_tipo(widths) == PDF_ARRAY && first && pdf_tipo(first) == PDF_NUM) {
         int idx = (int)code - (int)pdf_num(first, 0);
         if (idx >= 0 && idx < pdf_array_len(widths)) {
-            PdfObj *o = resuelve(it, pdf_array_get(widths, idx));
+            const PdfObj *o = resuelve(it, pdf_array_get(widths, idx));
             if (o && pdf_tipo(o) == PDF_NUM) w = pdf_num(o, 0);
         }
     }
@@ -1338,38 +1339,38 @@ static double ancho_simple(Interprete *it, PdfObj *f, unsigned code) {
     return w;
 }
 
-static double ancho_type0(Interprete *it, PdfObj *f, unsigned code) {
+static double ancho_type0(Interprete *it, const PdfObj *f, unsigned code) {
     double dw = 1000;
-    PdfObj *desc = dget(it, f, "DescendantFonts");
-    PdfObj *cid = NULL;
+    const PdfObj *desc = dget(it, f, "DescendantFonts");
+    const PdfObj *cid = NULL;
     if (desc && pdf_tipo(desc) == PDF_ARRAY)
         cid = resuelve(it, pdf_array_get(desc, 0));
     if (cid) {
         dw = num_de(dget(it, cid, "DW"), 1000);
-        PdfObj *w = dget(it, cid, "W");
+        const PdfObj *w = dget(it, cid, "W");
         if (w && pdf_tipo(w) == PDF_ARRAY) {
             int n = pdf_array_len(w);
             int i = 0;
             while (i + 1 < n) {
-                PdfObj *a = resuelve(it, pdf_array_get(w, i));
+                const PdfObj *a = resuelve(it, pdf_array_get(w, i));
                 if (!a || pdf_tipo(a) != PDF_NUM) {
                     i++;
                     continue;
                 }
                 int c1 = (int)pdf_num(a, 0);
-                PdfObj *b = resuelve(it, pdf_array_get(w, i + 1));
+                const PdfObj *b = resuelve(it, pdf_array_get(w, i + 1));
                 if (b && pdf_tipo(b) == PDF_ARRAY) {
                     if ((int)code >= c1) {
                         int idx = (int)code - c1;
                         if (idx < pdf_array_len(b)) {
-                            PdfObj *o = resuelve(it, pdf_array_get(b, idx));
+                            const PdfObj *o = resuelve(it, pdf_array_get(b, idx));
                             if (o && pdf_tipo(o) == PDF_NUM) return pdf_num(o, 0);
                         }
                     }
                     i += 2;
                 } else if (b && pdf_tipo(b) == PDF_NUM && i + 2 < n) {
                     int c2 = (int)pdf_num(b, 0);
-                    PdfObj *c = resuelve(it, pdf_array_get(w, i + 2));
+                    const PdfObj *c = resuelve(it, pdf_array_get(w, i + 2));
                     if ((int)code >= c1 && (int)code <= c2 && c && pdf_tipo(c) == PDF_NUM)
                         return pdf_num(c, 0);
                     i += 3;
@@ -1400,7 +1401,11 @@ static void mostrar(Interprete *it, const unsigned char *s, size_t n) {
         t.fuente_obj = e->fuente_obj;
         t.tamano = e->tam_fuente;
         Matriz esc = {e->tam_fuente * e->escala_h, 0, 0, e->tam_fuente, 0, e->subida};
-        t.matriz = matriz_mul(e->ctm, matriz_mul(e->tm, esc));
+        // Trm = Tfs · Tm · CTM, en ese orden: el escalado de la fuente se aplica
+        // al glifo primero, luego la matriz de texto y por último la CTM.
+        // (matriz_mul compone como el producto de filas: el primer operando se
+        // aplica antes que el segundo.)
+        t.matriz = matriz_mul(matriz_mul(esc, e->tm), e->ctm);
         t.cadena = s;
         t.n = n;
         t.color = e->relleno;
@@ -1477,7 +1482,7 @@ static void reconciliar_mascara(Interprete *it) {
         it->mascara_actual = NULL;
         return;
     }
-    PdfObj *deseada = it->estado.smask;
+    const PdfObj *deseada = it->estado.smask;
     if (deseada == it->mascara_actual) return;
     if (it->mascara_actual && it->disp->grupo_fin) it->disp->grupo_fin(it->ctx);
     it->mascara_actual = deseada;
@@ -1492,9 +1497,9 @@ static void reconciliar_mascara(Interprete *it) {
     }
 }
 
-static void aplica_extgstate(Interprete *it, PdfObj *eg) {
+static void aplica_extgstate(Interprete *it, const PdfObj *eg) {
     Estado *e = &it->estado;
-    PdfObj *o;
+    const PdfObj *o;
     o = dget(it, eg, "CA");
     if (o && pdf_tipo(o) == PDF_NUM) e->opacidad_t = pdf_num(o, 0);
     o = dget(it, eg, "ca");
@@ -1509,12 +1514,12 @@ static void aplica_extgstate(Interprete *it, PdfObj *eg) {
     if (o && pdf_tipo(o) == PDF_NUM) e->inglete = pdf_num(o, 0);
     o = dget(it, eg, "D");
     if (o && pdf_tipo(o) == PDF_ARRAY && pdf_array_len(o) >= 2) {
-        PdfObj *arr = pdf_array_get(o, 0);
-        PdfObj *fase = pdf_array_get(o, 1);
+        const PdfObj *arr = pdf_array_get(o, 0);
+        const PdfObj *fase = pdf_array_get(o, 1);
         int k = arr && pdf_tipo(arr) == PDF_ARRAY ? pdf_array_len(arr) : 0;
         if (k > 16) k = 16;
         for (int i = 0; i < k; i++) {
-            PdfObj *x = pdf_array_get(arr, i);
+            const PdfObj *x = pdf_array_get(arr, i);
             e->guion[i] = x && pdf_tipo(x) == PDF_NUM ? pdf_num(x, 0) : 0;
         }
         e->n_guion = k;
@@ -1534,8 +1539,8 @@ static void aplica_extgstate(Interprete *it, PdfObj *eg) {
     }
     o = dget(it, eg, "Font");
     if (o && pdf_tipo(o) == PDF_ARRAY && pdf_array_len(o) >= 2) {
-        PdfObj *f = resuelve(it, pdf_array_get(o, 0));
-        PdfObj *tam = pdf_array_get(o, 1);
+        const PdfObj *f = resuelve(it, pdf_array_get(o, 0));
+        const PdfObj *tam = pdf_array_get(o, 1);
         if (f && pdf_tipo(f) == PDF_DICT) {
             e->fuente_obj = f;
             e->fuente[0] = 0;
@@ -1581,9 +1586,10 @@ static void op_color(Interprete *it, int trazo) {
 
 // ------------------------------------------------------------------ marcos
 
-static int empuja_marco(Interprete *it, const uint8_t *datos, size_t n, PdfObj *recursos,
-                        int cierra_q, int cierra_grupo, int n_estado_base,
-                        int n_pila_base, int profundo, int datos_libres) {
+static int empuja_marco(Interprete *it, const uint8_t *datos, size_t n,
+                        const PdfObj *recursos, int cierra_q, int cierra_grupo,
+                        int n_estado_base, int n_pila_base, int profundo,
+                        int datos_libres) {
     if (it->n_marcos == it->cap_marcos) {
         int ncap = it->cap_marcos ? it->cap_marcos * 2 : 8;
         Marco *nm = (Marco *)a_realloc(it->marcos, (size_t)ncap * sizeof(Marco));
@@ -1637,7 +1643,7 @@ static void cierra_marco(Interprete *it) {
 // ------------------------------------------------------------------ XObjects
 
 static void hacer_xobject(Interprete *it, const char *nombre) {
-    PdfObj *xo = recurso(it, "XObject", nombre);
+    const PdfObj *xo = recurso(it, "XObject", nombre);
     if (!xo) return;
     const char *sub = nombre_de(dget(it, xo, "Subtype"));
     if (sub && !strcmp(sub, "Image")) {
@@ -1681,7 +1687,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     Rect caja = {0, 0, 0, 0};
     int hay_caja = rect_de(dget(it, xo, "BBox"), &caja);
     if (hay_caja) {
-        Ruta ru;
+        RutaContenido ru;
         memset(&ru, 0, sizeof ru);
         ru.caja = rect_vacio();
         // Rectángulo de la caja tal cual (se transforma punto a punto).
@@ -1706,7 +1712,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     }
 
     int grupo = 0;
-    PdfObj *g = dget(it, xo, "Group");
+    const PdfObj *g = dget(it, xo, "Group");
     if (g && pdf_tipo(g) == PDF_DICT && it->disp->grupo_inicio) {
         const char *st = nombre_de(dget(it, g, "S"));
         if (!st || !strcmp(st, "Transparency")) {
@@ -1723,7 +1729,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
         }
     }
 
-    PdfObj *rec = dget(it, xo, "Resources");
+    const PdfObj *rec = dget(it, xo, "Resources");
     if (!rec) rec = it->marcos[it->n_marcos - 1].recursos;
     if (!empuja_marco(it, datos, n, rec, 1, grupo, n_estado_base, n_pila_base, prof,
                       datos_libres) &&
@@ -1921,7 +1927,7 @@ static void ejecuta(Interprete *it, const Token *t) {
         if (it->n_pila >= 1) {
             const Valor *v = valor_op(it, 1);
             if (v && v->tipo == V_NOMBRE) {
-                PdfObj *eg = recurso(it, "ExtGState", (const char *)v->u.texto.p);
+                const PdfObj *eg = recurso(it, "ExtGState", (const char *)v->u.texto.p);
                 if (eg) aplica_extgstate(it, eg);
             }
             it->n_pila--;
@@ -2185,7 +2191,7 @@ static void ejecuta(Interprete *it, const Token *t) {
         if (it->n_pila >= 1) {
             const Valor *v = valor_op(it, 1);
             if (v && v->tipo == V_NOMBRE && it->disp->sombreado) {
-                PdfObj *s = recurso(it, "Shading", (const char *)v->u.texto.p);
+                const PdfObj *s = recurso(it, "Shading", (const char *)v->u.texto.p);
                 if (s) {
                     Sombreado so;
                     so.objeto = s;
@@ -2354,7 +2360,7 @@ AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
     inicia(&it, documento, dispositivo, ctx, NULL);
     Rect caja = pdf_pagina_caja(pagina);
     if (!rect_vacio_p(caja)) it.caja_clip = caja;
-    PdfObj *recursos = resuelve(&it, pdf_pagina_recursos(pagina));
+    const PdfObj *recursos = resuelve(&it, pdf_pagina_recursos(pagina));
     size_t n_contenido = 0;
     uint8_t *contenido = pdf_pagina_contenido(pagina, &n_contenido);
     if (contenido && n_contenido)
@@ -2368,7 +2374,7 @@ AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
 }
 
 AEstado contenido_ejecutar_bytes(PdfDoc *documento, const uint8_t *datos, size_t n,
-                                 PdfObj *recursos, const Dispositivo *dispositivo,
+                                 const PdfObj *recursos, const Dispositivo *dispositivo,
                                  void *ctx, const AjustesContenido *ajustes) {
     if (!datos || !dispositivo) return A_ERR_FORMATO;
     Interprete it;

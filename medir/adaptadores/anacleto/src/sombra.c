@@ -23,7 +23,7 @@
 
 // ---------------------------------------------------------------- lienzo
 
-static inline int lienzo_valido(const LienzoSombra *l) {
+static inline int lienzo_sombra_valido(const LienzoSombra *l) {
     return l && l->datos && l->ancho > 0 && l->alto > 0 &&
            (l->canales == 1 || l->canales == 3 || l->canales == 4);
 }
@@ -941,7 +941,7 @@ static int tipo_valido(int t) {
 
 static AEstado pintar_def(LienzoSombra *l, const SombraDef *def, Matriz m, Rect clip,
                           FuncEval fn, void *fnctx) {
-    if (!def || !lienzo_valido(l) || !tipo_valido((int)def->tipo)) return A_ERR_FORMATO;
+    if (!def || !lienzo_sombra_valido(l) || !tipo_valido((int)def->tipo)) return A_ERR_FORMATO;
     int ix0, iy0, ix1, iy1;
     if (!rango_pixeles(clip, l->ancho, l->alto, &ix0, &iy0, &ix1, &iy1)) return A_OK;
     switch (def->tipo) {

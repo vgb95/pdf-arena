@@ -184,7 +184,7 @@ static void prueba_basica(void) {
                         FPAR("Rotate", f_num(90)), FPAR("Count", f_num(999)));
 
     Arbol *arb = NULL;
-    comprobar(arbol_abrir(doc(), raiz, &arb) == A_OK, "abre el árbol básico");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)raiz, &arb) == A_OK, "abre el árbol básico");
     if (!arb) return;
     comprobar(arbol_paginas(arb) == 4, "cuenta 4 páginas aunque /Count diga 999");
 
@@ -230,14 +230,14 @@ static void prueba_catalogo_y_vacio(void) {
     FNodo *catalogo = FDICT(FPAR("Type", f_nombre("Catalog")), FPAR("Pages", raiz));
 
     Arbol *arb = NULL;
-    comprobar(arbol_abrir(doc(), catalogo, &arb) == A_OK, "abre desde el catálogo");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)catalogo, &arb) == A_OK, "abre desde el catálogo");
     comprobar(arb && arbol_paginas(arb) == 1, "el catálogo lleva a su /Pages");
     arbol_cerrar(arb);
 
     // Un /Pages con /Kids vacío: cero páginas.
     FNodo *vacio = FDICT(FPAR("Type", f_nombre("Pages")), FPAR("Kids", f_array(NULL, 0)));
     arb = NULL;
-    comprobar(arbol_abrir(doc(), vacio, &arb) == A_OK, "abre un árbol vacío");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)vacio, &arb) == A_OK, "abre un árbol vacío");
     comprobar(arb && arbol_paginas(arb) == 0, "el árbol vacío tiene 0 páginas");
     Hoja h;
     comprobar(arbol_pagina(arb, 0, &h) == A_ERR_PAGINA, "en un árbol vacío no hay página 0");
@@ -246,7 +246,7 @@ static void prueba_catalogo_y_vacio(void) {
     // La raíz es ya una página suelta.
     FNodo *suelta = pagina_falsa();
     arb = NULL;
-    comprobar(arbol_abrir(doc(), suelta, &arb) == A_OK, "abre una página suelta");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)suelta, &arb) == A_OK, "abre una página suelta");
     comprobar(arb && arbol_paginas(arb) == 1, "la página suelta cuenta 1");
     if (arb && arbol_pagina(arb, 0, &h) == A_OK) {
         comprobar(h.caja.x1 == 612 && h.caja.y1 == 792, "sin MediaBox se usa carta");
@@ -263,7 +263,7 @@ static void prueba_ciclos(void) {
     raiz->items[0] = hijos;
 
     Arbol *arb = NULL;
-    comprobar(arbol_abrir(doc(), raiz, &arb) == A_OK, "abre un árbol con un ciclo");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)raiz, &arb) == A_OK, "abre un árbol con un ciclo");
     comprobar(arb && arbol_paginas(arb) == 1, "el ciclo no cuelga ni duplica páginas");
     arbol_cerrar(arb);
 
@@ -273,7 +273,7 @@ static void prueba_ciclos(void) {
     raiz2->items[0] = f_array((FNodo *[]){p2}, 1);
     p2->items[0] = f_array((FNodo *[]){pagina_falsa(), raiz2}, 2);
     arb = NULL;
-    comprobar(arbol_abrir(doc(), raiz2, &arb) == A_OK, "abre un ciclo de dos nodos");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)raiz2, &arb) == A_OK, "abre un ciclo de dos nodos");
     comprobar(arb && arbol_paginas(arb) == 1, "el ciclo de dos nodos termina");
     arbol_cerrar(arb);
 
@@ -281,7 +281,7 @@ static void prueba_ciclos(void) {
     FNodo *repetida = pagina_falsa();
     FNodo *compartida = FDICT(FPAR("Kids", f_array((FNodo *[]){repetida, repetida}, 2)));
     arb = NULL;
-    comprobar(arbol_abrir(doc(), compartida, &arb) == A_OK, "abre un subárbol compartido");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)compartida, &arb) == A_OK, "abre un subárbol compartido");
     comprobar(arb && arbol_paginas(arb) == 1, "el nodo repetido se cuenta una vez");
     arbol_cerrar(arb);
 }
@@ -297,7 +297,7 @@ static void prueba_rotaciones_y_cajas(void) {
     FNodo *raiz = FDICT(FPAR("Kids", f_array((FNodo *[]){r1, r2, r3, invertida, corta, fuera}, 6)));
 
     Arbol *arb = NULL;
-    comprobar(arbol_abrir(doc(), raiz, &arb) == A_OK, "abre el árbol de rotaciones");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)raiz, &arb) == A_OK, "abre el árbol de rotaciones");
     if (!arb) return;
     Hoja h;
     comprobar(arbol_pagina(arb, 0, &h) == A_OK && h.rotacion == 270, "-90 se normaliza a 270");
@@ -341,7 +341,7 @@ static void prueba_cadena(void) {
     FNodo *raiz = cadena_profunda(PROFUNDIDAD, paginas);
 
     Arbol *arb = NULL;
-    comprobar(arbol_abrir(doc(), raiz, &arb) == A_OK, "abre una cadena de 250.000 nodos");
+    comprobar(arbol_abrir(doc(), (const PdfObj *)raiz, &arb) == A_OK, "abre una cadena de 250.000 nodos");
     if (!arb) return;
     comprobar(arbol_paginas(arb) == PROFUNDIDAD, "cuenta las 250.000 páginas de la cadena");
 

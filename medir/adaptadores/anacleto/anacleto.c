@@ -3,22 +3,39 @@
 //   anacleto FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 //
 // Abre el documento una vez, construye el índice del árbol de páginas y, por
-// cada página pedida, mide el tiempo de localizarla y calcular su tamaño,
-// informa en puntos y en píxeles (con el lado mayor a LADO_PX) y guarda
-// PREFIJO_pN.ppm.
+// cada página pedida, la localiza, dibuja su contenido en un lienzo del tamaño
+// pedido (lado mayor a LADO_PX) y guarda PREFIJO_pN.ppm.
+//
+// El evento `pagina` lleva el tiempo de localizar y dibujar; el volcado del PPM
+// va después y queda fuera de la medición, como en los demás adaptadores.
+//
+// La matriz inicial del dispositivo lleva el espacio de usuario del PDF al de
+// píxeles: recorta la caja visible, aplica /UserUnit una sola vez, gira según
+// /Rotate y voltea la y (el PDF crece hacia arriba; el lienzo, hacia abajo).
 //
 // El índice de arbol.h es la vía para documentos con muchísimas páginas: su
 // árbol puede ser una cadena degenerada de 1 M de niveles, y tras un único
 // recorrido pedir la página n es O(1) (12 bytes por página en el índice). Si el
 // índice no se puede construir, se usa pdf_pagina, que recorre el árbol desde
-// la raíz en cada petición. En documentos normales el coste es el mismo (un
-// recorrido) y en los enormes el índice ahorra uno por página pedida.
-//
-// Todavía no hay dispositivo de dibujo conectado: el PPM sale con el fondo
-// blanco (ver el TODO del bucle de páginas).
+// la raíz en cada petición. El dibujo necesita un PdfPagina (contenido y
+// recursos), que el índice no da, así que con él se abre la página aparte.
 //
 // Respeta SIGTERM (y SIGINT): sale con 128+señal (143 con SIGTERM, 130 con
 // SIGINT) sin dejar ficheros temporales a medias.
+
+// Macros de características antes de cualquier cabecera del sistema: con
+// -std=c11 estricto, glibc esconde clock_gettime (comun.h) y sigaction, salvo
+// que se pidan; en macOS las expone _DARWIN_C_SOURCE. Se respeta lo que ya
+// venga definido, como hace ppm.c.
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#else
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 
 #include <signal.h>
 
@@ -31,8 +48,27 @@
 #include "anacleto.h"
 #undef ahora
 
+// contenido.h y raster.h definen cada uno Ruta y ReglaRelleno. Se incluye
+// primero contenido.h con los nombres renombrados (lo mismo que hace
+// dispositivo.c), después raster.h con los suyos y, al final, dispositivo.h
+// otra vez con el renombrado de contenido.h para que su declaración de
+// dispositivo_rellenar_patron hable del mismo tipo que su definición.
+#define Ruta RutaContenido
+#define ReglaRelleno ReglaRellenoContenido
+#include "contenido.h"
+#undef ReglaRelleno
+#undef Ruta
+
+#include "raster.h"
+
 #include "arbol.h"
+#include "hilos.h"
 #include "pdf.h"
+#include "ppm.h"
+
+#define Ruta RutaContenido
+#include "dispositivo.h"
+#undef Ruta
 
 static volatile sig_atomic_t senal_recibida = 0;
 
@@ -66,41 +102,28 @@ static const char *mensaje_estado(AEstado e) {
     return "error desconocido";
 }
 
-// Escribe un PPM P6 blanco de w×h. Escribe en un temporal y renombra al final:
-// si llega SIGTERM a mitad, no queda un PPM a medias.
+// Matriz del espacio de usuario del PDF al de píxeles del lienzo.
 //
-// TODO: conectar el dispositivo de dibujo. Cuando esté, esta función recibirá el
-// lienzo ya dibujado (raster.h: Lienzo y lienzo_a_rgb) en vez de rellenar de
-// blanco. El dibujo irá antes del evento `pagina` (su tiempo se mide) y el
-// volcado a PPM después (fuera de la medición), como pide el protocolo.
-static int guardar_blanco(const char *ruta, int w, int h) {
-    if (senal_recibida) return 1;
-    char temporal[4200];
-    int largo = snprintf(temporal, sizeof temporal, "%s.tmp", ruta);
-    if (largo < 0 || (size_t)largo >= sizeof temporal) return 1;
-    FILE *f = fopen(temporal, "wb");
-    if (!f) return 1;
-    int mal = 0;
-    if (fprintf(f, "P6\n%d %d\n255\n", w, h) < 0) mal = 1;
-    unsigned char *fila = mal ? NULL : a_malloc((size_t)w * 3);
-    if (!mal && !fila) mal = 1;
-    if (fila) memset(fila, 0xff, (size_t)w * 3);  // blanco
-    for (int y = 0; !mal && y < h; y++) {
-        if (senal_recibida) { mal = 1; break; }
-        if (fwrite(fila, 1, (size_t)w * 3, f) != (size_t)w * 3) mal = 1;
+// `caja` es la caja visible en puntos (ya con /UserUnit), `escala` el factor de
+// píxeles por punto del lado mayor y `userunit` el /UserUnit: el contenido viene
+// en unidades de usuario, así que se vuelve a meter en la escala. Con la
+// rotación de /Rotate (giro horario de la página al mostrarla) la caja se lleva
+// a [0, ancho]×[0, alto] del lienzo, con la y volteada.
+static Matriz matriz_pagina(Rect caja, int rotacion, double escala, double userunit) {
+    double k = escala * userunit;
+    switch (rotacion) {
+        case 90:
+            // La orilla izquierda de la página pasa a ser la de arriba.
+            return (Matriz){0, k, k, 0, -caja.y0 * escala, -caja.x0 * escala};
+        case 180:
+            // Media vuelta: la esquina inferior izquierda acaba arriba a la derecha.
+            return (Matriz){-k, 0, 0, k, caja.x1 * escala, -caja.y0 * escala};
+        case 270:
+            // 270 en horario es 90 en antihorario: la orilla derecha va arriba.
+            return (Matriz){0, -k, -k, 0, caja.y1 * escala, caja.x1 * escala};
+        default:
+            return (Matriz){k, 0, 0, -k, -caja.x0 * escala, caja.y1 * escala};
     }
-    free(fila);
-    if (!mal && senal_recibida) mal = 1;
-    if (fclose(f) != 0) mal = 1;
-    if (mal) {
-        remove(temporal);
-        return 1;
-    }
-    if (rename(temporal, ruta) != 0) {
-        remove(temporal);
-        return 1;
-    }
-    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -158,14 +181,13 @@ int main(int argc, char **argv) {
             fallos++;
             continue;
         }
+
         t = ahora();
-        Rect caja = rect_vacio();
+        Rect caja = rect_vacio();  // caja visible en puntos (/UserUnit ya aplicado)
         int rotacion = 0;
         double userunit = 1;
         PdfPagina *pag = NULL;
         if (arbol) {
-            // arbol_pagina numera desde 0; la arena, desde 1. La hoja se pone a
-            // cero antes por si el compilador no ve que solo se lee si va bien.
             Hoja hoja;
             memset(&hoja, 0, sizeof hoja);
             AEstado pe = arbol_pagina(arbol, p - 1, &hoja);
@@ -174,13 +196,23 @@ int main(int argc, char **argv) {
                 fallos++;
                 continue;
             }
-            caja = hoja.crop;  // /CropBox ∩ /MediaBox
-            if (rect_vacio_p(caja)) caja = hoja.caja;
+            Rect u = hoja.crop;  // /CropBox ∩ /MediaBox, en unidades de usuario
+            if (rect_vacio_p(u)) u = hoja.caja;
             rotacion = hoja.rotacion;
             userunit = hoja.userunit;
+            if (!isfinite(userunit) || userunit <= 0) userunit = 1;
+            // /UserUnit, una sola vez: el índice lo da aparte de la caja.
+            caja = (Rect){u.x0 * userunit, u.y0 * userunit, u.x1 * userunit, u.y1 * userunit};
+            // El dibujo necesita contenido y recursos, que solo da PdfPagina.
+            pag = pdf_pagina(doc, p);
+            if (!pag) {
+                evento_error("pagina", p, "no se pudo abrir la página para dibujar");
+                fallos++;
+                continue;
+            }
         } else {
-            // pdf.h numera las páginas desde 1, igual que la arena. pdf_pagina_caja
-            // ya aplica /UserUnit, así que aquí no se multiplica otra vez.
+            // pdf.h numera las páginas desde 1, igual que la arena, y
+            // pdf_pagina_caja ya aplica /UserUnit: aquí no se multiplica otra vez.
             pag = pdf_pagina(doc, p);
             if (!pag) {
                 evento_error("pagina", p, "no se pudo abrir la página");
@@ -189,12 +221,24 @@ int main(int argc, char **argv) {
             }
             caja = pdf_pagina_caja(pag);
             rotacion = pdf_pagina_rotacion(pag);
+            userunit = pdf_pagina_userunit(pag);
         }
+        // Localizar la página en un documento de 1 M de niveles puede tardar:
+        // si llegó una señal mientras, no se empieza a dibujar.
+        if (senal_recibida) {
+            pdf_pagina_libre(pag);
+            arbol_cerrar(arbol);
+            pdf_cerrar(doc);
+            return codigo_senal();
+        }
+
         double w = caja.x1 - caja.x0, h = caja.y1 - caja.y0;
-        if (!isfinite(w) || !isfinite(h) || w <= 0 || h <= 0) { w = 612; h = 792; }
+        if (!isfinite(w) || !isfinite(h) || w <= 0 || h <= 0) {
+            caja = (Rect){0, 0, 612, 792};
+            w = 612;
+            h = 792;
+        }
         if (!isfinite(userunit) || userunit <= 0) userunit = 1;
-        w *= userunit;  // de unidades de usuario a puntos
-        h *= userunit;
         rotacion = ((rotacion % 360) + 360) % 360;
         if (rotacion == 90 || rotacion == 270) {
             double aux = w;
@@ -205,28 +249,73 @@ int main(int argc, char **argv) {
         encajar(w, h, lado, &wpx, &hpx);
         if ((long long)wpx * hpx > 268435456) {  // 256 Mpx: con más no hay dibujo digno
             evento_error("pagina", p, "la página pide demasiados píxeles para este lado");
-            if (pag) pdf_pagina_libre(pag);
+            pdf_pagina_libre(pag);
             fallos++;
             continue;
         }
-        // TODO: dibujar la página aquí, antes del evento, para que su tiempo
-        // cuente: lienzo_nuevo(wpx, hpx), dispositivo_nuevo(lienzo, pool),
-        // contenido_ejecutar(doc, pag, dispositivo, ctx). Con el índice de arbol
-        // no hay PdfPagina; pdf.h todavía no da el contenido desde el objeto
-        // /Page, así que mientras tanto se abre con pdf_pagina solo para eso.
-        evento_pagina(p, ahora() - t, w, h, wpx, hpx);
 
+        // Lienzo transparente: el blanco del papel lo pone lienzo_a_rgb al
+        // volcar, así que una página sin contenido sale blanca.
+        Lienzo *lienzo = lienzo_nuevo(wpx, hpx);
+        if (!lienzo) {
+            evento_error("pagina", p, mensaje_estado(A_ERR_MEMORIA));
+            pdf_pagina_libre(pag);
+            fallos++;
+            continue;
+        }
+        Pool *pool = pool_nuevo(0);  // todos los núcleos (respeta ANACLETO_HILOS)
+        Dispositivo *disp = pool ? dispositivo_nuevo(lienzo, pool) : NULL;
+        if (!disp) {
+            evento_error("pagina", p, mensaje_estado(A_ERR_MEMORIA));
+            pool_libre(pool);
+            lienzo_libre(lienzo);
+            pdf_pagina_libre(pag);
+            fallos++;
+            continue;
+        }
+        dispositivo_documento(disp, doc);
+        dispositivo_matriz(disp, matriz_pagina(caja, rotacion, (double)lado / (w > h ? w : h),
+                                              userunit));
+        AEstado dibujo = contenido_ejecutar(doc, pag, disp, disp);
+        double tiempo = ahora() - t;
+        dispositivo_libre(disp);  // no libera el lienzo, que es de la página
+        pool_libre(pool);
+        pdf_pagina_libre(pag);
+        if (senal_recibida) {
+            lienzo_libre(lienzo);
+            arbol_cerrar(arbol);
+            pdf_cerrar(doc);
+            return codigo_senal();
+        }
+        if (dibujo != A_OK) {
+            evento_error("pagina", p, mensaje_estado(dibujo));
+            lienzo_libre(lienzo);
+            fallos++;
+            continue;
+        }
+        evento_pagina(p, tiempo, w, h, wpx, hpx);
+
+        // Volcado fuera de la medición: RGB compuesto sobre blanco y PPM
+        // atómico (temporal + rename dentro de ppm_escribir).
         char ruta[4096];
         ruta_ppm(ruta, sizeof ruta, prefijo, p);
-        int r = guardar_blanco(ruta, wpx, hpx);
-        if (pag) pdf_pagina_libre(pag);
+        const char *motivo = NULL;
+        uint8_t *rgb = a_malloc((size_t)wpx * (size_t)hpx * 3);
+        if (rgb) {
+            lienzo_a_rgb(lienzo, rgb);
+            if (ppm_escribir(ruta, rgb, wpx, hpx) != 0) motivo = "no se pudo escribir el PPM";
+            free(rgb);
+        } else {
+            motivo = mensaje_estado(A_ERR_MEMORIA);
+        }
+        lienzo_libre(lienzo);
         if (senal_recibida) {
             arbol_cerrar(arbol);
             pdf_cerrar(doc);
             return codigo_senal();
         }
-        if (r != 0) {
-            evento_error("pagina", p, "no se pudo escribir el PPM");
+        if (motivo) {
+            evento_error("pagina", p, motivo);
             fallos++;
         }
     }

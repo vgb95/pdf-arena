@@ -40,18 +40,18 @@ typedef struct {
     Segmento *seg;
     size_t n, cap;
     Rect caja;
-} Ruta;
+} RutaContenido;
 
 // ------------------------------------------------------------------ recortes
 
 typedef enum {
     REGLA_NO_CERO = 0,
     REGLA_PAR = 1,
-} ReglaRelleno;
+} ReglaRellenoContenido;
 
 typedef struct {
-    const Ruta *ruta;
-    int regla;  // ReglaRelleno
+    const RutaContenido *ruta;
+    int regla;  // ReglaRellenoContenido
 } Recorte;
 
 // Clip vigente: todos los recortes acumulados (intersección) y su caja.
@@ -64,35 +64,35 @@ typedef struct {
 // ------------------------------------------------------------------ operaciones
 
 typedef struct {
-    const char *fuente;   // nombre del recurso de fuente, terminado en cero
-    PdfObj *fuente_obj;   // objeto de la fuente, ya resuelto (puede ser NULL)
+    const char *fuente;       // nombre del recurso de fuente, terminado en cero
+    const PdfObj *fuente_obj; // objeto de la fuente, ya resuelto (puede ser NULL)
     double tamano;
-    Matriz matriz;        // espacio de texto (em) -> página
+    Matriz matriz;            // espacio de texto (em) -> página
     const uint8_t *cadena;
     size_t n;
     Color color;
-    int modo_render;      // Tr
+    int modo_render;          // Tr
 } Texto;
 
 typedef struct {
-    PdfObj *objeto;       // XObject de imagen; NULL en imágenes inline
-    const uint8_t *datos; // datos en bruto de la imagen inline
+    const PdfObj *objeto;     // XObject de imagen; NULL en imágenes inline
+    const uint8_t *datos;     // datos en bruto de la imagen inline
     size_t n_datos;
     int ancho, alto;
     int bpc;
     int componentes;
-    const char *filtro;   // filtro inline ("Fl", "AHx"...) o NULL
-    int con_mascara;      // /IM true
-    Matriz matriz;        // cuadrado unidad -> página
+    const char *filtro;       // filtro inline ("Fl", "AHx"...) o NULL
+    int con_mascara;          // /IM true
+    Matriz matriz;            // cuadrado unidad -> página
 } ImagenPintada;
 
 typedef struct {
-    PdfObj *objeto;       // diccionario de sombreado, ya resuelto
+    const PdfObj *objeto;     // diccionario de sombreado, ya resuelto
     Matriz matriz;
 } Sombreado;
 
 typedef struct {
-    PdfObj *mascara;          // /SMask del ExtGState, ya resuelto, o NULL
+    const PdfObj *mascara;    // /SMask del ExtGState, ya resuelto, o NULL
     int mascara_luminancia;
     const char *fusion;       // /BM del grupo, terminado en cero ("Normal"...)
     int aislado;              // /I
@@ -102,15 +102,15 @@ typedef struct {
 
 // Destino de las operaciones. Todos los callbacks son opcionales (NULL).
 typedef struct Dispositivo {
-    void (*rellenar)(void *ctx, const Ruta *ruta, int regla, Color color,
+    void (*rellenar)(void *ctx, const RutaContenido *ruta, int regla, Color color,
                      double opacidad, const Clip *clip);
-    void (*trazar)(void *ctx, const Ruta *ruta, Color color, double opacidad,
+    void (*trazar)(void *ctx, const RutaContenido *ruta, Color color, double opacidad,
                    double grosor, int extremo, int union_, double inglete,
                    const double *guion, int n_guion, double fase,
                    const Clip *clip);
     // Aviso de un recorte nuevo, en el momento de instalarlo. El Clip de cada
     // operación ya lo incluye, así que el dispositivo no necesita llevarlo.
-    void (*recortar)(void *ctx, const Ruta *ruta, int regla);
+    void (*recortar)(void *ctx, const RutaContenido *ruta, int regla);
     void (*texto)(void *ctx, const Texto *texto, const Clip *clip);
     void (*imagen)(void *ctx, const ImagenPintada *imagen, const Clip *clip);
     void (*sombreado)(void *ctx, const Sombreado *sombreado, const Clip *clip);
@@ -137,7 +137,7 @@ AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
 // Ejecuta un buffer de contenido suelto, para pruebas. `recursos` puede ser
 // NULL y `ajustes` también (se usan los valores por defecto).
 AEstado contenido_ejecutar_bytes(PdfDoc *documento, const uint8_t *datos,
-                                 size_t n, PdfObj *recursos,
+                                 size_t n, const PdfObj *recursos,
                                  const Dispositivo *dispositivo, void *ctx,
                                  const AjustesContenido *ajustes);
 

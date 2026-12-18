@@ -159,6 +159,15 @@ void trans_opacidad(LienzoTrans *l, float alfa);
 // ella se hace transparente.
 void trans_mascara_suave(LienzoTrans *l, const MascaraSuave *mascara);
 
+// Convierte en el sitio la zona [0, ancho) x [0, alto) de un lienzo RGBA
+// premultiplicado (por ejemplo el resultado de pintar el formulario /G de una
+// /SMask) en una máscara suave de un canal, y devuelve su vista. Con
+// `luminancia` distinto de cero cada píxel vale 0,3 R + 0,59 G + 0,11 B; con 0,
+// su alfa. La máscara ocupa los primeros bytes de cada fila del lienzo, que
+// queda inservible como color: así no reserva memoria aparte. Las medidas se
+// recortan al lienzo.
+MascaraSuave trans_mascara_de_lienzo(LienzoTrans *l, int ancho, int alto, int luminancia);
+
 // ------------------------------------------------------------------ composición
 
 // Funde `fuente` sobre `destino` (los dos premultiplicados) con el modo, la
@@ -197,9 +206,9 @@ void trans_cerrar(LienzoTrans *destino, EntrePaso *paso, int x, int y);
 // siguiente grupo del mismo tamaño; la lista se acota y vive mientras el hilo.
 void trans_libre(EntrePaso *paso);
 
-// Solo con -DTRANS_PRUEBAS: fuerza la ruta NEON (1) o la escalar (0) para
+// Solo con -DANACLETO_PRUEBAS: fuerza la ruta NEON (1) o la escalar (0) para
 // compararlas en las pruebas. Sin NEON en el destino no hace nada.
-#ifdef TRANS_PRUEBAS
+#ifdef ANACLETO_PRUEBAS
 void trans_ruta_neon(int activo);
 #endif
 

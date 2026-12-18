@@ -137,21 +137,25 @@ for fuente in "$raiz"/pruebas/test_*.c; do
         binario="$trabajo/$nombre"
         estado=2
         enlazado=0
-        if $cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
-                "$trabajo"/*.o -o "$binario" -lm 2> "$trabajo/$nombre.enlace.log"; then
+        # Primero aislado con su módulo: así una corrupción de memoria de otro
+        # módulo no contamina el resultado de la prueba. Si no basta (la prueba
+        # usa varios módulos), se enlaza con todos.
+        if [ -f "$trabajo/$modulo.o" ] &&
+           $cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
+               "$trabajo/$modulo.o" -o "$binario" -lm \
+               2> "$trabajo/$nombre.enlace.log"; then
             enlazado=1
-        elif [ -f "$trabajo/$modulo.o" ] &&
-             $cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
-                 "$trabajo/$modulo.o" -o "$binario" -lm \
-                 2> "$trabajo/$nombre.enlace2.log"; then
+        elif $cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
+                "$trabajo"/*.o -o "$binario" -lm 2> "$trabajo/$nombre.enlace2.log"; then
             enlazado=1
-            echo "  $nombre: enlazado solo con src/$modulo.c" > "$trabajo/$nombre.salida"
+            echo "  $nombre: enlazado con todos los módulos" > "$trabajo/$nombre.salida"
             if [ -s "$trabajo/$nombre.enlace2.log" ]; then
                 sed 's/^/  /' "$trabajo/$nombre.enlace2.log" >> "$trabajo/$nombre.salida"
             fi
         else
             echo "FALLO enlazando pruebas/$nombre.c" > "$trabajo/$nombre.salida"
             sed 's/^/  /' "$trabajo/$nombre.enlace.log" >> "$trabajo/$nombre.salida"
+            [ -s "$trabajo/$nombre.enlace2.log" ] && sed 's/^/  /' "$trabajo/$nombre.enlace2.log" >> "$trabajo/$nombre.salida"
         fi
         if [ "$enlazado" -eq 1 ]; then
             estado=1

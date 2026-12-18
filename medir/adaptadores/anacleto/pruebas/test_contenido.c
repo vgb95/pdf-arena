@@ -42,14 +42,14 @@ typedef struct {
     Rect ultimo_clip_caja;
 } Grabador;
 
-static void copia_ruta(Grabador *g, const Ruta *r) {
+static void copia_ruta(Grabador *g, const RutaContenido *r) {
     size_t k = r->n < 256 ? r->n : 256;
     g->n_segmentos = (int)k;
     if (k) memcpy(g->segmentos, r->seg, k * sizeof(Segmento));
     g->ultima_caja_ruta = r->caja;
 }
 
-static void cb_rellenar(void *ctx, const Ruta *ruta, int regla, Color color,
+static void cb_rellenar(void *ctx, const RutaContenido *ruta, int regla, Color color,
                         double opacidad, const Clip *clip) {
     Grabador *g = (Grabador *)ctx;
     g->n_rellenar++;
@@ -61,7 +61,7 @@ static void cb_rellenar(void *ctx, const Ruta *ruta, int regla, Color color,
     g->ultimo_clip_caja = clip ? clip->caja : rect_vacio();
 }
 
-static void cb_trazar(void *ctx, const Ruta *ruta, Color color, double opacidad,
+static void cb_trazar(void *ctx, const RutaContenido *ruta, Color color, double opacidad,
                       double grosor, int extremo, int union_, double inglete,
                       const double *guion, int n_guion, double fase,
                       const Clip *clip) {
@@ -80,7 +80,7 @@ static void cb_trazar(void *ctx, const Ruta *ruta, Color color, double opacidad,
     copia_ruta(g, ruta);
 }
 
-static void cb_recortar(void *ctx, const Ruta *ruta, int regla) {
+static void cb_recortar(void *ctx, const RutaContenido *ruta, int regla) {
     Grabador *g = (Grabador *)ctx;
     (void)ruta;
     g->n_recortar++;

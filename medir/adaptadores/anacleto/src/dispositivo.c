@@ -12,6 +12,9 @@
 //   - los guiones se copian a una arena, así q/Q son copias de valores;
 //   - el rasterizado se reparte en bandas solo si la forma cubre muchas filas.
 //
+// Las máscaras suaves (/SMask) se pintan en un lienzo de la reserva y se aplican
+// al componer el grupo (ver la sección de grupos).
+//
 // Hace de puente: el intérprete entrega objetos PDF (sombreados, imágenes,
 // fuentes) y aquí se convierten a las estructuras normalizadas de cada módulo
 // (SombraDef, Fuente, Patron...). Los caminos del intérprete llegan en
@@ -63,6 +66,7 @@
 #define LADO_MAX 1000000  // tope de píxeles por lado al convertir una caja
 #define FUNCION_MAX_DIM 8
 #define PATRON_PROFUNDIDAD 64
+#define MASCARA_PROFUNDIDAD 8  // /SMask anidadas como mucho
 
 // ------------------------------------------------------------------ tipos internos
 
@@ -91,7 +95,10 @@ typedef struct {
     Pintor *pincel_anterior;        // pintor del destino anterior
     Lienzo *pincel_lienzo_anterior;  // lienzo al que sirve
     ModoFusion modo;
-    const MascaraSuave *mascara;  // aún no se compone ninguna (ver grupo_inicio)
+    MascaraSuave mascara;    // máscara suave del grupo, sobre lienzo_mascara
+    Lienzo *lienzo_mascara;   // lienzo donde se pintó la /SMask, o NULL
+    Pintor *pincel_mascara;   // pintor aparcado de ese lienzo
+    int tiene_mascara;
     Rect area;                   // zona del lienzo de grupo en espacio de dispositivo
     Rect sucio;                  // zona pintada del lienzo de grupo, para limpiar solo eso
     Rect sucio_anterior;         // zona pintada del destino anterior
@@ -208,6 +215,7 @@ struct DispositivoAnacleto {
     size_t n_sombras, cap_sombras;
     PintorPatron *pintor_patron;
     CtxCelda celda;
+    int profundidad_mascara;  // /SMask que se están pintando ahora mismo
 };
 
 // Tarea de una banda de filas: cada banda usa su propio pintor porque el
@@ -307,6 +315,17 @@ static Matriz matriz_de_array(const PdfObj *o) {
     double v[6];
     if (lee_nums(o, v, 6) < 6) return matriz_identidad();
     return (Matriz){v[0], v[1], v[2], v[3], v[4], v[5]};
+}
+
+// Rectángulo de un array [x0 y0 x1 y1], normalizado. 0 si no lo es.
+static int rect_de_array(const PdfObj *o, Rect *r) {
+    double v[4];
+    if (lee_nums(o, v, 4) < 4) return 0;
+    r->x0 = fmin(v[0], v[2]);
+    r->x1 = fmax(v[0], v[2]);
+    r->y0 = fmin(v[1], v[3]);
+    r->y1 = fmax(v[1], v[3]);
+    return 1;
 }
 
 // ------------------------------------------------------------------ pila de estado
@@ -1450,6 +1469,117 @@ void dispositivo_rellenar_patron(Dispositivo *base, const RutaContenido *r, int 
                   rect_trasladar(area, -d->origen.x, -d->origen.y), celda_pintar, &d->celda);
 }
 
+// ------------------------------------------------------------------ máscaras suaves
+
+static void grupo_fin(void *base);
+
+// Pinta el formulario /G de una máscara suave sobre `lienzo` y deja en *pincel
+// el pintor que acabó sirviendo a ese lienzo. Devuelve 1 si llegó a interpretar
+// el formulario (aunque no pinte nada) y 0 si no pudo.
+//
+// `area` es la zona del grupo en espacio de dispositivo. El formulario se
+// interpreta en su propio espacio y se ajusta a `area` con su /BBox: escala y
+// traslación, sin rotación. Ese ajuste se pone como CTM del dispositivo y el
+// intérprete interno arranca en identidad, así que sus coordenadas (las del
+// formulario) salen ya en píxeles del lienzo de la máscara. Es lo que se puede
+// hacer con lo que llega: Grupo trae la caja pero no la CTM con que se aplicó la
+// máscara, así que con un grupo girado o torcido el ajuste es aproximado (la
+// caja envolvente de una CTM girada es mayor que la CTM). El /Matrix del
+// formulario no se aplica aparte: el ajuste ya supone que su /BBox cae en el
+// área del grupo.
+static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect area,
+                          Lienzo *lienzo, Pintor **pincel) {
+    if (!d->doc || !smask || !lienzo || !pincel) return 0;
+    if (d->profundidad_mascara >= MASCARA_PROFUNDIDAD) return 0;
+    const PdfObj *form = pdf_dict_get(smask, "G");
+    if (!form || pdf_tipo(form) != PDF_STREAM) return 0;
+    const PdfObj *subtipo = pdf_dict_get(form, "Subtype");
+    const char *nombre_sub = subtipo ? pdf_nombre(subtipo) : NULL;
+    if (nombre_sub && strcmp(nombre_sub, "Form") != 0) return 0;
+    Rect caja;
+    if (!rect_de_array(pdf_dict_get(form, "BBox"), &caja) || rect_vacio_p(caja)) return 0;
+    double ancho_caja = caja.x1 - caja.x0, alto_caja = caja.y1 - caja.y0;
+    double ancho_area = area.x1 - area.x0, alto_area = area.y1 - area.y0;
+    if (!(ancho_caja > 0) || !(alto_caja > 0) || !(ancho_area > 0) || !(alto_area > 0))
+        return 0;
+    double sx = ancho_area / ancho_caja, sy = alto_area / alto_caja;
+    if (!isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) return 0;
+    Matriz ajuste = {sx, 0, 0, sy, area.x0 - caja.x0 * sx, area.y0 - caja.y0 * sy};
+
+    size_t n = 0;
+    uint8_t *datos = pdf_stream(form, &n);
+    if (!datos || n == 0) {
+        free(datos);
+        return 0;
+    }
+
+    Lienzo *destino = d->destino;
+    Punto origen = d->origen;
+    Rect sucio = d->sucio;
+    Pintor *pincel_antes = d->pincel;
+    Lienzo *pincel_lienzo = d->pincel_lienzo;
+    d->destino = lienzo;
+    d->origen = (Punto){area.x0, area.y0};
+    d->sucio = rect_vacio();
+    d->pincel = *pincel;
+    d->pincel_lienzo = *pincel ? lienzo : NULL;
+
+    size_t estado_base = d->n_estado;
+    size_t grupos_base = d->n_grupos;
+    int pintada = 0;
+    d->profundidad_mascara++;
+    dispositivo_guardar(&d->base);
+    if (d->n_estado > estado_base) {
+        Estado *e = estado_actual(d);
+        e->ctm = ajuste;
+        contenido_ejecutar_bytes(d->doc, datos, n,
+                                 (PdfObj *)pdf_dict_get(form, "Resources"),
+                                 &d->base, d, NULL);
+        // Un contenido desequilibrado no debe dejar grupos ni estados colgando.
+        while (d->n_grupos > grupos_base) grupo_fin(&d->base);
+        while (d->n_estado > estado_base) dispositivo_restaurar(&d->base);
+        pintada = 1;
+    }
+    d->profundidad_mascara--;
+
+    if (d->pincel_lienzo == lienzo) *pincel = d->pincel;
+    d->destino = destino;
+    d->origen = origen;
+    d->sucio = sucio;
+    d->pincel = pincel_antes;
+    d->pincel_lienzo = pincel_lienzo;
+    free(datos);
+    return pintada;
+}
+
+// Prepara la máscara de un grupo: toma un lienzo de la reserva, pinta el /G y
+// lo convierte en un canal gris. La vista queda en `g`. Si no se puede pintar,
+// el grupo se compondrá sin máscara.
+static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect area,
+                             int ancho, int alto, GrupoTrans *g) {
+    Pintor *pincel = NULL;
+    Lienzo *l = lienzo_tomar(d, ancho, alto, &pincel);
+    if (!l) return;
+    if (!mascara_pintar(d, grupo->mascara, area, l, &pincel)) {
+        lienzo_devolver(d, l, (Rect){0, 0, ancho, alto}, pincel);
+        return;
+    }
+    LienzoTrans vista;
+    if (!lienzo_trans_de(l, &vista)) {
+        lienzo_devolver(d, l, (Rect){0, 0, ancho, alto}, pincel);
+        return;
+    }
+    g->mascara = trans_mascara_de_lienzo(&vista, ancho, alto, grupo->mascara_luminancia);
+    g->lienzo_mascara = l;
+    g->pincel_mascara = pincel;
+    g->tiene_mascara = g->mascara.datos != NULL;
+    if (!g->tiene_mascara) {
+        lienzo_devolver(d, l, (Rect){0, 0, ancho, alto}, pincel);
+        g->lienzo_mascara = NULL;
+        g->pincel_mascara = NULL;
+    }
+}
+
 // ------------------------------------------------------------------ grupos
 
 static void grupo_inicio(void *base, const Grupo *grupo) {
@@ -1469,10 +1599,6 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
     g.pincel_anterior = d->pincel;
     g.pincel_lienzo_anterior = d->pincel_lienzo;
     g.modo = trans_modo_por_nombre(grupo->fusion);
-    // La máscara suave del grupo llega como objeto PDF y aún no hay puente que
-    // la convierta a MascaraSuave: se aísla (que es lo que cambia el dibujo) y
-    // se compone sin ella.
-    g.mascara = NULL;
     g.sucio = rect_vacio();
     g.sucio_anterior = d->sucio;
     g.estado_n = estado_n;
@@ -1496,6 +1622,9 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
                 d->sucio = rect_vacio();
                 d->pincel = aparcado;
                 d->pincel_lienzo = aparcado ? l : NULL;
+                // La máscara suave va en su propio lienzo, del mismo tamaño y
+                // origen que el del grupo.
+                if (grupo->mascara) mascara_preparar(d, grupo, area, ancho, alto, &g);
             }
         }
     }
@@ -1510,6 +1639,10 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
             d->pincel_lienzo = g.pincel_lienzo_anterior;
             lienzo_devolver(d, g.lienzo, g.sucio, pincel_grupo);
         }
+        if (g.lienzo_mascara)
+            lienzo_devolver(d, g.lienzo_mascara,
+                            (Rect){0, 0, g.mascara.ancho, g.mascara.alto},
+                            g.pincel_mascara);
         dispositivo_restaurar(&d->base);
     }
 }
@@ -1538,7 +1671,7 @@ static void grupo_fin(void *base) {
                 paso.lienzo = fuente;
                 paso.modo = g.modo;
                 paso.alfa = 1.0f;
-                paso.mascara = g.mascara;
+                paso.mascara = g.tiene_mascara ? &g.mascara : NULL;
                 paso.aislado = 1;
                 trans_componer(&destino, &paso,
                                (int)floor(g.area.x0 - g.origen_anterior.x),
@@ -1549,6 +1682,9 @@ static void grupo_fin(void *base) {
         d->sucio = rect_union(g.sucio_anterior, en_padre);
         lienzo_devolver(d, g.lienzo, sucio_grupo, pincel_grupo);
     }
+    if (g.lienzo_mascara)
+        lienzo_devolver(d, g.lienzo_mascara,
+                        (Rect){0, 0, g.mascara.ancho, g.mascara.alto}, g.pincel_mascara);
     while (d->n_estado > g.estado_n) dispositivo_restaurar(&d->base);
 }
 
