@@ -1522,12 +1522,14 @@ static void aplicar_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int 
             }
             continue;
         }
-        if (nr == 0) racha0 = c;
-        alfas[nr++] = (uint8_t)alfa;
-        if (nr == 256) {
+        // Vaciar antes de escribir: nr nunca llega a 256 al escribir, y la
+        // lectura de la racha nunca pasa del tamaño del búfer.
+        if (nr == (int)sizeof alfas) {
             vierte_racha(rz, fila, racha0, alfas, nr);
             nr = 0;
         }
+        if (nr == 0) racha0 = c;
+        alfas[nr++] = (uint8_t)alfa;
     }
     ac->dif[ac->max + 1] = 0;
     if (ac->dif_neg) ac->dif_neg[ac->max + 1] = 0;
@@ -1783,12 +1785,12 @@ static int rects_alineados_banda(Relleno *rz, ReglaRelleno regla, const Ruta *r,
                 }
                 continue;
             }
-            if (nr == 0) racha0 = c0 + x;
-            alfas[nr++] = (uint8_t)cov;
-            if (nr == 256) {
+            if (nr == (int)sizeof alfas) {
                 mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
                 nr = 0;
             }
+            if (nr == 0) racha0 = c0 + x;
+            alfas[nr++] = (uint8_t)cov;
         }
         if (nr) mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
     }

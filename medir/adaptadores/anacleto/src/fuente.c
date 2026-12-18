@@ -2136,7 +2136,7 @@ int fuente_prueba_t2(const uint8_t *datos, size_t n) {
     T2 t;
     memset(&t, 0, sizeof t);
     t.r = &r;  // sin fuente: `datos` no debe llevar callsubr ni callgsubr
-    int res = t2_ejecuta(&t, datos, n);
+    int res = t2_ejecuta(&t, datos, datos + n);
     glifo_libre(&r);
     return res;
 }
