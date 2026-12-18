@@ -76,6 +76,10 @@ def gs_bin():
     return primero('ghostscript/ghostscript-*/bin/gs')
 
 
+# Commit de Darkline que se compila (ver compilar); al subirlo, revisar otra vez su código.
+DARKLINE_COMMIT = '68cc8303d2e0dd77fb2866a32f2da3a15361a488'
+
+
 def cargo_bin():
     """Cargo de Rust instalado en lectores/rust (ver CLAUDE.md) o, si no, el del PATH."""
     return primero('rust/instalado/bin/cargo') or shutil.which('cargo')
@@ -110,6 +114,7 @@ LECTORES = {
     'anacleto': 'motor propio, desde cero',
     'vibepdf': 'el mejor peor lector de PDFs del mundo',
     'pdfinitivo': 'motor propio en Rust',
+    'darkline': 'su motor, hayro, en Rust',
 }
 
 
@@ -142,7 +147,7 @@ def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo'):
+                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo', 'darkline'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -269,6 +274,22 @@ def compilar(_args):
             '--locked', '--force', '--root', dir_pdfinitivo, 'pdfinitivo-arena']) + ' && ' + ' '.join(
             shlex.quote(x) for x in ['cp', os.path.join(dir_pdfinitivo, 'bin', 'pdfinitivo-arena'),
                                      os.path.join(BIN, 'pdfinitivo')])]))
+        # Darkline: su motor (el crate reader-core) se compila en una copia de su repositorio, en el
+        # commit fijado aquí, con nuestro adaptador como ejemplo del crate: así usa su Cargo.lock y
+        # los parches de sus dependencias (vendor/, [patch.crates-io] de su Cargo.toml).
+        dir_darkline = os.path.join(LECT, 'darkline')
+        fuente = os.path.join(dir_darkline, 'fuente')
+        trabajos.append(('darkline', ['sh', '-c', ' && '.join(' '.join(shlex.quote(x) for x in c) for c in [
+            ['rm', '-rf', fuente],
+            ['git', 'clone', '-q', 'https://github.com/anomalyco/darkline.git', fuente],
+            ['git', '-C', fuente, 'checkout', '-q', DARKLINE_COMMIT],
+            ['mkdir', '-p', os.path.join(fuente, 'crates', 'core', 'examples')],
+            ['cp', os.path.join(ADAPT, 'darkline', 'arena.rs'), os.path.join(fuente, 'crates', 'core', 'examples', 'arena.rs')],
+            ['env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}', f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}',
+             f'CARGO_TARGET_DIR={os.path.join(dir_darkline, "target")}', f'DARKLINE_COMMIT={DARKLINE_COMMIT[:7]}',
+             cargo, 'build', '--release', '--locked', '--manifest-path', os.path.join(fuente, 'Cargo.toml'),
+             '-p', 'reader-core', '--example', 'arena'],
+            ['cp', os.path.join(dir_darkline, 'target', 'release', 'examples', 'arena'), os.path.join(BIN, 'darkline')]])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -517,6 +538,7 @@ TEXTO_LECTORES = """\
 - **[Anacleto](medir/adaptadores/anacleto/README.md)**: motor propio en C11 desde cero, sin MuPDF, sin PDFium y sin dependencias externas: analizador, intérprete, descompresor Inflate paralelo, rasterizador, sombreados, transparencia y pool de hilos propios; se compila con `cc -std=c11 -O3 -pthread` desde su código fuente.
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
 - **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.
+- **[Darkline](https://github.com/anomalyco/darkline)**: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate `reader-core` (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en `medir/arena.py` y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden `darkline render`, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.
 """
 
 TEXTO_HOJA = (

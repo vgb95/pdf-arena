@@ -23,5 +23,11 @@
   "quijote:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas (este PDF se lo deja a MuPDF)",
   "boquitapdf:firmamento:1": "Sin estrellas: rellena de negro el interior de los bloques cuyo borde entero llega al tope de iteraciones, sin calcularlo (Mariani-Silver)",
   "sioyek:firmamento:1": "Evalúa la función en una rejilla muy gruesa e interpola: estrellas borrosas y mal colocadas",
-  "anacleto:malla:1": "Las capas plegadas de la malla no se tapan unas a otras: salen semitransparentes y con muaré (diferencia media 15,8 con MuPDF)"
+  "anacleto:malla:1": "Las capas plegadas de la malla no se tapan unas a otras: salen semitransparentes y con muaré (diferencia media 15,8 con MuPDF)",
+  "darkline:fractal:1": "Casi en blanco: su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad (8 millones de unidades, más o menos una por segmento, o 500.000 llamadas)",
+  "darkline:abismo:1": "Solo el fondo y los primeros niveles de la rejilla: su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad (8 millones de unidades, más o menos una por segmento, o 500.000 llamadas)",
+  "darkline:babel:1": "En blanco: su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad (8 millones de unidades, más o menos una por segmento, o 500.000 llamadas)",
+  "darkline:babel:2": "En blanco: su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad (8 millones de unidades, más o menos una por segmento, o 500.000 llamadas)",
+  "darkline:gigapixel:1": "En blanco: sus decodificadores paran en 1 GiB por stream, y la imagen ocupa 6 GB sin comprimir",
+  "darkline:guiones:1": "Pinta las líneas continuas y se pierde el dibujo, como MuPDF, PDFium y PDFKit"
 }
