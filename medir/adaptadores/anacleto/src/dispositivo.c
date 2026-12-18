@@ -2145,8 +2145,8 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
                 e->ctm = (Matriz){(double)L / bw, 0, 0, (double)L / bh,
                                   -caja.x0 * (double)L / bw, -caja.y0 * (double)L / bh};
                 e->clip = (Rect){0, 0, (double)L, (double)L};
-                e->opacidad_r = 1.0;
-                e->opacidad_t = 1.0;
+                e->opacidad_relleno = 1.0;
+                e->opacidad_trazo = 1.0;
 
                 contenido_ejecutar_bytes(d->doc, datos, len, (PdfObj *)recursos,
                                          &d->base, d, NULL);

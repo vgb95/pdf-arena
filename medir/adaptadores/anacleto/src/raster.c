@@ -2248,7 +2248,7 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     if (r->n >= RUTA_COMPARTIDA_MIN) {
         // La caché es estado mutable de la ruta aunque dibujar no la cambie.
         Ruta *rc = (Ruta *)r;
-        CacheAristas *c = cache_toma(rc, m, 0.2);
+        CacheAristas *c = cache_toma(rc, m, 0.08);
         if (c) {
             int estado = c->estado;
             if (estado == CACHE_LISTO &&
@@ -2262,7 +2262,7 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
 
     ReceptorRelleno rr = {&rz, {0, 0}, {0, 0}, 0};
     Banda banda = {(double)r0, (double)r1, 0.0};
-    aplanar_ruta_relleno(r, m, 0.2, &rr, &banda);
+    aplanar_ruta_relleno(r, m, 0.08, &rr, &banda);
 #ifdef ANACLETO_PRUEBAS
     atomic_fetch_add(&pruebas_aplanados, 1);
 #endif
