@@ -299,8 +299,10 @@ enum {
 typedef struct CacheAristas CacheAristas;
 
 typedef struct {
-    float ax, ay, bx, by, w;
+    float ax, ay, dx, dy;
+    float inv_dx, inv_dy, factor;
     float xmin, xmax, ymin, ymax;
+    int8_t step_x, step_y;
 } Aguja;
 
 struct Ruta {
@@ -2042,79 +2044,69 @@ static int aguja_de_triangulo(const Punto q[3], Punto *a, Punto *b, double *anch
     return 1;
 }
 
-// Acumula una aguja (base a -> punta b, ancho w en a que baja linealmente a 0
-// en b) sobre las filas [r0, r1) y columnas [c0, c1] mediante recorrido DDA
-// exacto por celdas.
-static void aguja_acumula(float *area, int ancho_buf, int r0, int r1, int c0, int c1,
-                          Punto a, Punto b, double w) {
-    // Recorte rápido al rango vertical de la banda antes del DDA.
-    double dy = b.y - a.y;
-    double dx = b.x - a.x;
-    double t0 = 0.0, t1 = 1.0;
-    if (fabs(dy) < 1e-12) {
-        if (a.y < (double)r0 || a.y >= (double)r1) return;
+// Acumula una aguja precalculada en punto flotante sobre las filas [r0, r1) y
+// columnas [c0, c1] mediante recorrido DDA exacto por celdas.
+static void aguja_acumula_f(float *area, int ancho_buf, int r0, int r1, int c0, int c1,
+                            const Aguja *a) {
+    float t0 = 0.0f, t1 = 1.0f;
+    if (a->step_y == 0) {
+        if (a->ay < (float)r0 || a->ay >= (float)r1) return;
     } else {
-        double ty0 = ((double)r0 - a.y) / dy;
-        double ty1 = ((double)r1 - a.y) / dy;
-        if (ty0 > ty1) { double tmp = ty0; ty0 = ty1; ty1 = tmp; }
+        float ty0 = ((float)r0 - a->ay) * a->inv_dy;
+        float ty1 = ((float)r1 - a->ay) * a->inv_dy;
+        if (ty0 > ty1) { float tmp = ty0; ty0 = ty1; ty1 = tmp; }
         if (ty0 > t0) t0 = ty0;
         if (ty1 < t1) t1 = ty1;
         if (t0 >= t1) return;
     }
-    if (fabs(dx) < 1e-12) {
-        if (a.x < (double)c0 || a.x >= (double)(c1 + 1)) return;
+    if (a->step_x == 0) {
+        if (a->ax < (float)c0 || a->ax >= (float)(c1 + 1)) return;
     } else {
-        double tx0 = ((double)c0 - a.x) / dx;
-        double tx1 = ((double)(c1 + 1) - a.x) / dx;
-        if (tx0 > tx1) { double tmp = tx0; tx0 = tx1; tx1 = tmp; }
+        float tx0 = ((float)c0 - a->ax) * a->inv_dx;
+        float tx1 = ((float)(c1 + 1) - a->ax) * a->inv_dx;
+        if (tx0 > tx1) { float tmp = tx0; tx0 = tx1; tx1 = tmp; }
         if (tx0 > t0) t0 = tx0;
         if (tx1 < t1) t1 = tx1;
         if (t0 >= t1) return;
     }
-    double largo = hypot(dx, dy);
-    double factor = largo * w;
-    if (!(factor > 0.0)) return;
 
-    double sx = a.x + dx * t0;
-    double sy = a.y + dy * t0;
-    int ix = (int)floor(sx);
-    int iy = (int)floor(sy);
+    float sx = a->ax + a->dx * t0;
+    float sy = a->ay + a->dy * t0;
+    int ix = (int)floorf(sx);
+    int iy = (int)floorf(sy);
     if (ix < c0) ix = c0;
-    if (ix > c1) ix = c1;
+    else if (ix > c1) ix = c1;
     if (iy < r0) iy = r0;
-    if (iy >= r1) iy = r1 - 1;
+    else if (iy >= r1) iy = r1 - 1;
 
-    int step_x = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
-    int step_y = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
-    double tdx = step_x ? 1.0 / fabs(dx) : 1e30;
-    double tdy = step_y ? 1.0 / fabs(dy) : 1e30;
-    double tnx = step_x > 0 ? ((double)(ix + 1) - a.x) / dx
-               : (step_x < 0 ? ((double)ix - a.x) / dx : 1e30);
-    double tny = step_y > 0 ? ((double)(iy + 1) - a.y) / dy
-               : (step_y < 0 ? ((double)iy - a.y) / dy : 1e30);
+    float tdx = a->step_x ? fabsf(a->inv_dx) : 1e30f;
+    float tdy = a->step_y ? fabsf(a->inv_dy) : 1e30f;
+    float tnx = a->step_x > 0 ? ((float)(ix + 1) - a->ax) * a->inv_dx
+              : (a->step_x < 0 ? ((float)ix - a->ax) * a->inv_dx : 1e30f);
+    float tny = a->step_y > 0 ? ((float)(iy + 1) - a->ay) * a->inv_dy
+              : (a->step_y < 0 ? ((float)iy - a->ay) * a->inv_dy : 1e30f);
     if (tnx < t0) tnx = t0;
     if (tny < t0) tny = t0;
 
-    double t = t0;
+    float t = t0;
+    float factor = a->factor;
     int max_pasos = (r1 - r0) + (c1 - c0 + 1) + 4;
+    float *base = area - (size_t)r0 * (size_t)ancho_buf - c0;
     for (int paso = 0; paso < max_pasos && t < t1; paso++) {
-        double tsig = tnx < tny ? tnx : tny;
+        float tsig = tnx < tny ? tnx : tny;
         if (tsig > t1) tsig = t1;
-        double dt = tsig - t;
-        if (dt > 0.0 && ix >= c0 && ix <= c1 && iy >= r0 && iy < r1) {
-            double s_med = 0.5 * (t + tsig);
-            double peso = 1.0 - s_med;
-            if (peso > 0.0) {
-                area[(size_t)(iy - r0) * (size_t)ancho_buf + (size_t)(ix - c0)] +=
-                    (float)(factor * dt * peso);
-            }
+        float dt = tsig - t;
+        if (dt > 0.0f && ix >= c0 && ix <= c1 && iy >= r0 && iy < r1) {
+            float peso = 1.0f - 0.5f * (t + tsig);
+            if (peso > 0.0f)
+                base[(size_t)iy * (size_t)ancho_buf + (size_t)ix] += factor * dt * peso;
         }
         t = tsig;
         if (tnx <= tny) {
-            ix += step_x;
+            ix += a->step_x;
             tnx += tdx;
         } else {
-            iy += step_y;
+            iy += a->step_y;
             tny += tdy;
         }
     }
@@ -2170,11 +2162,21 @@ static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
         if (!paso) break;
         i += paso;
         if (aguja_de_triangulo(q, &a, &b, &w)) {
+            double dx = b.x - a.x, dy = b.y - a.y;
+            double largo = sqrt(dx * dx + dy * dy);
+            double factor = largo * w;
+            if (!(factor > 0.0) || !isfinite(factor)) continue;
             float ax = (float)a.x, ay = (float)a.y;
             float bx = (float)b.x, by = (float)b.y;
             float wf = (float)w;
             Aguja item;
-            item.ax = ax; item.ay = ay; item.bx = bx; item.by = by; item.w = wf;
+            item.ax = ax; item.ay = ay;
+            item.dx = (float)dx; item.dy = (float)dy;
+            item.step_x = fabs(dx) < 1e-12 ? 0 : (dx > 0 ? 1 : -1);
+            item.step_y = fabs(dy) < 1e-12 ? 0 : (dy > 0 ? 1 : -1);
+            item.inv_dx = item.step_x ? (float)(1.0 / dx) : 0.0f;
+            item.inv_dy = item.step_y ? (float)(1.0 / dy) : 0.0f;
+            item.factor = (float)factor;
             item.xmin = (ax < bx ? ax : bx) - wf;
             item.xmax = (ax > bx ? ax : bx) + wf;
             item.ymin = (ay < by ? ay : by) - wf;
@@ -2275,8 +2277,7 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
     for (int i = 0; i < n_ag; i++) {
         const Aguja *a = &ag[i];
         if (a->ymax < fy0 || a->ymin >= fy1 || a->xmax < fx0 || a->xmin >= fx1) continue;
-        aguja_acumula(area, ancho, r0, r1, c0, c1,
-                      (Punto){a->ax, a->ay}, (Punto){a->bx, a->by}, (double)a->w);
+        aguja_acumula_f(area, ancho, r0, r1, c0, c1, a);
     }
 
     if (prestado) {

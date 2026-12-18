@@ -2623,40 +2623,49 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
         int w = pixeles_de(dst_area.x1 - dst_area.x0);
         int h = pixeles_de(dst_area.y1 - dst_area.y0);
         if (w > 0 && h > 0 && (int64_t)w * h <= 4194304) {
-            Lienzo *ml = lienzo_nuevo(w, h);
-            Pintor *mp = ml ? pintor_nuevo(ml) : NULL;
-            uint8_t *alfa_m = a_malloc((size_t)w * (size_t)h);
+            double qa[4] = {0}, qb[4] = {0}, qc[4] = {0};
+            int es_cuad = camino_cuad_convexo(r, e->ctm, qa, qb, qc);
+            Lienzo *ml = NULL;
+            Pintor *mp = NULL;
+            uint8_t *alfa_m = NULL;
             Lienzo *tmp = lienzo_nuevo(w, h);
-            if (ml && mp && alfa_m && tmp) {
+            if (!es_cuad) {
+                ml = lienzo_nuevo(w, h);
+                mp = ml ? pintor_nuevo(ml) : NULL;
+                alfa_m = a_malloc((size_t)w * (size_t)h);
+            }
+            if (tmp && (es_cuad || (ml && mp && alfa_m))) {
                 Punto orig_ant = d->origen;
                 Punto orig_tmp = {orig_ant.x + (double)x0, orig_ant.y + (double)y0};
-                Matriz m_clip = matriz_mul(e->ctm, traslacion(-orig_tmp.x, -orig_tmp.y));
-                pintor_matriz(mp, m_clip);
-                Ruta *rr = ruta_raster_de(r);
-                if (rr) {
-                    pintor_clip_ruta(mp, rr, regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA);
-                    ruta_libre(rr);
+                if (!es_cuad) {
+                    Matriz m_clip = matriz_mul(e->ctm, traslacion(-orig_tmp.x, -orig_tmp.y));
+                    pintor_matriz(mp, m_clip);
+                    Ruta *rr = ruta_raster_de(r);
+                    if (rr) {
+                        pintor_clip_ruta(mp, rr, regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA);
+                        ruta_libre(rr);
+                    }
+                    pintor_matriz(mp, matriz_identidad());
+                    pintor_color_relleno(mp, (Color){1, 1, 1, 1});
+                    Ruta *cuadro = ruta_nueva();
+                    if (cuadro) {
+                        ruta_rect(cuadro, 0, 0, (double)w, (double)h);
+                        pintor_rellenar(mp, cuadro, REGLA_NO_NULA);
+                        ruta_libre(cuadro);
+                    }
+                    const uint8_t *md = lienzo_datos_const(ml);
+                    int mpaso = lienzo_paso(ml);
+                    for (int yy = 0; yy < h; yy++) {
+                        const uint8_t *fila = md + (size_t)yy * (size_t)mpaso;
+                        uint8_t *dst = alfa_m + (size_t)yy * (size_t)w;
+                        for (int xx = 0; xx < w; xx++) dst[xx] = fila[xx * 4 + 3];
+                    }
+                    // Liberar lienzo y pintor de la máscara antes de recursar.
+                    pintor_libre(mp);
+                    lienzo_libre(ml);
+                    mp = NULL;
+                    ml = NULL;
                 }
-                pintor_matriz(mp, matriz_identidad());
-                pintor_color_relleno(mp, (Color){1, 1, 1, 1});
-                Ruta *cuadro = ruta_nueva();
-                if (cuadro) {
-                    ruta_rect(cuadro, 0, 0, (double)w, (double)h);
-                    pintor_rellenar(mp, cuadro, REGLA_NO_NULA);
-                    ruta_libre(cuadro);
-                }
-                const uint8_t *md = lienzo_datos_const(ml);
-                int mpaso = lienzo_paso(ml);
-                for (int yy = 0; yy < h; yy++) {
-                    const uint8_t *fila = md + (size_t)yy * (size_t)mpaso;
-                    uint8_t *dst = alfa_m + (size_t)yy * (size_t)w;
-                    for (int xx = 0; xx < w; xx++) dst[xx] = fila[xx * 4 + 3];
-                }
-                // Liberar lienzo y pintor de la máscara antes de recursar.
-                pintor_libre(mp);
-                lienzo_libre(ml);
-                mp = NULL;
-                ml = NULL;
 
                 Lienzo *dest_ant = d->destino;
                 Rect sucio_ant = d->sucio;
@@ -2685,17 +2694,58 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                 d->pincel = pincel_ant;
                 d->pincel_lienzo = pl_ant;
 
-                LienzoTrans destino, fuente;
-                if (lienzo_trans_de(d->destino, &destino) && lienzo_trans_de(tmp, &fuente)) {
-                    MascaraSuave ms = {w, h, (ptrdiff_t)w, alfa_m};
-                    EntrePaso paso;
-                    memset(&paso, 0, sizeof paso);
-                    paso.lienzo = fuente;
-                    paso.modo = TRANS_NORMAL;
-                    paso.alfa = (float)e->opacidad_relleno;
-                    paso.mascara = &ms;
-                    paso.aislado = 1;
-                    trans_componer(&destino, &paso, x0, y0);
+                if (es_cuad && lienzo_formato(d->destino) == LIENZO_U8 &&
+                    lienzo_formato(tmp) == LIENZO_U8) {
+                    uint8_t *dst_d = lienzo_datos(d->destino);
+                    int dst_p = lienzo_paso(d->destino);
+                    const uint8_t *src_d = lienzo_datos_const(tmp);
+                    int src_p = lienzo_paso(tmp);
+                    float op = (float)e->opacidad_relleno;
+                    for (int yy = 0; yy < h; yy++) {
+                        double py_dev = orig_tmp.y + (double)yy + 0.5;
+                        double px_dev0 = orig_tmp.x + 0.5;
+                        double ed[4];
+                        for (int k = 0; k < 4; k++) ed[k] = qa[k] * px_dev0 + qb[k] * py_dev + qc[k];
+                        const uint8_t *sf = src_d + (size_t)yy * (size_t)src_p;
+                        uint8_t *df = dst_d + (size_t)(y0 + yy) * (size_t)dst_p + (size_t)x0 * 4u;
+                        for (int xx = 0; xx < w; xx++, sf += 4, df += 4) {
+                            double mmin = ed[0];
+                            if (ed[1] < mmin) mmin = ed[1];
+                            if (ed[2] < mmin) mmin = ed[2];
+                            if (ed[3] < mmin) mmin = ed[3];
+                            ed[0] += qa[0]; ed[1] += qa[1]; ed[2] += qa[2]; ed[3] += qa[3];
+                            if (mmin <= -0.5) continue;
+                            unsigned sa = sf[3];
+                            if (sa == 0) continue;
+                            float ma = mmin >= 0.5 ? 1.0f : (float)(mmin + 0.5);
+                            float k = ma * op;
+                            float cov = ((float)sa / 255.0f) * k;
+                            if (cov >= 0.999f) {
+                                df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = 255;
+                            } else {
+                                float ia = 1.0f - cov;
+                                for (int c = 0; c < 3; c++) {
+                                    float v = (float)sf[c] * k + (float)df[c] * ia;
+                                    df[c] = v >= 255.0f ? 255 : (uint8_t)(v + 0.5f);
+                                }
+                                float va = cov * 255.0f + (float)df[3] * ia;
+                                df[3] = va >= 255.0f ? 255 : (uint8_t)(va + 0.5f);
+                            }
+                        }
+                    }
+                } else {
+                    LienzoTrans destino, fuente;
+                    if (lienzo_trans_de(d->destino, &destino) && lienzo_trans_de(tmp, &fuente)) {
+                        MascaraSuave ms = {w, h, (ptrdiff_t)w, alfa_m};
+                        EntrePaso paso;
+                        memset(&paso, 0, sizeof paso);
+                        paso.lienzo = fuente;
+                        paso.modo = TRANS_NORMAL;
+                        paso.alfa = (float)e->opacidad_relleno;
+                        paso.mascara = &ms;
+                        paso.aislado = 1;
+                        trans_componer(&destino, &paso, x0, y0);
+                    }
                 }
                 free(alfa_m);
                 lienzo_libre(tmp);

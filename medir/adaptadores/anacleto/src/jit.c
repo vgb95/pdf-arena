@@ -70,11 +70,38 @@
 // (en elementos) y devuelve la profundidad final, o -1 si la pila falla.
 typedef int64_t (*FnNativa)(double *pila, int64_t prof);
 
+#define SIMB_PLAN_MAX 128
+#define SIMB_INS_CONST 0  // distinto de todos los OP_* (que empiezan en 1)
+
+typedef struct {
+    uint8_t op;  // SN_CONST o OP_*
+    int16_t a, b;
+    double val;
+} SimbIns;
+
+typedef struct {
+    int n_slots;
+    int n_ins;
+    int cond_reg;
+    int out_reg[16];
+    uint8_t es_contador[16];
+    double delta_contador[16];
+    int n_estado;
+    int estado_idx[16];
+    SimbIns ins[SIMB_PLAN_MAX];
+} SimbPlan;
+
 struct JitFunc {
     FnNativa fn;
     void *memoria;  // región ejecutable
     size_t tam;
     int bucles;     // tramos repetidos compilados como bucle (solo informativo)
+    int tiene_plan;
+    FnNativa fn_pre, fn_post;
+    void *mem_pre, *mem_post;
+    size_t tam_pre, tam_post;
+    SimbPlan *plan;
+    int plan_reps;
 };
 
 #if defined(JIT_NATIVO)
@@ -946,6 +973,244 @@ static void simb_calcular_firma(const Item *items, int n, SimbFirma *f) {
     }
     f->hash = h;
     f->valida = 1;
+}
+
+static int simb_node_marca_vars(const SimbArena *ar, int32_t root, uint32_t *mask) {
+    if (root < 0 || root >= ar->n_nodos) return 0;
+    int32_t st[SIMB_NODOS_MAX];
+    uint8_t vis[SIMB_NODOS_MAX];
+    memset(vis, 0, (size_t)ar->n_nodos);
+    int sp = 0;
+    st[sp++] = root;
+    while (sp > 0) {
+        int32_t id = st[--sp];
+        if (vis[id]) continue;
+        vis[id] = 1;
+        const SimbNodo *nd = &ar->nodos[id];
+        if (nd->tipo == SN_VAR) {
+            if (nd->a >= 0 && nd->a < SIMB_PROF_ENT) *mask |= (1u << nd->a);
+        } else if (nd->tipo == SN_OP1) {
+            if (nd->op != OP_NEG && nd->op != OP_ABS) return 0;
+            if (sp >= SIMB_NODOS_MAX) return 0;
+            st[sp++] = nd->a;
+        } else if (nd->tipo == SN_OP2) {
+            switch (nd->op) {
+            case OP_ADD: case OP_SUB: case OP_MUL:
+            case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+            case OP_EQ: case OP_NE:
+                break;
+            default:
+                return 0;
+            }
+            if (sp + 2 > SIMB_NODOS_MAX) return 0;
+            st[sp++] = nd->a;
+            st[sp++] = nd->b;
+        } else if (nd->tipo != SN_CONST) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int simb_emitir_nodo(const SimbArena *ar, int32_t id, int min_var,
+                            int *mapa, SimbPlan *pl) {
+    if (mapa[id] >= 0) return mapa[id];
+    const SimbNodo *nd = &ar->nodos[id];
+    if (nd->tipo == SN_VAR) {
+        int r = nd->a - min_var;
+        mapa[id] = r;
+        return r;
+    }
+    if (pl->n_slots + pl->n_ins >= SIMB_PLAN_MAX) return -1;
+    SimbIns ins;
+    memset(&ins, 0, sizeof ins);
+    if (nd->tipo == SN_CONST) {
+        double v;
+        memcpy(&v, &nd->val_bits, sizeof v);
+        ins.op = SIMB_INS_CONST;
+        ins.val = v;
+    } else if (nd->tipo == SN_OP1) {
+        int ra = simb_emitir_nodo(ar, nd->a, min_var, mapa, pl);
+        if (ra < 0) return -1;
+        ins.op = nd->op;
+        ins.a = (int16_t)ra;
+    } else if (nd->tipo == SN_OP2) {
+        int ra = simb_emitir_nodo(ar, nd->a, min_var, mapa, pl);
+        int rb = simb_emitir_nodo(ar, nd->b, min_var, mapa, pl);
+        if (ra < 0 || rb < 0) return -1;
+        ins.op = nd->op;
+        ins.a = (int16_t)ra;
+        ins.b = (int16_t)rb;
+    } else {
+        return -1;
+    }
+    if (pl->n_slots + pl->n_ins >= SIMB_PLAN_MAX) return -1;
+    int dst = pl->n_slots + pl->n_ins;
+    pl->ins[pl->n_ins++] = ins;
+    mapa[id] = dst;
+    return dst;
+}
+
+static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
+    memset(pl, 0, sizeof *pl);
+    if (!cuerpo || cuerpo->n < 2 || cuerpo->items[cuerpo->n - 1].tipo != IT_IF ||
+        !cuerpo->items[cuerpo->n - 1].a)
+        return 0;
+    SimbArena ar;
+    simb_arena_init(&ar);
+    SimbEstado st;
+    st.d = SIMB_PROF_ENT;
+    st.base = SIMB_PROF_ENT;
+    int32_t vars[SIMB_PROF_ENT];
+    for (int i = 0; i < SIMB_PROF_ENT; i++) {
+        vars[i] = simb_interna(&ar, (SimbNodo){SN_VAR, 0, i, 0, 0});
+        st.pila[i] = vars[i];
+    }
+    if (!simb_ejecutar_items(&ar, cuerpo->items, cuerpo->n - 1, &st)) return 0;
+    if (st.d != SIMB_PROF_ENT + 1) return 0;
+    for (int i = 0; i < SIMB_PROF_ENT; i++)
+        if (st.pila[i] != vars[i]) return 0;
+    int32_t cond = st.pila[--st.d];
+    if (!simb_ejecutar_items(&ar, cuerpo->items[cuerpo->n - 1].a->items,
+                             cuerpo->items[cuerpo->n - 1].a->n, &st))
+        return 0;
+    if (st.d != SIMB_PROF_ENT) return 0;
+
+    uint32_t mask_cond = 0;
+    if (!simb_node_marca_vars(&ar, cond, &mask_cond)) return 0;
+    uint32_t mask_out[SIMB_PROF_ENT];
+    uint32_t mask_todo = mask_cond;
+    int min_var = SIMB_PROF_ENT;
+    for (int i = 0; i < SIMB_PROF_ENT; i++) {
+        mask_out[i] = 0;
+        if (!simb_node_marca_vars(&ar, st.pila[i], &mask_out[i])) return 0;
+        mask_todo |= mask_out[i];
+        if (st.pila[i] != vars[i] && i < min_var) min_var = i;
+    }
+    for (int i = 0; i < SIMB_PROF_ENT; i++) {
+        if ((mask_todo & (1u << i)) && i < min_var) min_var = i;
+    }
+    if (min_var >= SIMB_PROF_ENT) return 0;
+    int n_slots = SIMB_PROF_ENT - min_var;
+    if (n_slots <= 0 || n_slots > SIMB_PROF_ENT) return 0;
+    pl->n_slots = n_slots;
+
+    // Detecta contadores monótonos (var[i] + const_entera) no leídos por cond ni otros slots.
+    for (int i = min_var; i < SIMB_PROF_ENT; i++) {
+        int s = i - min_var;
+        int32_t out_id = st.pila[i];
+        if (out_id == vars[i]) continue;
+        const SimbNodo *nd = &ar.nodos[out_id];
+        int es_c = 0;
+        double delta = 0.0;
+        if (nd->tipo == SN_OP2 && nd->op == OP_ADD) {
+            double cval = 0.0;
+            if (nd->a == vars[i] && simb_es_const(&ar, nd->b, &cval)) {
+                es_c = 1; delta = cval;
+            } else if (nd->b == vars[i] && simb_es_const(&ar, nd->a, &cval)) {
+                es_c = 1; delta = cval;
+            }
+        }
+        if (es_c && isfinite(delta) && delta != 0.0 && fabs(delta) <= 1e6 &&
+            (double)(int)delta == delta && !(mask_cond & (1u << i))) {
+            int usado_otro = 0;
+            for (int j = min_var; j < SIMB_PROF_ENT; j++) {
+                if (j != i && (mask_out[j] & (1u << i))) { usado_otro = 1; break; }
+            }
+            if (!usado_otro) {
+                pl->es_contador[s] = 1;
+                pl->delta_contador[s] = delta;
+                continue;
+            }
+        }
+        pl->estado_idx[pl->n_estado++] = s;
+    }
+    if (pl->n_estado == 0) return 0;
+
+    int mapa[SIMB_NODOS_MAX];
+    for (int i = 0; i < ar.n_nodos; i++) mapa[i] = -1;
+    int cr = simb_emitir_nodo(&ar, cond, min_var, mapa, pl);
+    if (cr < 0) return 0;
+    pl->cond_reg = cr;
+    for (int i = min_var; i < SIMB_PROF_ENT; i++) {
+        int s = i - min_var;
+        int rr = simb_emitir_nodo(&ar, st.pila[i], min_var, mapa, pl);
+        if (rr < 0) return 0;
+        pl->out_reg[s] = rr;
+    }
+    return 1;
+}
+
+static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, int reps) {
+    int ns = pl->n_slots;
+    if (sp < ns) return -1;
+    double *base = pila + sp - ns;
+    double reg[SIMB_PLAN_MAX];
+    for (int s = 0; s < ns; s++) reg[s] = base[s];
+
+    int ne = pl->n_estado;
+    uint64_t snap[16];
+    for (int k = 0; k < ne; k++) memcpy(&snap[k], &reg[pl->estado_idx[k]], 8);
+    int snap_len = 1, snap_step = 0;
+    int n_ins = pl->n_ins;
+    const SimbIns *ins = pl->ins;
+    int ciclo_hallado = 0;
+    int iter = 0;
+
+    while (iter < reps) {
+        for (int i = 0; i < n_ins; i++) {
+            const SimbIns *in = &ins[i];
+            double v;
+            switch (in->op) {
+            case SIMB_INS_CONST: v = in->val; break;
+            case OP_NEG: v = -reg[in->a]; break;
+            case OP_ABS: v = fabs(reg[in->a]); break;
+            case OP_ADD: v = reg[in->a] + reg[in->b]; break;
+            case OP_SUB: v = reg[in->a] - reg[in->b]; break;
+            case OP_MUL: v = reg[in->a] * reg[in->b]; break;
+            case OP_LT: v = reg[in->a] < reg[in->b] ? 1.0 : 0.0; break;
+            case OP_LE: v = reg[in->a] <= reg[in->b] ? 1.0 : 0.0; break;
+            case OP_GT: v = reg[in->a] > reg[in->b] ? 1.0 : 0.0; break;
+            case OP_GE: v = reg[in->a] >= reg[in->b] ? 1.0 : 0.0; break;
+            case OP_EQ: v = reg[in->a] == reg[in->b] ? 1.0 : 0.0; break;
+            case OP_NE: v = reg[in->a] != reg[in->b] ? 1.0 : 0.0; break;
+            default: return -1;
+            }
+            reg[ns + i] = v;
+        }
+        double cv = reg[pl->cond_reg];
+        if (cv == 0.0 || cv != cv) break;
+        double nxt[16];
+        for (int s = 0; s < ns; s++) nxt[s] = reg[pl->out_reg[s]];
+        for (int s = 0; s < ns; s++) reg[s] = nxt[s];
+        iter++;
+        if (!ciclo_hallado && iter < reps) {
+            int igual = 1;
+            for (int k = 0; k < ne; k++) {
+                uint64_t b;
+                memcpy(&b, &reg[pl->estado_idx[k]], 8);
+                if (b != snap[k]) { igual = 0; break; }
+            }
+            if (igual) {
+                int periodo = snap_step + 1;
+                int restantes = reps - iter;
+                int vueltas = restantes / periodo;
+                if (vueltas > 0) {
+                    double salto = (double)(vueltas * periodo);
+                    for (int s = 0; s < ns; s++)
+                        if (pl->es_contador[s]) reg[s] += salto * pl->delta_contador[s];
+                    iter += vueltas * periodo;
+                }
+                ciclo_hallado = 1;
+            } else if (++snap_step >= snap_len) {
+                for (int k = 0; k < ne; k++) memcpy(&snap[k], &reg[pl->estado_idx[k]], 8);
+                snap_step = 0;
+                if (snap_len < 1024) snap_len <<= 1;
+            }
+        }
+    }
+    for (int s = 0; s < ns; s++) base[s] = reg[s];
+    return sp;
 }
 
 static void detectar_bucles_simbolicos(Bloque *b) {
@@ -2790,6 +3055,18 @@ static int ejecutar_nativa(JitFunc *f, const double *entrada, int nin, double *s
     double pila[JIT_PILA_MAX + JIT_CONTADORES];
     if (nin < 0 || nin > JIT_PILA_MAX || nout < 0) return -1;
     for (int i = 0; i < nin; i++) pila[i] = entrada ? entrada[i] : 0.0;
+    if (f->tiene_plan) {
+        int64_t prof = f->fn_pre ? f->fn_pre(pila, nin) : nin;
+        if (prof < 0 || prof > JIT_PILA_MAX) return -1;
+        prof = ejecutar_simb_plan(f->plan, pila, prof, f->plan_reps);
+        if (prof < 0 || prof > JIT_PILA_MAX) return -1;
+        if (f->fn_post) prof = f->fn_post(pila, (int)prof);
+        if (prof < 0 || prof > JIT_PILA_MAX) return -1;
+        if (prof < nout) return -1;
+        if (prof_final) *prof_final = prof;
+        for (int i = 0; i < nout; i++) salida[i] = pila[prof - nout + i];
+        return 0;
+    }
     int64_t prof = f->fn(pila, nin);
     if (prof < 0 || prof > JIT_PILA_MAX) return -1;
     if (prof < nout) return -1;
@@ -2860,6 +3137,70 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
     return NULL;
 #else
     detectar_bucles(raiz);
+    // Camino rápido portátil: bucle simbólico único de nivel superior con
+    // detección de ciclos de Brent exacta (cierra órbitas periódicas en
+    // decenas de iteraciones en lugar de miles).
+    {
+        int idx_b = -1, n_bucles = 0;
+        for (int i = 0; i < raiz->n; i++) {
+            if (raiz->items[i].tipo == IT_BUCLE) {
+                idx_b = i;
+                n_bucles++;
+            }
+        }
+        if (n_bucles == 1 && raiz->items[idx_b].salida_temprana && raiz->items[idx_b].a) {
+            SimbPlan *pl = a_malloc(sizeof *pl);
+            if (pl && construir_simb_plan(raiz->items[idx_b].a, pl)) {
+                Bloque *pre = bloque_nuevo();
+                Bloque *post = bloque_nuevo();
+                int ok_split = pre != NULL && post != NULL;
+                for (int i = 0; ok_split && i < idx_b; i++)
+                    if (bloque_anade_simple(pre, raiz->items[i])) ok_split = 0;
+                for (int i = idx_b + 1; ok_split && i < raiz->n; i++)
+                    if (bloque_anade_simple(post, raiz->items[i])) ok_split = 0;
+                Sombra sp_pre = {0}, sp_post = {0};
+                if (ok_split && sombra_bloque(pre, &sp_pre) && sombra_bloque(post, &sp_post)) {
+                    JitFunc *fp_pre = pre->n > 0 ? generar_nativo(pre, sp_pre.maximo) : NULL;
+                    JitFunc *fp_post = post->n > 0 ? generar_nativo(post, sp_post.maximo) : NULL;
+                    if ((pre->n == 0 || fp_pre) && (post->n == 0 || fp_post)) {
+                        JitFunc *fp = a_calloc(1, sizeof *fp);
+                        if (fp) {
+                            fp->tiene_plan = 1;
+                            fp->bucles = 1;
+                            fp->plan = pl;
+                            fp->plan_reps = raiz->items[idx_b].repeticiones;
+                            if (fp_pre) {
+                                fp->fn_pre = fp_pre->fn;
+                                fp->mem_pre = fp_pre->memoria;
+                                fp->tam_pre = fp_pre->tam;
+                                free(fp_pre);
+                            }
+                            if (fp_post) {
+                                fp->fn_post = fp_post->fn;
+                                fp->mem_post = fp_post->memoria;
+                                fp->tam_post = fp_post->tam;
+                                free(fp_post);
+                            }
+                            bloque_libre(pre);
+                            bloque_libre(post);
+                            if (verificar(fp, raiz)) {
+                                bloque_libre(raiz);
+                                return fp;
+                            }
+                            jit_libre(fp);
+                            pl = NULL;
+                        }
+                    } else {
+                        jit_libre(fp_pre);
+                        jit_libre(fp_post);
+                    }
+                }
+                bloque_libre(pre);
+                bloque_libre(post);
+            }
+            free(pl);
+        }
+    }
     Sombra s;
     memset(&s, 0, sizeof s);
     if (!sombra_bloque(raiz, &s)) {
@@ -2883,7 +3224,7 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
 
 int jit_eval(JitFunc *f, const double *entrada, int nin, double *salida, int nout) {
 #ifdef JIT_NATIVO
-    if (!f || !f->fn) return -1;
+    if (!f || (!f->fn && !f->tiene_plan)) return -1;
     if (nin > 0 && !entrada) return -1;
     if (nout > 0 && !salida) return -1;
     return ejecutar_nativa(f, entrada, nin, salida, nout, NULL);
@@ -2904,6 +3245,16 @@ void jit_libre(JitFunc *f) {
         munmap(f->memoria, f->tam);
         f->memoria = NULL;
     }
+    if (f->mem_pre) {
+        munmap(f->mem_pre, f->tam_pre);
+        f->mem_pre = NULL;
+    }
+    if (f->mem_post) {
+        munmap(f->mem_post, f->tam_post);
+        f->mem_post = NULL;
+    }
+    free(f->plan);
+    f->plan = NULL;
 #endif
     free(f);
 }
