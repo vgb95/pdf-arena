@@ -3505,6 +3505,8 @@ static JitFunc *generar_simb_plan_nativo(const SimbPlan *pl, int reps) {
 
 #elif defined(JIT_ARM64)
 
+static inline int arm_d(int r) { return r < 8 ? r : r + 8; }  // evita d8..d15 (callee-saved en AAPCS64)
+
 static void arm_ldr_sp(Codigo *c, int gpr, int disp) {
     uint32_t imm = ((uint32_t)(disp / 8) & 0xFFFu) << 10;
     arm(c, 0xF94003E0u | imm | (uint32_t)gpr);  // ldr xgpr, [sp, #disp]
@@ -3561,9 +3563,15 @@ static void arm_cmp_salir(Codigo *c, int op, int ra, int rb, int l_fin) {
 
 static JitFunc *generar_simb_plan_nativo(const SimbPlan *pl, int reps) {
     SimbRegPlan rp;
-    if (!simb_plan_asignar_regs(pl, 30, &rp)) return NULL;  // d30, d31 rascadores
+    if (!simb_plan_asignar_regs(pl, 22, &rp)) return NULL;  // d0..d7, d16..d29 (caller-saved); d30, d31 rascadores
     const int SCR = 30, SCR2 = 31;
     int ns = pl->n_slots;
+    for (int i = 0; i < ns + pl->n_ins; i++)
+        if (rp.reg_of[i] >= 0) rp.reg_of[i] = arm_d(rp.reg_of[i]);
+    if (rp.cond_es_cmp) {
+        rp.cond_a_reg = arm_d(rp.cond_a_reg);
+        rp.cond_b_reg = arm_d(rp.cond_b_reg);
+    }
     Codigo c;
     memset(&c, 0, sizeof c);
     int l_err = etiqueta_nueva(&c);

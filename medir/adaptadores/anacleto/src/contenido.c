@@ -448,19 +448,53 @@ static int lee_nombre(Lexico *l, Token *t) {
 }
 
 static int lee_numero(Lexico *l, Token *t) {
-    char buf[64];
-    size_t n = 0;
-    while (l->pos < l->n) {
-        unsigned char c = l->datos[l->pos];
-        if ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
-            if (n + 1 < sizeof buf) buf[n++] = (char)c;
-            l->pos++;
+    static const double POW10[16] = {
+        1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+        1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
+    };
+    const unsigned char *datos = l->datos;
+    size_t len = l->n, ini = l->pos, pos = ini;
+    int neg = 0;
+    if (pos < len) {
+        if (datos[pos] == '-') { neg = 1; pos++; }
+        else if (datos[pos] == '+') { pos++; }
+    }
+    uint64_t mant = 0;
+    int digitos = 0, frac = 0, en_frac = 0, exacto = 1;
+    while (pos < len) {
+        unsigned char c = datos[pos];
+        if (c >= '0' && c <= '9') {
+            if (digitos < 15) {
+                mant = mant * 10u + (uint64_t)(c - '0');
+                digitos++;
+                if (en_frac) frac++;
+            } else {
+                exacto = 0;
+            }
+            pos++;
+        } else if (c == '.' && !en_frac) {
+            en_frac = 1;
+            pos++;
+        } else if (c == '.' || c == '+' || c == '-') {
+            exacto = 0;
+            pos++;
         } else {
             break;
         }
     }
-    buf[n] = 0;
+    l->pos = pos;
     t->tipo = T_NUM;
+    if (exacto && digitos > 0 && frac <= 15) {
+        double v = (double)mant;
+        if (frac > 0) v /= POW10[frac];
+        t->num = neg ? -v : v;
+        return 1;
+    }
+    char buf[64];
+    size_t n = pos - ini;
+    if (n >= sizeof buf) n = sizeof buf - 1;
+    memcpy(buf, datos + ini, n);
+    buf[n] = 0;
     t->num = strtod(buf, NULL);
     return 1;
 }
