@@ -1091,7 +1091,7 @@ struct CacheAristas {
     unsigned long generacion;
     int usos;      // bandas leyéndolo ahora
     int retirado;  // ya no se busca: se libera cuando usos llega a 0
-    CacheAristas *siguiente;
+    CacheAristas *siguiente_cache;
 };
 
 #ifdef ANACLETO_PRUEBAS
@@ -1130,10 +1130,10 @@ static void cache_poda(Ruta *r) {
     while (*p) {
         CacheAristas *c = *p;
         if (c->retirado && c->usos <= 0) {
-            *p = c->siguiente;
+            *p = c->siguiente_cache;
             cache_libre(c);
         } else {
-            p = &c->siguiente;
+            p = &c->siguiente_cache;
         }
     }
 }
@@ -1281,7 +1281,7 @@ static CacheAristas *cache_toma(Ruta *r, Matriz m, double tol) {
             pthread_mutex_unlock(&r->cache_cerrojo);
             return c;
         }
-        c = c->siguiente;
+        c = c->siguiente_cache;
     }
     c = a_calloc(1, sizeof *c);
     if (!c) {
@@ -1291,9 +1291,9 @@ static CacheAristas *cache_toma(Ruta *r, Matriz m, double tol) {
     c->m = m;
     c->tol = tol;
     c->generacion = r->generacion;
-    c->siguiente = r->cache;
+    c->siguiente_cache = r->cache;
     r->cache = c;
-    for (CacheAristas *v = c->siguiente; v; v = v->siguiente) v->retirado = 1;
+    for (CacheAristas *v = c->siguiente_cache; v; v = v->siguiente_cache) v->retirado = 1;
     cache_construye(r, c);
     c->usos = 1;
     cache_poda(r);
@@ -1314,7 +1314,7 @@ static void cache_ruta_libre(Ruta *r) {
     if (atomic_load(&r->cache_estado) == 2) pthread_mutex_destroy(&r->cache_cerrojo);
     CacheAristas *c = r->cache;
     while (c) {
-        CacheAristas *s = c->siguiente;
+        CacheAristas *s = c->siguiente_cache;
         cache_libre(c);
         c = s;
     }

@@ -221,6 +221,33 @@ static void prueba_roll_recortado(void) {
     }
 }
 
+// ------------------------------------------------------------------ sombra tras encoger
+//
+// La sombra es circular (64 ranuras): tras subir a 100 y bajar a 30, la ranura
+// de la posición 26 todavía tiene el valor guardado en la 90. `3 index` lee la
+// 26 y `copy` usa lo leído como operando: si la ranura se reutilizara, el copy
+// de 91 elementos compilaría. La posición absoluta debe invalidarla.
+static void prueba_sombra_encogida(void) {
+    char programa[2048];
+    size_t n = 0;
+    anexar(programa, sizeof programa, &n, "{ ");
+    for (int i = 1; i <= 100; i++) {
+        char numero[8];
+        snprintf(numero, sizeof numero, "%d ", i);
+        anexar(programa, sizeof programa, &n, numero);
+    }
+    for (int i = 0; i < 70; i++) anexar(programa, sizeof programa, &n, "pop ");
+    anexar(programa, sizeof programa, &n, "3 index copy }");
+    size_t largo = strlen(programa);
+    double s = 0;
+    EXIGIR(jit_interpretar((const uint8_t *)programa, largo, NULL, 0, &s, 1) == 0 && igual(s, 26.0),
+           "el intérprete ejecuta el index tras encoger la pila");
+    if (jit_disponible()) {
+        EXIGIR(jit_compilar((const uint8_t *)programa, largo) == NULL,
+               "la sombra no reutiliza una ranura de otra posición");
+    }
+}
+
 // ------------------------------------------------------------------ if/ifelse
 
 static void prueba_control(void) {
@@ -652,6 +679,7 @@ int main(void) {
     prueba_comparaciones();
     prueba_pila();
     prueba_roll_recortado();
+    prueba_sombra_encogida();
     prueba_control();
     prueba_if_cache();
     prueba_mandelbrot();

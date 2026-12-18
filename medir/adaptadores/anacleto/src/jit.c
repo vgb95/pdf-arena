@@ -682,6 +682,7 @@ static void detectar_bucles(Bloque *b) {
 typedef struct {
     int d;             // profundidad relativa respecto de la entrada
     int maximo, minimo;
+    int posicion[JIT_SOMBRA_MAX];  // posición absoluta que guarda cada ranura
     int conocida[JIT_SOMBRA_MAX];
     double valor[JIT_SOMBRA_MAX];
 } Sombra;
@@ -691,6 +692,7 @@ static int sombra_slot(int r) { return ((r % JIT_SOMBRA_MAX) + JIT_SOMBRA_MAX) %
 static void sombra_poner(Sombra *s, int r, int conocida, double valor) {
     if (r < 0) return;
     int k = sombra_slot(r);
+    s->posicion[k] = r;
     s->conocida[k] = conocida;
     s->valor[k] = valor;
 }
@@ -698,7 +700,7 @@ static void sombra_poner(Sombra *s, int r, int conocida, double valor) {
 static int sombra_leer(const Sombra *s, int r, double *valor) {
     if (r < 0 || r >= s->d || r < s->d - JIT_SOMBRA_MAX) return 0;
     int k = sombra_slot(r);
-    if (!s->conocida[k]) return 0;
+    if (s->posicion[k] != r || !s->conocida[k]) return 0;
     if (valor) *valor = s->valor[k];
     return 1;
 }
