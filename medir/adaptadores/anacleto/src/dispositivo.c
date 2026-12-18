@@ -1072,7 +1072,7 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
     if (!ruta) return;
     marcar_sucio(d, area);
     Color c = color_con_alfa(color, opacidad);
-    int n = r->n <= 8 ? 1 : bandas_para(d, area);
+    int n = bandas_para(d, area);
     double t0 = perfil_ahora();
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, e->grosor, e->guion,
@@ -1116,7 +1116,7 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
     if (!ruta) return;
     marcar_sucio(d, area);
     Color c = color_con_alfa(color, opacidad);
-    int n = r->n <= 8 ? 1 : bandas_para(d, area);
+    int n = bandas_para(d, area);
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, grosor, guion, n_guion,
                                    fase, rect_trasladar(area, -d->origen.x, -d->origen.y));
@@ -2390,6 +2390,41 @@ static int camino_es_rect_alineado(const RutaContenido *r, Matriz m) {
     return 1;
 }
 
+static int camino_cuad_convexo(const RutaContenido *r, Matriz m, double a[4],
+                               double b[4], double c[4]) {
+    if (!r || (r->n != 4 && r->n != 5)) return 0;
+    if (r->seg[0].tipo != SEG_MOVER || r->seg[1].tipo != SEG_LINEA ||
+        r->seg[2].tipo != SEG_LINEA || r->seg[3].tipo != SEG_LINEA ||
+        (r->n == 5 && r->seg[4].tipo != SEG_CERRAR))
+        return 0;
+    Punto p[4];
+    for (int i = 0; i < 4; i++) {
+        p[i] = matriz_aplica(m, r->seg[i].p0);
+        if (!isfinite(p[i].x) || !isfinite(p[i].y)) return 0;
+    }
+    int pos = 0, neg = 0;
+    for (int i = 0; i < 4; i++) {
+        Punto u = p[i], v = p[(i + 1) & 3], w = p[(i + 2) & 3];
+        double ex = v.x - u.x, ey = v.y - u.y;
+        double cruz = ex * (w.y - u.y) - ey * (w.x - u.x);
+        if (cruz > 0) pos++;
+        else if (cruz < 0) neg++;
+    }
+    if ((pos > 0 && neg > 0) || (pos == 0 && neg == 0)) return 0;
+    double signo = pos > 0 ? 1.0 : -1.0;
+    for (int i = 0; i < 4; i++) {
+        Punto u = p[i], v = p[(i + 1) & 3];
+        double ex = v.x - u.x, ey = v.y - u.y;
+        double len = hypot(ex, ey);
+        if (!(len > 0.0)) return 0;
+        // Normal interior unitaria: a*x + b*y + c >= 0 dentro del cuadrilátero.
+        a[i] = (-ey * signo) / len;
+        b[i] = (ex * signo) / len;
+        c[i] = -(a[i] * u.x + b[i] * u.y);
+    }
+    return 1;
+}
+
 static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
                              Matriz m_pat, const RutaContenido *r, int regla,
                              Matriz ctm, Rect area, double opacidad) {
@@ -2413,7 +2448,10 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
     if (w <= 0 || h <= 0) return 1;
 
     uint8_t *alfa_m = NULL;
-    if (!camino_es_rect_alineado(r, ctm)) {
+    int es_rect = camino_es_rect_alineado(r, ctm);
+    double qa[4] = {0}, qb[4] = {0}, qc[4] = {0};
+    int es_cuad = !es_rect && camino_cuad_convexo(r, ctm, qa, qb, qc);
+    if (!es_rect && !es_cuad) {
         if ((int64_t)w * h > 4194304) return 0;
         Lienzo *ml = lienzo_nuevo(w, h);
         Pintor *mp = ml ? pintor_nuevo(ml) : NULL;
@@ -2458,22 +2496,56 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
     double esc_x = (double)tw / bw, esc_y = (double)th / bh;
     float op = (float)opacidad;
     for (int fy = 0; fy < h; fy++) {
+        double py_dev = d->origen.y + (double)(y0 + fy) + 0.5;
+        double px_dev0 = d->origen.x + (double)x0 + 0.5;
+        double d_ed[4];
+        if (es_cuad) {
+            for (int k = 0; k < 4; k++) d_ed[k] = qa[k] * px_dev0 + qb[k] * py_dev + qc[k];
+        }
         Punto u0 = matriz_aplica(inv, (Punto){(double)x0 + 0.5, (double)(y0 + fy) + 0.5});
         double ux = u0.x - caja.x0, uy = u0.y - caja.y0;
         double dux = inv.a, duy = inv.b;
         uint8_t *df = dest + (size_t)(y0 + fy) * (size_t)dpaso + (size_t)x0 * 4u;
         const uint8_t *mf = alfa_m ? alfa_m + (size_t)fy * (size_t)w : NULL;
         for (int fx = 0; fx < w; fx++, ux += dux, uy += duy, df += 4) {
-            int ma = mf ? mf[fx] : 255;
-            if (ma == 0) continue;
+            int ma = 255;
+            if (es_cuad) {
+                double mmin = d_ed[0];
+                if (d_ed[1] < mmin) mmin = d_ed[1];
+                if (d_ed[2] < mmin) mmin = d_ed[2];
+                if (d_ed[3] < mmin) mmin = d_ed[3];
+                d_ed[0] += qa[0]; d_ed[1] += qa[1]; d_ed[2] += qa[2]; d_ed[3] += qa[3];
+                if (mmin <= -0.5) continue;
+                if (mmin < 0.5) ma = (int)((mmin + 0.5) * 255.0 + 0.5);
+            } else if (mf) {
+                ma = mf[fx];
+                if (ma == 0) continue;
+            }
             double tx = ux - floor(ux * inv_sx) * sx;
             double ty = uy - floor(uy * inv_sy) * sy;
             if (tx >= bw || ty >= bh) continue;
-            int ix = (int)(tx * esc_x);
-            int iy = (int)(ty * esc_y);
-            if (ix < 0) ix = 0; else if (ix >= tw) ix = tw - 1;
-            if (iy < 0) iy = 0; else if (iy >= th) iy = th - 1;
-            const uint8_t *sp = tex + ((size_t)iy * (size_t)tw + (size_t)ix) * 4u;
+            double sx_p = tx * esc_x - 0.5;
+            double sy_p = ty * esc_y - 0.5;
+            int ix0 = (int)floor(sx_p);
+            int iy0 = (int)floor(sy_p);
+            int fxf = (int)((sx_p - ix0) * 256.0 + 0.5);
+            int fyf = (int)((sy_p - iy0) * 256.0 + 0.5);
+            int ix1 = ix0 + 1, iy1 = iy0 + 1;
+            if (ix0 < 0) ix0 += tw; else if (ix0 >= tw) ix0 -= tw;
+            if (ix1 < 0) ix1 += tw; else if (ix1 >= tw) ix1 -= tw;
+            if (iy0 < 0) iy0 += th; else if (iy0 >= th) iy0 -= th;
+            if (iy1 < 0) iy1 += th; else if (iy1 >= th) iy1 -= th;
+            const uint8_t *p00 = tex + ((size_t)iy0 * (size_t)tw + (size_t)ix0) * 4u;
+            const uint8_t *p10 = tex + ((size_t)iy0 * (size_t)tw + (size_t)ix1) * 4u;
+            const uint8_t *p01 = tex + ((size_t)iy1 * (size_t)tw + (size_t)ix0) * 4u;
+            const uint8_t *p11 = tex + ((size_t)iy1 * (size_t)tw + (size_t)ix1) * 4u;
+            int w00 = (256 - fxf) * (256 - fyf);
+            int w10 = fxf * (256 - fyf);
+            int w01 = (256 - fxf) * fyf;
+            int w11 = fxf * fyf;
+            uint8_t sp[4];
+            for (int c = 0; c < 4; c++)
+                sp[c] = (uint8_t)((p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11 + 32768) >> 16);
             unsigned sa = sp[3];
             if (sa == 0) continue;
             float cov = ((float)sa / 255.0f) * ((float)ma / 255.0f) * op;

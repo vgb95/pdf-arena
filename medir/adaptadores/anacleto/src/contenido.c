@@ -956,16 +956,6 @@ static void cierra_dict(Interprete *it) {
     v->u.dicc.n = k;
 }
 
-static const Valor *valor_dict_busca(const Valor *d, const char *clave) {
-    if (!d || d->tipo != V_DICT) return NULL;
-    size_t n = strlen(clave);
-    for (int i = 0; i < d->u.dicc.n; i++) {
-        const EntradaDict *e = &d->u.dicc.e[i];
-        if (e->clave_n == n && memcmp(e->clave, clave, n) == 0) return e->valor;
-    }
-    return NULL;
-}
-
 // ------------------------------------------------------------------ espacios de color
 
 static void analiza_nombre(const char *n, Espacio *e) {

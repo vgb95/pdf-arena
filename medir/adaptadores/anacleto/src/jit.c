@@ -1662,7 +1662,6 @@ static void ar_retorno_prof(Codigo *c);
 static void ar_retorno_error(Codigo *c);
 static void ar_cargar_f(Codigo *c, int freg, int tipo, int base, int desp);
 static void ar_guardar_f(Codigo *c, int tipo, int base, int desp, int freg);
-static void ar_cargar_i(Codigo *c, int ireg, int base, int desp);
 static void ar_guardar_i(Codigo *c, int base, int desp, int ireg);
 static void ar_mover_f(Codigo *c, int dst, int src);
 static void ar_const_f(Codigo *c, int freg, double v);
@@ -2453,10 +2452,6 @@ static void x64_guardar_i(Codigo *c, int base, int32_t desp, int src) {
     x64_rex(c, 1, src >= 8, 0, base >= 8);
     codigo8(c, 0x89);
     x64_mem(c, src & 7, base, desp);
-}
-
-static void ar_cargar_i(Codigo *c, int ireg, int base, int desp) {
-    x64_cargar_i(c, x64_reg_i(ireg), x64_reg_i(base), desp);
 }
 
 static void ar_guardar_i(Codigo *c, int base, int desp, int ireg) {
