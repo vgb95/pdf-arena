@@ -145,6 +145,7 @@ typedef struct {
     // textura que se compone al cerrar.
     int cacheable;               // el grupo se puede guardar como textura
     int sin_rotar;               // 1: el lienzo del grupo está en /BBox local sin giro
+    int bw, bh;                  // tamaño lógico del lienzo sin giro (sin redondeo del pool)
     Rect bbox_local;             // /BBox local si sin_rotar == 1
     Matriz m_local_dev;          // espacio local del Form -> espacio de dispositivo
     const PdfObj *objeto;        // Form XObject de origen, o NULL
@@ -733,9 +734,10 @@ static unsigned textura_anotar_uso(DispositivoAnacleto *d, uint64_t firma) {
 // el presupuesto. Desaloja en FIFO lo más viejo hasta que quepa.
 static void textura_guardar(DispositivoAnacleto *d, const GrupoTrans *g) {
     if (!g->lienzo || !g->cacheable) return;
-    int w = pixeles_de(g->area.x1 - g->area.x0);
-    int h = pixeles_de(g->area.y1 - g->area.y0);
+    int w = g->sin_rotar ? g->bw : pixeles_de(g->area.x1 - g->area.x0);
+    int h = g->sin_rotar ? g->bh : pixeles_de(g->area.y1 - g->area.y0);
     if (w < TEXTURA_LADO_MIN || h < TEXTURA_LADO_MIN) return;
+    if (w > lienzo_ancho(g->lienzo) || h > lienzo_alto(g->lienzo)) return;
     if (lienzo_formato(g->lienzo) != LIENZO_U8) return;
     int paso = lienzo_paso(g->lienzo);
     const uint8_t *src = lienzo_datos_const(g->lienzo);
@@ -860,8 +862,12 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
     if (w <= 0 || h <= 0) return;
     int dx0 = (int)floor(area.x0 - d->origen.x);
     int dy0 = (int)floor(area.y0 - d->origen.y);
-    uint8_t *tmp = a_calloc((size_t)w * (size_t)h, 4);
+    uint8_t tmp_pila[4096 * 4];
+    uint8_t *tmp = ((size_t)w * (size_t)h <= 4096)
+                       ? tmp_pila
+                       : a_calloc((size_t)w * (size_t)h, 4);
     if (!tmp) return;
+    if (tmp == tmp_pila) memset(tmp_pila, 0, (size_t)w * (size_t)h * 4);
     double sx_f = (double)tw / bw;
     double sy_f = (double)th / bh;
     for (int fy = 0; fy < h; fy++) {
@@ -876,13 +882,13 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
             if (tx < -0.5 || tx >= (double)tw - 0.5 || ty < -0.5 || ty >= (double)th - 0.5)
                 continue;
             int x0 = (int)floor(tx), y0 = (int)floor(ty);
-            double fxf = tx - x0, fyf = ty - y0;
+            float fxf = (float)(tx - x0), fyf = (float)(ty - y0);
             int x1 = x0 + 1, y1 = y0 + 1;
-            if (x0 < 0) { x0 = 0; fxf = 0; }
+            if (x0 < 0) { x0 = 0; fxf = 0.0f; }
             if (x0 >= tw) x0 = tw - 1;
             if (x1 < 0) x1 = 0;
             if (x1 >= tw) x1 = tw - 1;
-            if (y0 < 0) { y0 = 0; fyf = 0; }
+            if (y0 < 0) { y0 = 0; fyf = 0.0f; }
             if (y0 >= th) y0 = th - 1;
             if (y1 < 0) y1 = 0;
             if (y1 >= th) y1 = th - 1;
@@ -891,10 +897,10 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
             const uint8_t *p01 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x0 * 4;
             const uint8_t *p11 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x1 * 4;
             for (int c = 0; c < 4; c++) {
-                double arriba = p00[c] + (p10[c] - p00[c]) * fxf;
-                double abajo = p01[c] + (p11[c] - p01[c]) * fxf;
-                double v = arriba + (abajo - arriba) * fyf;
-                out[c] = (uint8_t)(v + 0.5);
+                float arriba = (float)p00[c] + (float)(p10[c] - p00[c]) * fxf;
+                float abajo = (float)p01[c] + (float)(p11[c] - p01[c]) * fxf;
+                float v = arriba + (abajo - arriba) * fyf;
+                out[c] = (uint8_t)(v + 0.5f);
             }
         }
     }
@@ -906,7 +912,7 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
     paso.mascara = mascara;
     paso.aislado = 1;
     trans_componer(&destino, &paso, dx0, dy0);
-    free(tmp);
+    if (tmp != tmp_pila) free(tmp);
 }
 
 // ------------------------------------------------------------------ pila de grupos
@@ -1339,9 +1345,12 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
     if (!d->destino || !t || !t->cadena || t->n == 0) return;
-    int rellena = (t->modo_render & 1) != 0;
-    int traza = (t->modo_render & 2) != 0;
-    int recorta = (t->modo_render & 4) != 0;
+    // ISO 32000-1 tabla 106: Tr=0 rellena, 1 traza, 2 ambos, 3 invisible,
+    // 4-6 añaden recorte, 7 solo recorta.
+    int mr = t->modo_render;
+    int rellena = (mr == 0 || mr == 2 || mr == 4 || mr == 6);
+    int traza = (mr == 1 || mr == 2 || mr == 5 || mr == 6);
+    int recorta = (mr >= 4 && mr <= 7);
     if (!rellena && !traza && !recorta) return;  // modo 3: invisible
 
     Fuente *f = t->fuente_obj ? fuente_de_objeto(d, t->fuente_obj) : NULL;
@@ -2340,9 +2349,24 @@ static void celda_color(void *ctx, Color color, Rect region) {
     marcar_sucio(d, rect_trasladar(region, d->origen.x, d->origen.y));
 }
 
+static int camino_es_rect_alineado(const RutaContenido *r, Matriz m) {
+    if (!r || (r->n != 4 && r->n != 5)) return 0;
+    if (r->seg[0].tipo != SEG_MOVER || r->seg[1].tipo != SEG_LINEA ||
+        r->seg[2].tipo != SEG_LINEA || r->seg[3].tipo != SEG_LINEA ||
+        (r->n == 5 && r->seg[4].tipo != SEG_CERRAR))
+        return 0;
+    Punto p[4];
+    for (int i = 0; i < 4; i++) p[i] = matriz_aplica(m, r->seg[i].p0);
+    for (int i = 0; i < 4; i++) {
+        Punto a = p[i], b = p[(i + 1) & 3];
+        double esc = fmax(1.0, fmax(fabs(a.x) + fabs(b.x), fabs(a.y) + fabs(b.y)));
+        if (fabs(a.x - b.x) > 1e-6 * esc && fabs(a.y - b.y) > 1e-6 * esc) return 0;
+    }
+    return 1;
+}
+
 static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int regla,
                                        const PatronRelleno *patron, const Clip *clip) {
-    (void)regla;  // el recorte exacto del camino no lo da el rasterizador
     DispositivoAnacleto *d = (DispositivoAnacleto *)ctx;
     if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
@@ -2357,6 +2381,18 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
     }
     Patron *p = patron_de_objeto(d, patron->objeto, 0);
     if (!p) return;
+    Matriz m_pat = matriz_mul(patron->matriz, matriz_lienzo(d, e));
+    // Atajo subpíxel con recorte exacto: si la celda con subpatrones mide menos
+    // que 3.5 px, rellenar el camino con el color medio exacto es más rápido y
+    // respeta el borde exacto del polígono.
+    double lx = fabs(patron_xstep_de(p)) * hypot(m_pat.a, m_pat.b);
+    double ly = fabs(patron_ystep_de(p)) * hypot(m_pat.c, m_pat.d);
+    double lado_p = fmax(lx, ly);
+    double umbral_p = (patron_num_hijos(p) > 0 && patron_contenido_de(p, NULL) != NULL) ? 3.5 : 0.6;
+    if (lado_p > 0.0 && lado_p < umbral_p) {
+        rellenar(ctx, r, regla, patron_fondo_de(p), e->opacidad_relleno, clip);
+        return;
+    }
     if (!d->pintor_patron) {
         d->pintor_patron = pintor_patron_nuevo(PATRON_PROFUNDIDAD);
         if (!d->pintor_patron) return;
@@ -2367,7 +2403,102 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
     d->celda.color_base = patron->color_base;
     d->celda.sin_color = patron->sin_color;
     marcar_sucio(d, area);
-    patron_pintar(d->pintor_patron, p, matriz_mul(patron->matriz, matriz_lienzo(d, e)),
+
+    // Si el camino no es un rectángulo alineado (p.ej. celdas giradas), hay que
+    // recortar el patrón al contorno exacto para que una mitad no pise a otra.
+    Rect dst_area = rect_pixeles(rect_interseca(rect_trasladar(area, -d->origen.x, -d->origen.y),
+                                                rect_lienzo(d->destino)));
+    if (!camino_es_rect_alineado(r, e->ctm) && !rect_vacio_p(dst_area)) {
+        int x0 = (int)dst_area.x0, y0 = (int)dst_area.y0;
+        int w = pixeles_de(dst_area.x1 - dst_area.x0);
+        int h = pixeles_de(dst_area.y1 - dst_area.y0);
+        if (w > 0 && h > 0 && (int64_t)w * h <= 4194304) {
+            Lienzo *ml = lienzo_nuevo(w, h);
+            Pintor *mp = ml ? pintor_nuevo(ml) : NULL;
+            uint8_t *alfa_m = a_malloc((size_t)w * (size_t)h);
+            Lienzo *tmp = lienzo_nuevo(w, h);
+            if (ml && mp && alfa_m && tmp) {
+                Punto orig_ant = d->origen;
+                Punto orig_tmp = {orig_ant.x + (double)x0, orig_ant.y + (double)y0};
+                Matriz m_clip = matriz_mul(e->ctm, traslacion(-orig_tmp.x, -orig_tmp.y));
+                pintor_matriz(mp, m_clip);
+                Ruta *rr = ruta_raster_de(r);
+                if (rr) {
+                    pintor_clip_ruta(mp, rr, regla ? REGLA_PAR_IMPAR : REGLA_NO_NULA);
+                    ruta_libre(rr);
+                }
+                pintor_matriz(mp, matriz_identidad());
+                pintor_color_relleno(mp, (Color){1, 1, 1, 1});
+                Ruta *cuadro = ruta_nueva();
+                if (cuadro) {
+                    ruta_rect(cuadro, 0, 0, (double)w, (double)h);
+                    pintor_rellenar(mp, cuadro, REGLA_NO_NULA);
+                    ruta_libre(cuadro);
+                }
+                const uint8_t *md = lienzo_datos_const(ml);
+                int mpaso = lienzo_paso(ml);
+                for (int yy = 0; yy < h; yy++) {
+                    const uint8_t *fila = md + (size_t)yy * (size_t)mpaso;
+                    uint8_t *dst = alfa_m + (size_t)yy * (size_t)w;
+                    for (int xx = 0; xx < w; xx++) dst[xx] = fila[xx * 4 + 3];
+                }
+                // Liberar lienzo y pintor de la máscara antes de recursar.
+                pintor_libre(mp);
+                lienzo_libre(ml);
+                mp = NULL;
+                ml = NULL;
+
+                Lienzo *dest_ant = d->destino;
+                Rect sucio_ant = d->sucio;
+                Pintor *pincel_ant = d->pincel;
+                Lienzo *pl_ant = d->pincel_lienzo;
+                size_t base_n = d->n_estado;
+                Matriz m_pat_tmp = matriz_mul(patron->matriz,
+                                              matriz_mul(e->ctm, traslacion(-orig_tmp.x, -orig_tmp.y)));
+                dispositivo_guardar(&d->base);
+                if (d->n_estado > base_n) {
+                    d->destino = tmp;
+                    d->origen = orig_tmp;
+                    d->sucio = rect_vacio();
+                    d->pincel = NULL;
+                    d->pincel_lienzo = NULL;
+                    estado_actual(d)->clip = rect_trasladar((Rect){0, 0, (double)w, (double)h},
+                                                            orig_tmp.x, orig_tmp.y);
+                    patron_pintar(d->pintor_patron, p, m_pat_tmp,
+                                  (Rect){0, 0, (double)w, (double)h}, celda_pintar, &d->celda);
+                    while (d->n_estado > base_n) dispositivo_restaurar(&d->base);
+                }
+                if (d->pincel) pintor_libre(d->pincel);
+                d->destino = dest_ant;
+                d->origen = orig_ant;
+                d->sucio = sucio_ant;
+                d->pincel = pincel_ant;
+                d->pincel_lienzo = pl_ant;
+
+                LienzoTrans destino, fuente;
+                if (lienzo_trans_de(d->destino, &destino) && lienzo_trans_de(tmp, &fuente)) {
+                    MascaraSuave ms = {w, h, (ptrdiff_t)w, alfa_m};
+                    EntrePaso paso;
+                    memset(&paso, 0, sizeof paso);
+                    paso.lienzo = fuente;
+                    paso.modo = TRANS_NORMAL;
+                    paso.alfa = (float)e->opacidad_relleno;
+                    paso.mascara = &ms;
+                    paso.aislado = 1;
+                    trans_componer(&destino, &paso, x0, y0);
+                }
+                free(alfa_m);
+                lienzo_libre(tmp);
+                return;
+            }
+            free(alfa_m);
+            pintor_libre(mp);
+            lienzo_libre(ml);
+            lienzo_libre(tmp);
+        }
+    }
+
+    patron_pintar(d->pintor_patron, p, m_pat,
                   rect_trasladar(area, -d->origen.x, -d->origen.y), celda_pintar, &d->celda);
 }
 
@@ -2619,6 +2750,8 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
     g.estado_n = estado_n;
     g.cacheable = cacheable;
     g.sin_rotar = sin_rotar;
+    g.bw = bw;
+    g.bh = bh;
     g.bbox_local = bbox_local;
     g.m_local_dev = m_local_dev;
     g.objeto = grupo->objeto;
@@ -2739,7 +2872,7 @@ static void grupo_fin(void *base) {
             if (!rect_vacio_p(en_padre) && lienzo_trans_de(d->destino, &destino) &&
                 lienzo_trans_de(g.lienzo, &fuente)) {
                 if (g.sin_rotar) {
-                    textura_componer_afin(d, fuente.datos, fuente.ancho, fuente.alto,
+                    textura_componer_afin(d, fuente.datos, g.bw, g.bh,
                                           fuente.zancada, g.bbox_local, g.m_local_dev, g.area,
                                           g.modo, g.alfa,
                                           g.tiene_mascara ? &g.mascara : NULL);

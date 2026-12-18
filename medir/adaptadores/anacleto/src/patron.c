@@ -533,8 +533,9 @@ void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
 
     pp->pila[pp->profundidad++] = (MarcoPintura){p, me};
 
-    if (lado_celda(p, me) < PATRON_UMBRAL_CELDA) {
-        // Menos de un píxel por celda: el mosaico se resume en su color medio.
+    double umbral = (p->nhijos > 0 && p->contenido) ? 3.5 : PATRON_UMBRAL_CELDA;
+    if (lado_celda(p, me) < umbral) {
+        // Celda demasiado pequeña (o con subpatrones subpíxel): resumen por color medio.
         if (pp->cb_color) rellena_media(pp, p, me, region);
         pp->profundidad--;
         return;

@@ -893,6 +893,10 @@ typedef struct {
     int cap_dif;
     int64_t *dif_neg;  // área de devanado negativo, separada de la positiva
     int cap_dif_neg;
+    int32_t *ys;       // cortes verticales de subfranjas en barre_fila
+    int cap_ys;
+    Cruce *sub;        // cruces recortados a una subfranja en barre_fila
+    int cap_sub;
 } MemoriaRelleno;
 
 // ------------------------------------------------------------------ pintor
@@ -976,6 +980,8 @@ DEFINE_CRECE(crece_activos, activos, cap_activos, int)
 DEFINE_CRECE(crece_cruces, cruces, cap_cruces, Cruce)
 DEFINE_CRECE(crece_cabeza, cabeza, cap_cabeza, int)
 DEFINE_CRECE(crece_siguiente, siguiente, cap_siguiente, int)
+DEFINE_CRECE(crece_ys, ys, cap_ys, int32_t)
+DEFINE_CRECE(crece_sub, sub, cap_sub, Cruce)
 
 #undef DEFINE_CRECE
 
@@ -1661,8 +1667,8 @@ static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1
     int32_t *ys = ys_pila;
     int max_ys = n_act * 2 + 2;
     if (max_ys > (int)(sizeof ys_pila / sizeof ys_pila[0])) {
-        ys = a_malloc((size_t)max_ys * sizeof *ys);
-        if (!ys) return;
+        if (!crece_ys(rz->memoria, max_ys)) return;
+        ys = rz->memoria->ys;
     }
     int nys = 0;
     for (int i = 0; i < n_act; i++) {
@@ -1684,11 +1690,8 @@ static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1
     Cruce sub_pila[128];
     Cruce *sub = sub_pila;
     if (n_act > (int)(sizeof sub_pila / sizeof sub_pila[0])) {
-        sub = a_malloc((size_t)n_act * sizeof *sub);
-        if (!sub) {
-            if (ys != ys_pila) free(ys);
-            return;
-        }
+        if (!crece_sub(rz->memoria, n_act)) return;
+        sub = rz->memoria->sub;
     }
 
     for (int s = 0; s + 1 < u; s++) {
@@ -1713,8 +1716,6 @@ static void barre_fila(Relleno *rz, ReglaRelleno regla, int fila, int c0, int c1
         barre_franja(&ac, regla, sub, ns, ytop, sy0, sy1);
     }
 
-    if (sub != sub_pila) free(sub);
-    if (ys != ys_pila) free(ys);
     if (ac.max < ac.min) return;
     aplicar_fila(rz, regla, fila, c0, c1, &ac);
 }
@@ -1972,41 +1973,45 @@ static int rects_alineados_banda(Relleno *rz, ReglaRelleno regla, const Ruta *r,
 #define AGUJAS_GROSOR_MAX 0.5
 #define AGUJAS_ASPECTO_MIN 4.0
 
-// Si el subcamino i es un triángulo (MOVER, LINEA, LINEA, CERRAR), devuelve sus
-// tres puntos transformados y avanza *k. Si no, devuelve 0.
-static int tri_subcamino(const Ruta *r, int i, int *k, Matriz m, Punto q[3]) {
-    if (i + 4 > r->n) return 0;
+// Si el subcamino i es un triángulo (MOVER, LINEA, LINEA[, CERRAR]), devuelve
+// sus tres puntos transformados y avanza *k. Si no, devuelve 0.
+static int tri_subcamino(const Ruta *r, int i, int paso_cmd, int *k, Matriz m, Punto q[3]) {
+    if (i + paso_cmd > r->n) return 0;
     if (r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
-        r->cmd[i + 2] != CMD_LINEA || r->cmd[i + 3] != CMD_CERRAR)
+        r->cmd[i + 2] != CMD_LINEA || (paso_cmd == 4 && r->cmd[i + 3] != CMD_CERRAR))
         return 0;
     for (int j = 0; j < 3; j++) q[j] = matriz_aplica(m, ruta_punto(r, *k + j));
     *k += 3;
-    return 4;
+    return paso_cmd;
 }
 
 // Convierte un triángulo fino en su segmento eje (base -> vértice opuesto) y el
 // ancho de su base en píxeles. Devuelve 0 si no es válido o no es alargado.
 static int aguja_de_triangulo(const Punto q[3], Punto *a, Punto *b, double *ancho_base) {
-    double d01 = hypot(q[1].x - q[0].x, q[1].y - q[0].y);
-    double d12 = hypot(q[2].x - q[1].x, q[2].y - q[1].y);
-    double d20 = hypot(q[0].x - q[2].x, q[0].y - q[2].y);
-    double base_len;
+    double dx01 = q[1].x - q[0].x, dy01 = q[1].y - q[0].y;
+    double dx12 = q[2].x - q[1].x, dy12 = q[2].y - q[1].y;
+    double dx20 = q[0].x - q[2].x, dy20 = q[0].y - q[2].y;
+    double s01 = dx01 * dx01 + dy01 * dy01;
+    double s12 = dx12 * dx12 + dy12 * dy12;
+    double s20 = dx20 * dx20 + dy20 * dy20;
+    double base_s;
     Punto b0, b1, punta;
-    if (d01 <= d12 && d01 <= d20) {
-        base_len = d01;
+    if (s01 <= s12 && s01 <= s20) {
+        base_s = s01;
         b0 = q[0]; b1 = q[1]; punta = q[2];
-    } else if (d12 <= d20) {
-        base_len = d12;
+    } else if (s12 <= s20) {
+        base_s = s12;
         b0 = q[1]; b1 = q[2]; punta = q[0];
     } else {
-        base_len = d20;
+        base_s = s20;
         b0 = q[2]; b1 = q[0]; punta = q[1];
     }
     Punto base = {(b0.x + b1.x) * 0.5, (b0.y + b1.y) * 0.5};
-    double largo = hypot(punta.x - base.x, punta.y - base.y);
-    if (!isfinite(largo) || !isfinite(base_len) || largo <= 0.0 || base_len <= 0.0) return 0;
-    double area2 = fabs((q[1].x - q[0].x) * (q[2].y - q[0].y) -
-                        (q[1].y - q[0].y) * (q[2].x - q[0].x));
+    double lx = punta.x - base.x, ly = punta.y - base.y;
+    double largo_s = lx * lx + ly * ly;
+    if (!isfinite(largo_s) || !isfinite(base_s) || largo_s <= 0.0 || base_s <= 0.0) return 0;
+    double largo = sqrt(largo_s);
+    double area2 = fabs(dx01 * (-dy20) - dy01 * (-dx20));
     double w = area2 / largo;  // altura respecto al eje = ancho de base perpendicular
     if (w >= AGUJAS_GROSOR_MAX || largo < AGUJAS_ASPECTO_MIN * w) return 0;
     *a = base;
@@ -2095,9 +2100,10 @@ static void aguja_acumula(float *area, int ancho_buf, int r0, int r1, int c0, in
 
 static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, int c0, int c1) {
     if (rz->destino) return 0;
-    // Todos los subcaminos deben ser triángulos y al menos AGUJAS_MIN.
-    if (r->n < AGUJAS_MIN * 4 || (r->n & 3) != 0) return 0;
-    int ntri = r->n / 4;
+    // Todos los subcaminos deben ser triángulos (con o sin cierre explícito) y al menos AGUJAS_MIN.
+    int paso_cmd = (r->n >= 4 && r->cmd[3] == CMD_CERRAR) ? 4 : 3;
+    if (r->n < AGUJAS_MIN * paso_cmd || (r->n % paso_cmd) != 0) return 0;
+    int ntri = r->n / paso_cmd;
     if (ntri * 3 != r->np) return 0;
     // Muestra distribuida de hasta 64 triángulos para confirmar geometría de aguja.
     int muestras = ntri < 64 ? ntri : 64;
@@ -2110,14 +2116,14 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         k = idx * 3;
         Punto q[3], a, b;
         double w;
-        if (!tri_subcamino(r, idx * 4, &k, m, q)) return 0;
+        if (!tri_subcamino(r, idx * paso_cmd, paso_cmd, &k, m, q)) return 0;
         if (aguja_de_triangulo(q, &a, &b, &w)) validas++;
     }
     if (validas * 10 < muestras * 9) return 0;
-    // Verificación rápida de comandos: solo MOVER, LINEA, LINEA, CERRAR.
-    for (int i = 0; i < r->n; i += 4) {
+    // Verificación rápida de comandos: MOVER, LINEA, LINEA[, CERRAR].
+    for (int i = 0; i < r->n; i += paso_cmd) {
         if (r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
-            r->cmd[i + 2] != CMD_LINEA || r->cmd[i + 3] != CMD_CERRAR)
+            r->cmd[i + 2] != CMD_LINEA || (paso_cmd == 4 && r->cmd[i + 3] != CMD_CERRAR))
             return 0;
     }
 
@@ -2128,11 +2134,25 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
     float *area = a_calloc((size_t)ancho * (size_t)alto, sizeof(float));
     if (!area) return 0;
 
+    double fy0 = (double)r0, fy1 = (double)r1;
+    double fx0 = (double)c0, fx1 = (double)(c1 + 1);
     k = 0;
-    for (int i = 0; i < r->n; i += 4) {
+    for (int i = 0; i < r->n; i += paso_cmd) {
         Punto q[3], a, b;
         double w;
-        tri_subcamino(r, i, &k, m, q);
+        tri_subcamino(r, i, paso_cmd, &k, m, q);
+        double ymin = q[0].y < q[1].y ? q[0].y : q[1].y;
+        if (q[2].y < ymin) ymin = q[2].y;
+        if (ymin >= fy1) continue;
+        double ymax = q[0].y > q[1].y ? q[0].y : q[1].y;
+        if (q[2].y > ymax) ymax = q[2].y;
+        if (ymax < fy0) continue;
+        double xmin = q[0].x < q[1].x ? q[0].x : q[1].x;
+        if (q[2].x < xmin) xmin = q[2].x;
+        if (xmin >= fx1) continue;
+        double xmax = q[0].x > q[1].x ? q[0].x : q[1].x;
+        if (q[2].x > xmax) xmax = q[2].x;
+        if (xmax < fx0) continue;
         if (aguja_de_triangulo(q, &a, &b, &w))
             aguja_acumula(area, ancho, r0, r1, c0, c1, a, b, w);
     }
@@ -2732,6 +2752,8 @@ void pintor_libre(Pintor *p) {
     free(p->memoria.cruces);
     free(p->memoria.dif);
     free(p->memoria.dif_neg);
+    free(p->memoria.ys);
+    free(p->memoria.sub);
     free(p);
 }
 
