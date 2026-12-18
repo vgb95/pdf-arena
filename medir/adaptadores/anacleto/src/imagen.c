@@ -1354,18 +1354,21 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
     }
 
     res = A_OK;
-    int64_t fila_dst = -1;
+    // Filas por caja con las mismas fronteras que las columnas: la caja ty
+    // cubre [ty*alto/alto_dst, (ty+1)*alto/alto_dst). Como alto_dst <= alto,
+    // ninguna caja queda vacía.
+    int64_t fila_dst = 0;
+    int64_t fin_caja = f->alto / alto_dst;
     for (int64_t y = 0; y < f->alto; y++) {
-        int64_t ty = y * alto_dst / f->alto;
-        if (ty != fila_dst) {
-            if (fila_dst >= 0 &&
-                !volcar_fila(fila_dst, ancho_dst, acc, ncelda, con_alfa && !comun, rgb, alfa)) {
+        if (y == fin_caja && fila_dst + 1 < alto_dst) {
+            if (!volcar_fila(fila_dst, ancho_dst, acc, ncelda, con_alfa && !comun, rgb, alfa)) {
                 res = A_ERR_FORMATO;
                 break;
             }
             memset(acc, 0, (size_t)ancho_dst * 4 * sizeof(uint64_t));
             memset(ncelda, 0, (size_t)ancho_dst * sizeof(uint64_t));
-            fila_dst = ty;
+            fila_dst++;
+            fin_caja = (fila_dst + 1) * f->alto / alto_dst;
         }
         int r = lf_leer(&lf);
         if (r <= 0) {
@@ -1431,7 +1434,7 @@ static AEstado reducir_fuente(const FuenteImagen *f, int64_t ancho_dst, int64_t 
             }
         }
     }
-    if (res == A_OK && fila_dst >= 0 &&
+    if (res == A_OK &&
         !volcar_fila(fila_dst, ancho_dst, acc, ncelda, con_alfa && !comun, rgb, alfa))
         res = A_ERR_FORMATO;
 

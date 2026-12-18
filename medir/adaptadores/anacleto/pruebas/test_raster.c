@@ -626,7 +626,8 @@ static void prueba_guiones(void) {
     espera_alfa(fase5, 7, 11, 0, 0, "guion: fase 5 apaga antes");
     espera_alfa(fase5, 17, 11, 255, 0, "guion: fase 5 enciende antes");
 
-    // La fase se repite con el periodo: 20 == 0 y 12 == 2.
+    // La fase se repite con el periodo completo (20): 20 == 0 y 22 == 2.
+    // (12 no equivale a 2: queda 2 unidades dentro del tramo apagado.)
     Lienzo *fase20 = lienzo_nuevo(128, 24);
     Pintor *p20 = pintor_nuevo(fase20);
     pintor_grosor(p20, 2);
@@ -635,16 +636,16 @@ static void prueba_guiones(void) {
     comprueba(lienzos_iguales(e.l, fase20), "guion: fase 20 es la misma que fase 0");
 
     Lienzo *fase2 = lienzo_nuevo(128, 24);
-    Lienzo *fase12 = lienzo_nuevo(128, 24);
+    Lienzo *fase22 = lienzo_nuevo(128, 24);
     Pintor *p2 = pintor_nuevo(fase2);
-    Pintor *p12 = pintor_nuevo(fase12);
+    Pintor *p22 = pintor_nuevo(fase22);
     pintor_grosor(p2, 2);
-    pintor_grosor(p12, 2);
+    pintor_grosor(p22, 2);
     pintor_guion(p2, patron, 2, 2);
-    pintor_guion(p12, patron, 2, 12);
+    pintor_guion(p22, patron, 2, 22);
     pintor_trazar(p2, e.r);
-    pintor_trazar(p12, e.r);
-    comprueba(lienzos_iguales(fase2, fase12), "guion: fase 12 es la misma que fase 2");
+    pintor_trazar(p22, e.r);
+    comprueba(lienzos_iguales(fase2, fase22), "guion: fase 22 es la misma que fase 2");
 
     // Un patrón impar se repite: {5} equivale a {5,5}.
     Lienzo *a = lienzo_nuevo(64, 24);
@@ -677,9 +678,9 @@ static void prueba_guiones(void) {
     pintor_libre(p20);
     lienzo_libre(fase20);
     pintor_libre(p2);
-    pintor_libre(p12);
+    pintor_libre(p22);
     lienzo_libre(fase2);
-    lienzo_libre(fase12);
+    lienzo_libre(fase22);
     pintor_libre(pa);
     pintor_libre(pb);
     lienzo_libre(a);

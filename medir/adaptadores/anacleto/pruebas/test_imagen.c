@@ -469,6 +469,16 @@ static void prueba_reduccion(void) {
         COMPROBAR_IGUAL(im.rgb[9], 18);  // 162/9 = 18
     }
     imagen_reducida_liberar(&im);
+
+    // Las filas se parten igual que las columnas: 5 -> 2 es [0,2) y [2,5).
+    static const uint8_t columna[5] = {0, 1, 2, 3, 4};
+    f = fuente(1, 5, 8, IM_ESPACIO_GRAY, 1, columna, 5);
+    COMPROBAR(imagen_decodificar(&f, 1, 2, &im) == A_OK);
+    if (im.rgb) {
+        COMPROBAR_IGUAL(im.rgb[0], 1);  // (0+1)/2 = 0,5
+        COMPROBAR_IGUAL(im.rgb[3], 3);  // (2+3+4)/3 = 3
+    }
+    imagen_reducida_liberar(&im);
 }
 
 // La proporción exacta del gigapixel: cajas de 46x46.
