@@ -21,7 +21,6 @@
   "sumatrapdf:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
   "puntillista:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
   "quijote:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas (este PDF se lo deja a MuPDF)",
-  "boquitapdf:firmamento:1": "Sin estrellas: rellena de negro el interior de los bloques cuyo borde entero llega al tope de iteraciones, sin calcularlo (Mariani-Silver)",
   "sioyek:firmamento:1": "Evalúa la función en una rejilla muy gruesa e interpola: estrellas borrosas y mal colocadas",
   "anacleto:malla:1": "Las capas plegadas de la malla no se tapan unas a otras: salen semitransparentes y con muaré (diferencia media 15,8 con MuPDF)",
   "darkline:fractal:1": "Casi en blanco: su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad (8 millones de unidades, más o menos una por segmento, o 500.000 llamadas)",
