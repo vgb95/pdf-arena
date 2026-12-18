@@ -293,6 +293,12 @@ static void bloque_libre(Bloque *b) {
     free(b);
 }
 
+static void bloque_libre_superficial(Bloque *b) {
+    if (!b) return;
+    free(b->items);
+    free(b);
+}
+
 static Bloque *bloque_nuevo(void) {
     return a_calloc(1, sizeof(Bloque));
 }
@@ -1504,7 +1510,7 @@ static int sombra_op(const Item *it, Sombra *s) {
         int64_t n;
         if (!sombra_entero(s, s->d - 1, &n) || n < 0 || n > JIT_PILA_MAX) return 0;
         sombra_sacar(s);
-        double v;
+        double v = 0;
         int k = sombra_leer(s, s->d - 1 - (int)n, &v);
         sombra_empujar(s, k, v);
         return 1;
@@ -3181,9 +3187,9 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                                 fp->tam_post = fp_post->tam;
                                 free(fp_post);
                             }
-                            bloque_libre(pre);
-                            bloque_libre(post);
                             if (verificar(fp, raiz)) {
+                                bloque_libre_superficial(pre);
+                                bloque_libre_superficial(post);
                                 bloque_libre(raiz);
                                 return fp;
                             }
@@ -3195,8 +3201,8 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                         jit_libre(fp_post);
                     }
                 }
-                bloque_libre(pre);
-                bloque_libre(post);
+                bloque_libre_superficial(pre);
+                bloque_libre_superficial(post);
             }
             free(pl);
         }
