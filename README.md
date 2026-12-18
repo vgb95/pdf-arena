@@ -69,7 +69,7 @@ Para añadir [El Puntillista](medir/adaptadores/puntillista/README.md) a la aren
 <!-- arena:inicio -->
 **Los resultados, prueba a prueba y con filtro de lectores, están en [la web de la arena](https://devruso-php-caca.github.io/pdf-arena/).**
 
-Última ronda: 16 lectores en un Apple M1 Pro, 32 GB, con la semilla `860008013`. Cada prueba arranca el lector en un proceso nuevo, abre el PDF y dibuja una página con el lado mayor a 1000 px; se corta a los 5 min o si pasa de 24 GB de memoria.
+Última ronda: 17 lectores en un Apple M1 Pro, 32 GB, con la semilla `860008013`. Cada prueba arranca el lector en un proceso nuevo, abre el PDF y dibuja una página con el lado mayor a 1000 px; se corta a los 5 min o si pasa de 24 GB de memoria.
 
 Terminar sin error no es dibujar bien. Cada miniatura es lo que devolvió el lector: las marcadas en rojo son los N/A, y donde no hay imagen se indica por qué. La primera fila es la respuesta correcta de los PDFs en los que se puede calcular sin ningún lector (`medir/referencia.py`).
 
@@ -93,6 +93,7 @@ Terminar sin error no es dibujar bien. Cada miniatura es lo que devolvió el lec
 - **[LaminaPDF](https://github.com/SecureCMD/laminapdf)**, **[kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine)** y **[BoquitaPDF](https://github.com/AlekJulM/BoquitaPDF)**: motores propios (kret-pdf-engine y BoquitaPDF en C11 desde cero, sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Todos dibujan con todos los núcleos.
 - **[Quijote](https://github.com/DVerdeV/quijote)**: motor propio sobre MuPDF 1.28.7, que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.
 - **[Churro](medir/adaptadores/churro/README.md)**: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (`pcntl_fork`).
+- **[Anacleto](medir/adaptadores/anacleto/README.md)**: motor propio en C11 desde cero, sin MuPDF, sin PDFium y sin dependencias externas: analizador, intérprete, descompresor Inflate paralelo, rasterizador, sombreados, transparencia y pool de hilos propios; se compila con `cc -std=c11 -O3 -pthread` desde su código fuente.
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
 - **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.
 <!-- arena:fin -->
