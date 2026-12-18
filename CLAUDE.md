@@ -107,6 +107,34 @@ Los resultados completos están en la web (`docs/`): 17 lectores × 13 pruebas (
 
 Pendiente: desplazamiento y páginas lejanas en Vista Previa (necesita la interfaz); pdf.js en un navegador real; los tiempos de apertura por separado. Tampoco se sabe aún **qué motor usa el lector del usuario**: conviene preguntarlo y medir con ese motor.
 
+## Cómo revisar el PR de un lector nuevo
+
+Cuando el usuario pasa un PR con un lector (o una versión nueva de uno) y dice "ya sabes lo que hacer", son estos pasos, en este orden. Se le habla en español también entre llamada y llamada.
+
+1. **Leer el PR sin tocarlo**: `gh pr view N` (y `--json files,commits`). `gh` es solo para leer: nunca comentar, fusionar, cerrar ni cambiar nada con él; lo que se publica va por git con SSH.
+2. **Traer el código**: `git fetch origin pull/N/head:prN` y mirar `git diff main...prN`. El PR puede ser anterior a lectores o monstruos ya fusionados: prever conflictos en `arena.py` (tupla de `comando()`, trabajos de `compilar()`, `LECTORES`, `AUTORES`, `TEXTO_LECTORES`).
+3. **Si el motor vive en otro repositorio** (CMake `FetchContent`, `cargo install --git`...): clonarlo en un directorio temporal propio, vacío, fuera del repo, y comprobar que la etiqueta fijada apunta al commit que dice el PR. Ver la historia, los autores, el tamaño y si trae binarios.
+4. **Revisar antes de ejecutar nada.** Primero buscar con grep las API peligrosas: `system`, `popen`, `exec*`, `fork`, `posix_spawn`, `dlopen`, sockets, `curl`, `getenv`, `mmap` con `PROT_EXEC`/`MAP_JIT`, `mprotect`, escritura de ficheros. Buscar también nombres de los monstruos, `semilla`, `%semilla` y constantes de `generar.py`. Después, tres revisiones en paralelo con subagentes, dándoles las rutas, no conclusiones:
+   - **Código malicioso, construcción y hilos**: qué se ejecuta al compilar (`execute_process`, `build.rs`, macros procedurales), JIT (W^X, rangos, autocomprobación), y que todos los hilos terminen antes de devolver la página.
+   - **Trampas de arena**: nada que reconozca la semilla, la forma byte a byte de `generar.py` o el nombre del fichero; atajos que dibujen mal (Mariani-Silver, rejilla gruesa interpolada, Brent con tolerancia); y qué copia de `referencia.py`, con o sin citarlo. Copiar está permitido, pero se anota aquí.
+   - **Fallos de memoria y procedencia**: fallos que un PDF hostil podría aprovechar (se anotan; con ellos solo debe abrir los PDFs de la arena), y comparación con los otros motores para ver si copia código, sobre todo de kret, que es AGPL. Se cuentan líneas y ventanas de tokens comunes.
+   Si es una versión nueva de un lector ya revisado, centrar la revisión en el `diff` con la versión anterior.
+5. **Compilar como lo haría `arena.py compilar`**, con las herramientas de `lectores/` (nada de brew, rustup ni `~/.cargo`). Comprobar con `diff -r` que el código que descargó CMake o Cargo es idéntico al revisado. Guardar antes una copia del binario anterior si se sustituye uno.
+6. **Fusionar en una rama local** `prueba-prN` (`git merge --no-ff prN`; el mensaje de la fusión es "Fusiona el PR #N: Nombre, de usuario"). Resolver conflictos conservando todos los lectores. Añadir el lector a `LECTORES`, `AUTORES` (usuario de GitHub) y `TEXTO_LECTORES` si el PR no lo hace.
+7. **Medir**: `python3 medir/arena.py medir --lectores X` en segundo plano, con los PDFs de la semilla de la última ronda (mirar `%semilla` en `out/`). Un lector "sin medir" se añade a `SIN_MEDIR`.
+8. **Juzgar los dibujos**, no solo los tiempos. En `out/medidas/`:
+   - **babel, oraculo, firmamento, guiones y ovillo**: diferencia media absoluta con `referencia_*.ppm`.
+   - **gigapixel, malla e infinito**: diferencia con MuPDF y con kret o Quijote.
+   - **abismo**: color medio, frente al exacto por Monte Carlo (209, 204, 193).
+   - **fractal**: el de profundidad 6 (`python3 generar.py fractal --profundidad 6`), comparado con MuPDF a 4000 px promediado en cajas de 4×4 (MuPDF ×4 da un gris medio de 219,8).
+   - **Otra semilla**: generar babel, oraculo, guiones, ovillo, abismo y malla con `--semilla` distinta; tiene que dar las mismas cifras.
+   - Lo que esté mal dibujado va a `veredictos.json` como N/A, con su motivo.
+9. **Ejecutar las pruebas del autor**, si las trae, después de leerlas. Si una falla por tiempo en esta máquina, repetirla con más margen y decirlo.
+10. **Documentar**: el punto del lector en `Estructura`, con qué es, cómo se compila, lo revisado y lo copiado, y la línea de hechos en `Mediciones` (tiempos, diferencias, semilla). Luego `arena.py web`, `arena.py tabla` y `arena.py hoja`. Mirar la web con Chrome headless y enseñar el resultado.
+11. **Commit en la rama** ("Mediciones de X: ..."). Antes, `git config user.name` tiene que dar `devruso`, se añaden rutas explícitas y se busca en el diff preparado el nombre real, el email o rutas `/Users/`.
+12. **Preguntar al usuario antes de subir.** Con su permiso: `git merge --ff-only` a `main`, `git push`, borrar `prueba-prN` y `prN`, y comprobar con `gh pr view N --json state` que GitHub lo marca como fusionado.
+13. Al final, sugerir al usuario lo que podría decirle al autor (fallos de memoria, citas que faltan, pruebas frágiles). Lo envía él, desde su cuenta.
+
 ## Git y publicación
 
 - Remoto: `git@github.com:devruso-php-caca/pdf-arena.git`, rama `main`, publicada.
