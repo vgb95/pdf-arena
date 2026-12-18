@@ -1247,6 +1247,8 @@ static void cache_construye(Ruta *r, CacheAristas *c) {
 #ifdef ANACLETO_PRUEBAS
     atomic_fetch_add(&pruebas_aplanados, 1);
 #endif
+    if (r->n >= 1024 && r->n <= (1 << 21))
+        (void)cache_crece(c, r->n);
     aplanar_ruta(r, c->m, c->tol, &rec, NULL, &pr);
     if (x.hay) ca_cerrar(&x);
     if (pr.rota) {
@@ -1974,15 +1976,16 @@ static int rects_alineados_banda(Relleno *rz, ReglaRelleno regla, const Ruta *r,
 #define AGUJAS_ASPECTO_MIN 4.0
 
 // Si el subcamino i es un triángulo (MOVER, LINEA, LINEA[, CERRAR]), devuelve
-// sus tres puntos transformados y avanza *k. Si no, devuelve 0.
-static int tri_subcamino(const Ruta *r, int i, int paso_cmd, int *k, Matriz m, Punto q[3]) {
-    if (i + paso_cmd > r->n) return 0;
-    if (r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
-        r->cmd[i + 2] != CMD_LINEA || (paso_cmd == 4 && r->cmd[i + 3] != CMD_CERRAR))
+// sus tres puntos transformados, avanza *k y devuelve 3 o 4 comandos consumidos.
+static int tri_subcamino(const Ruta *r, int i, int *k, Matriz m, Punto q[3]) {
+    if (i + 3 > r->n) return 0;
+    if (r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA || r->cmd[i + 2] != CMD_LINEA)
         return 0;
+    int paso = 3;
+    if (i + 3 < r->n && r->cmd[i + 3] == CMD_CERRAR) paso = 4;
     for (int j = 0; j < 3; j++) q[j] = matriz_aplica(m, ruta_punto(r, *k + j));
     *k += 3;
-    return paso_cmd;
+    return paso;
 }
 
 // Convierte un triángulo fino en su segmento eje (base -> vértice opuesto) y el
@@ -2100,32 +2103,44 @@ static void aguja_acumula(float *area, int ancho_buf, int r0, int r1, int c0, in
 
 static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, int c0, int c1) {
     if (rz->destino) return 0;
-    // Todos los subcaminos deben ser triángulos (con o sin cierre explícito) y al menos AGUJAS_MIN.
-    int paso_cmd = (r->n >= 4 && r->cmd[3] == CMD_CERRAR) ? 4 : 3;
-    if (r->n < AGUJAS_MIN * paso_cmd || (r->n % paso_cmd) != 0) return 0;
-    int ntri = r->n / paso_cmd;
-    if (ntri * 3 != r->np) return 0;
+    // Cada triángulo tiene exactamente 3 puntos y 3 o 4 comandos (con o sin cierre).
+    if (r->np < AGUJAS_MIN * 3 || (r->np % 3) != 0) return 0;
+    int ntri = r->np / 3;
+    if (r->n < ntri * 3 || r->n > ntri * 4) return 0;
+    // Verificación rápida de comandos: mezcla arbitraria de MOVER,LINEA,LINEA y MOVER,LINEA,LINEA,CERRAR.
+    int vista = 0;
+    for (int i = 0; i < r->n; ) {
+        if (i + 3 > r->n || r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
+            r->cmd[i + 2] != CMD_LINEA)
+            return 0;
+        i += 3;
+        if (i < r->n && r->cmd[i] == CMD_CERRAR) i++;
+        vista++;
+    }
+    if (vista != ntri) return 0;
     // Muestra distribuida de hasta 64 triángulos para confirmar geometría de aguja.
     int muestras = ntri < 64 ? ntri : 64;
     int paso_m = ntri / muestras;
     if (paso_m < 1) paso_m = 1;
-    int k = 0;
     int validas = 0;
-    for (int s = 0; s < muestras; s++) {
-        int idx = s * paso_m;
-        k = idx * 3;
+    int k = 0, idx_tri = 0, sig_m = 0;
+    for (int i = 0; i < r->n && sig_m < muestras; ) {
         Punto q[3], a, b;
         double w;
-        if (!tri_subcamino(r, idx * paso_cmd, paso_cmd, &k, m, q)) return 0;
-        if (aguja_de_triangulo(q, &a, &b, &w)) validas++;
+        if (idx_tri == sig_m * paso_m) {
+            int paso = tri_subcamino(r, i, &k, m, q);
+            if (!paso) return 0;
+            if (aguja_de_triangulo(q, &a, &b, &w)) validas++;
+            sig_m++;
+            i += paso;
+        } else {
+            k += 3;
+            i += 3;
+            if (i < r->n && r->cmd[i] == CMD_CERRAR) i++;
+        }
+        idx_tri++;
     }
     if (validas * 10 < muestras * 9) return 0;
-    // Verificación rápida de comandos: MOVER, LINEA, LINEA[, CERRAR].
-    for (int i = 0; i < r->n; i += paso_cmd) {
-        if (r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
-            r->cmd[i + 2] != CMD_LINEA || (paso_cmd == 4 && r->cmd[i + 3] != CMD_CERRAR))
-            return 0;
-    }
 
     int ancho = c1 - c0 + 1;
     int alto = r1 - r0;
@@ -2137,10 +2152,12 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
     double fy0 = (double)r0, fy1 = (double)r1;
     double fx0 = (double)c0, fx1 = (double)(c1 + 1);
     k = 0;
-    for (int i = 0; i < r->n; i += paso_cmd) {
+    for (int i = 0; i < r->n; ) {
         Punto q[3], a, b;
         double w;
-        tri_subcamino(r, i, paso_cmd, &k, m, q);
+        int paso = tri_subcamino(r, i, &k, m, q);
+        if (!paso) break;
+        i += paso;
         double ymin = q[0].y < q[1].y ? q[0].y : q[1].y;
         if (q[2].y < ymin) ymin = q[2].y;
         if (ymin >= fy1) continue;
@@ -2271,7 +2288,8 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
     // el cerrojo y el índice costarían más que repetir el aplanado, y una
     // banda solo existe para formas que cubren muchas filas. Si no cabe en el
     // tope o falta memoria, se sigue con el aplanado por banda de siempre.
-    if (r->n >= RUTA_COMPARTIDA_MIN) {
+    if (r->n >= RUTA_COMPARTIDA_MIN &&
+        !(r->n > 524288 && r0 == 0 && r1 == l->alto)) {
         // La caché es estado mutable de la ruta aunque dibujar no la cambie.
         Ruta *rc = (Ruta *)r;
         CacheAristas *c = cache_toma(rc, m, 0.08);

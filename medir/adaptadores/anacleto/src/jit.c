@@ -1861,6 +1861,15 @@ static void gen_ifelse(Gen *g, const Bloque *si, const Bloque *no) {
 }
 
 static void gen_op(Gen *g, uint8_t op);
+static void gen_bloque_items(Gen *g, const Item *items, int n);
+
+static int entero_corto(double v, int *out) {
+    if (!isfinite(v) || v < -1024.0 || v > 1024.0) return 0;
+    int i = (int)v;
+    if ((double)i != v) return 0;
+    *out = i;
+    return 1;
+}
 
 static void gen_bucle(Gen *g, const Item *it) {
     Codigo *c = g->c;
@@ -1882,17 +1891,7 @@ static void gen_bucle(Gen *g, const Item *it) {
         // vez, la pila queda igual para todas las iteraciones restantes.
         int salir = etiqueta_nueva(c);
         int np = it->a->n - 1;
-        for (int k = 0; k < np; k++) {
-            const Item *pk = &it->a->items[k];
-            if (pk->tipo == IT_NUM) {
-                ar_const_f(c, F4, pk->num);
-                gen_apilar(g, F4);
-            } else if (pk->tipo == IT_OP) {
-                gen_op(g, pk->op);
-            } else {
-                c->error = 1;
-            }
-        }
+        gen_bloque_items(g, it->a->items, np);
         int t = gen_desapilar(g);
         if (t != F4) ar_mover_f(c, F4, t);
         gen_volcar(g);
@@ -1980,12 +1979,80 @@ static void gen_op(Gen *g, uint8_t op) {
     }
 }
 
-static void gen_bloque(Gen *g, const Bloque *b) {
-    for (int i = 0; i < b->n && !g->c->error; i++) {
-        const Item *it = &b->items[i];
+static void gen_bloque_items(Gen *g, const Item *items, int n) {
+    Codigo *c = g->c;
+    for (int i = 0; i < n && !c->error; i++) {
+        // Mirilla para manipulaciones de pila con argumentos constantes: evita
+        // volcar y llamar a los ayudantes en C en los bucles internos.
+        if (i + 1 < n && items[i].tipo == IT_NUM && items[i + 1].tipo == IT_OP) {
+            int k = 0;
+            uint8_t op = items[i + 1].op;
+            if (op == OP_INDEX && entero_corto(items[i].num, &k) && k >= 0 && k <= 16) {
+                gen_volcar(g);
+                ar_cmp_i_imm(c, I_SP, k + 1);
+                ar_salto_cond(c, CC_LT, g->etiqueta_error);
+                ar_cargar_f(c, F4, DIR_INDICE, I_BASE, -(k + 1) * 8);
+                gen_apilar(g, F4);
+                i++;
+                continue;
+            }
+            if (op == OP_COPY && entero_corto(items[i].num, &k) && k >= 1 && k <= 8) {
+                if (k == 1) {
+                    gen_op(g, OP_DUP);
+                } else {
+                    gen_volcar(g);
+                    ar_cmp_i_imm(c, I_SP, k);
+                    ar_salto_cond(c, CC_LT, g->etiqueta_error);
+                    ar_cmp_i_imm(c, I_SP, JIT_PILA_MAX - k);
+                    ar_salto_cond(c, CC_GT, g->etiqueta_error);
+                    for (int j = 0; j < k; j++) {
+                        ar_cargar_f(c, F4, DIR_INDICE, I_BASE, (j - k) * 8);
+                        ar_guardar_f(c, DIR_INDICE, I_BASE, j * 8, F4);
+                    }
+                    ar_sumar_i(c, I_SP, k);
+                }
+                i++;
+                continue;
+            }
+        }
+        if (i + 2 < n && items[i].tipo == IT_NUM && items[i + 1].tipo == IT_NUM &&
+            items[i + 2].tipo == IT_OP && items[i + 2].op == OP_ROLL) {
+            int nn = 0, jj = 0;
+            if (entero_corto(items[i].num, &nn) && entero_corto(items[i + 1].num, &jj) &&
+                nn >= 2 && nn <= 3) {
+                int j = jj % nn;
+                if (j < 0) j += nn;
+                gen_volcar(g);
+                ar_cmp_i_imm(c, I_SP, nn);
+                ar_salto_cond(c, CC_LT, g->etiqueta_error);
+                if (nn == 2 && j == 1) {
+                    ar_cargar_f(c, F4, DIR_INDICE, I_BASE, -16);
+                    ar_cargar_f(c, F5, DIR_INDICE, I_BASE, -8);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -16, F5);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -8, F4);
+                } else if (nn == 3 && j == 1) {
+                    ar_cargar_f(c, F4, DIR_INDICE, I_BASE, -24);
+                    ar_cargar_f(c, F5, DIR_INDICE, I_BASE, -16);
+                    ar_cargar_f(c, F6, DIR_INDICE, I_BASE, -8);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -24, F6);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -16, F4);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -8, F5);
+                } else if (nn == 3 && j == 2) {
+                    ar_cargar_f(c, F4, DIR_INDICE, I_BASE, -24);
+                    ar_cargar_f(c, F5, DIR_INDICE, I_BASE, -16);
+                    ar_cargar_f(c, F6, DIR_INDICE, I_BASE, -8);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -24, F5);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -16, F6);
+                    ar_guardar_f(c, DIR_INDICE, I_BASE, -8, F4);
+                }
+                i += 2;
+                continue;
+            }
+        }
+        const Item *it = &items[i];
         switch (it->tipo) {
         case IT_NUM:
-            ar_const_f(g->c, F4, it->num);
+            ar_const_f(c, F4, it->num);
             gen_apilar(g, F4);
             break;
         case IT_OP:
@@ -2001,10 +2068,14 @@ static void gen_bloque(Gen *g, const Bloque *b) {
             gen_bucle(g, it);
             break;
         default:
-            g->c->error = 1;
+            c->error = 1;
             break;
         }
     }
+}
+
+static void gen_bloque(Gen *g, const Bloque *b) {
+    gen_bloque_items(g, b->items, b->n);
 }
 
 static JitFunc *generar_nativo(const Bloque *raiz, int maximo_pila) {

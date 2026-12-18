@@ -1318,6 +1318,7 @@ static void glifo_tinta(DispositivoAnacleto *d, Fuente *f, int unicode, Rect caj
                         Rect dev, Rect recorte, Color c) {
     double caja_area = (caja_em.x1 - caja_em.x0) * (caja_em.y1 - caja_em.y0);
     if (!(caja_area > 0)) return;
+    if ((dev.x1 - dev.x0) * (dev.y1 - dev.y0) < 0.002) return;
     double cobertura = fuente_area_tinta(f, unicode, 1.0) / caja_area;
     if (cobertura > 1) cobertura = 1;
     if (!(cobertura > 0)) return;
@@ -1366,6 +1367,8 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     // la matriz de texto y la CTM del intérprete); la CTM del dispositivo lo
     // lleva al de píxeles.
     Matriz base_texto = matriz_mul(t->matriz, e->ctm);
+    double tam_px = fmax(hypot(base_texto.a, base_texto.b), hypot(base_texto.c, base_texto.d));
+    if (tam_px < 0.05) return;
     Rect recorte_op = recorte_operacion(d, e, clip);
     if (rect_vacio_p(recorte_op)) return;
     Color c_relleno = color_con_alfa(t->color, e->opacidad_relleno);
@@ -1382,10 +1385,15 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
             paso = 1;
         }
         int unicode = codigo_unicode(codificacion, codigo);
+        double av = fuente_avance(f, unicode);
+        if (unicode == ' ' || unicode == '\t' || unicode == '\n' || unicode == '\r') {
+            avance += av;
+            i += (size_t)paso;
+            continue;
+        }
         RutaGlifo g;
         Rect caja;
         int res = fuente_glifo(f, unicode, &g, &caja);
-        double av = fuente_avance(f, unicode);
         if (res > 0) {
             // El avance es una traslación en espacio de texto: se aplica al
             // glifo antes que la matriz de texto.
@@ -2712,12 +2720,16 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
             int cbh = pixeles_de(lh * sy);
             if (cbw < 1) cbw = 1;
             if (cbh < 1) cbh = 1;
+            if (cbw <= 128 && cbh <= 128) {
+                cbw *= 2;
+                cbh *= 2;
+            }
             // Solo cuando la caja entera cabe razonablemente (no un zoom gigante
             // donde solo se ve una esquina).
             int area_w = pixeles_de(area.x1 - area.x0);
             int area_h = pixeles_de(area.y1 - area.y0);
             if (cbw <= 1024 && cbh <= 1024 &&
-                (int64_t)cbw * cbh <= 4 * (int64_t)(area_w + 64) * (area_h + 64) &&
+                (int64_t)cbw * cbh <= 16 * (int64_t)(area_w + 64) * (area_h + 64) &&
                 matriz_inversa_d(grupo->ctm_local, &inv_local)) {
                 sin_rotar = 1;
                 bbox_local = grupo->bbox_local;
@@ -2906,6 +2918,11 @@ static void grupo_fin(void *base) {
 
 // ------------------------------------------------------------------ vtable y creación
 
+static int dispositivo_saltando(void *base) {
+    const DispositivoAnacleto *d = (const DispositivoAnacleto *)base;
+    return d && d->saltar > 0;
+}
+
 static const Dispositivo VTABLE = {
     .rellenar = rellenar,
     .trazar = trazar,
@@ -2916,6 +2933,7 @@ static const Dispositivo VTABLE = {
     .grupo_inicio = grupo_inicio,
     .grupo_fin = grupo_fin,
     .rellenar_patron = dispositivo_rellenar_patron,
+    .saltando = dispositivo_saltando,
 };
 
 Dispositivo *dispositivo_nuevo(Lienzo *lienzo, Pool *pool) {

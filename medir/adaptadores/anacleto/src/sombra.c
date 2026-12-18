@@ -795,16 +795,124 @@ static AEstado pintar_tipo3(LienzoSombra *l, const SombraDef *def, Matriz inv,
 
 // ---------------------------------------------------------------- tipo 5
 
-static int leer_fila(LectorBits *lb, const SombraDef *def, float *fila) {
-    int paso = 2 + def->ncomp;
+// Escalas precomputadas para decodificar vértices sin divisiones en el bucle.
+typedef struct {
+    double x0, sx, y0, sy;
+    double c0[SOMBRA_MAX_COMP], sc[SOMBRA_MAX_COMP];
+    int bc, bm, ncomp;
+} VertEscala;
+
+static void vert_escala_init(VertEscala *ve, const SombraDef *def) {
+    ve->bc = def->bits_coord;
+    ve->bm = def->bits_comp;
+    ve->ncomp = def->ncomp;
+    double mx = (double)(((uint64_t)1 << ve->bc) - 1);
+    double mc = (double)(((uint64_t)1 << ve->bm) - 1);
+    ve->x0 = def->decode[0];
+    ve->sx = (def->decode[1] - def->decode[0]) / mx;
+    ve->y0 = def->decode[2];
+    ve->sy = (def->decode[3] - def->decode[2]) / mx;
+    for (int k = 0; k < ve->ncomp; k++) {
+        ve->c0[k] = def->decode[4 + 2 * k];
+        ve->sc[k] = (def->decode[5 + 2 * k] - def->decode[4 + 2 * k]) / mc;
+    }
+}
+
+static inline int leer_vertice_rapido(LectorBits *lb, const VertEscala *ve, float *dst) {
+    uint32_t vx = lb_leer(lb, ve->bc);
+    uint32_t vy = lb_leer(lb, ve->bc);
+    dst[0] = (float)(ve->x0 + (double)vx * ve->sx);
+    dst[1] = (float)(ve->y0 + (double)vy * ve->sy);
+    for (int k = 0; k < ve->ncomp; k++) {
+        uint32_t v = lb_leer(lb, ve->bm);
+        dst[2 + k] = (float)(ve->c0[k] + (double)v * ve->sc[k]);
+    }
+    return !lb->fin;
+}
+
+static int leer_fila_rapida(LectorBits *lb, const SombraDef *def, const VertEscala *ve,
+                            float *fila) {
+    int paso = 2 + ve->ncomp;
     if (def->alinear_filas) lb_alinear(lb);
     for (int i = 0; i < def->columnas; i++) {
-        if (!leer_vertice(lb, def, fila + (size_t)i * (size_t)paso)) return i;
+        if (!leer_vertice_rapido(lb, ve, fila + (size_t)i * (size_t)paso)) return i;
     }
     return def->columnas;
 }
 
-static AEstado pintar_tipo5(Malla *m, const SombraDef *def) {
+static void lb_ir_bit(LectorBits *lb, uint64_t bit_pos) {
+    lb->pos = (size_t)(bit_pos >> 3);
+    lb->ac = 0;
+    lb->bits = 0;
+    lb->fin = 0;
+    int skip = (int)(bit_pos & 7);
+    if (skip) (void)lb_leer(lb, skip);
+}
+
+typedef struct {
+    const SombraDef *def;
+    const VertEscala *ve;
+    Matriz mat;
+    int w, h;
+    uint64_t fila_bits;
+    uint64_t n_filas;
+    int n_franjas;
+    unsigned char *bufs[8];
+    AEstado estados[8];
+} TareaTipo5;
+
+static void tipo5_franja(void *ctx, int i, int n) {
+    (void)n;
+    TareaTipo5 *t = ctx;
+    const SombraDef *def = t->def;
+    int paso = 2 + t->ve->ncomp;
+    size_t tam = (size_t)def->columnas * (size_t)paso;
+    uint64_t r0 = (uint64_t)i * (t->n_filas - 1) / (uint64_t)t->n_franjas;
+    uint64_t r1 = (uint64_t)(i + 1) * (t->n_filas - 1) / (uint64_t)t->n_franjas;
+    if (r1 <= r0) { t->estados[i] = A_OK; return; }
+    float *fila_a = a_malloc(tam * sizeof(float));
+    float *fila_b = a_malloc(tam * sizeof(float));
+    if (!fila_a || !fila_b) {
+        free(fila_a);
+        free(fila_b);
+        t->estados[i] = A_ERR_MEMORIA;
+        return;
+    }
+    LienzoSombra ls = {t->w, t->h, 4, t->bufs[i]};
+    Malla m;
+    malla_iniciar(&m, &ls, def, t->mat, 0, 0, t->w - 1, t->h - 1);
+    LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
+    lb_ir_bit(&lb, r0 * t->fila_bits);
+    int na = leer_fila_rapida(&lb, def, t->ve, fila_a);
+    if (na > 0) malla_transforma(&m, fila_a, na, paso);
+    AEstado est = na >= 2 ? A_OK : A_ERR_FORMATO;
+    for (uint64_t r = r0; est == A_OK && r < r1; r++) {
+        int nb = leer_fila_rapida(&lb, def, t->ve, fila_b);
+        if (nb > 0) malla_transforma(&m, fila_b, nb, paso);
+        int nv = na < nb ? na : nb;
+        for (int c = 0; c + 1 < nv; c++) {
+            const float *a0 = fila_a + (size_t)c * (size_t)paso;
+            const float *a1 = a0 + paso;
+            const float *b0 = fila_b + (size_t)c * (size_t)paso;
+            const float *b1 = b0 + paso;
+            Punto p0 = {a0[0], a0[1]}, p1 = {b0[0], b0[1]};
+            Punto p2 = {a1[0], a1[1]}, p3 = {b1[0], b1[1]};
+            malla_triangulo(&m, &p0, &p1, &p2, a0 + 2, b0 + 2, a1 + 2);
+            malla_triangulo(&m, &p2, &p1, &p3, a1 + 2, b0 + 2, b1 + 2);
+        }
+        if (nb < def->columnas) break;
+        float *tmp = fila_a;
+        fila_a = fila_b;
+        fila_b = tmp;
+        na = nb;
+    }
+    malla_terminar(&m);
+    free(fila_a);
+    free(fila_b);
+    t->estados[i] = est;
+}
+
+static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos) {
     if (!def->datos || def->datos_len == 0) return A_ERR_FORMATO;
     if (def->bits_coord < 1 || def->bits_coord > 32) return A_ERR_FORMATO;
     if (def->bits_comp < 1 || def->bits_comp > 16) return A_ERR_FORMATO;
@@ -812,16 +920,82 @@ static AEstado pintar_tipo5(Malla *m, const SombraDef *def) {
     if (def->columnas < 2) return A_ERR_FORMATO;
     int ncomp = def->ncomp;
     if (ncomp < 1 || ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
-    // /VerticesPerRow viene del PDF: se acota antes de reservar para que un
-    // valor enorme no intente dos filas de decenas de GB.
     if (def->columnas > MALLA_MAX_COLUMNAS) return A_ERR_LIMITE;
-    int paso = 2 + ncomp;
-    // Una fila completa no puede pedir más bits que el flujo entero. Así un
-    // /VerticesPerRow que no cabe en los datos se rechaza sin reservar.
     uint64_t bits_vertice =
         2 * (uint64_t)def->bits_coord + (uint64_t)ncomp * (uint64_t)def->bits_comp;
     if ((uint64_t)def->columnas * bits_vertice > (uint64_t)def->datos_len * 8)
         return A_ERR_FORMATO;
+
+    VertEscala ve;
+    vert_escala_init(&ve, def);
+    int paso = 2 + ncomp;
+
+    // Camino paralelo cuando las filas tienen longitud constante y el lienzo es
+    // RGBA8 de tamaño moderado (evita contención preservando el orden exacto).
+    uint64_t fila_bits = (uint64_t)def->columnas * bits_vertice;
+    if (def->alinear_filas) fila_bits = (fila_bits + 7u) & ~(uint64_t)7u;
+    uint64_t n_filas = fila_bits ? ((uint64_t)def->datos_len * 8u) / fila_bits : 0;
+    size_t npix = (size_t)m->ancho * (size_t)m->alto;
+    if (n_hilos > 1 && def->bits_flag == 0 && m->l->canales == 4 &&
+        n_filas >= 32 && npix > 0 && npix <= ((size_t)1 << 20)) {
+        int nf = n_hilos > 8 ? 8 : n_hilos;
+        if ((uint64_t)nf > n_filas - 1) nf = (int)(n_filas - 1);
+        TareaTipo5 t;
+        memset(&t, 0, sizeof t);
+        t.def = def;
+        t.ve = &ve;
+        t.mat = m->m;
+        t.mat.e -= (double)m->x0;
+        t.mat.f -= (double)m->y0;
+        t.w = m->ancho;
+        t.h = m->alto;
+        t.fila_bits = fila_bits;
+        t.n_filas = n_filas;
+        t.n_franjas = nf;
+        int ok = 1;
+        for (int i = 0; i < nf; i++) {
+            t.bufs[i] = a_calloc(npix, 4);
+            if (!t.bufs[i]) { ok = 0; break; }
+        }
+        Pool *pool = ok ? pool_nuevo(nf) : NULL;
+        if (pool) {
+            pool_paralelo(pool, tipo5_franja, &t, nf);
+            pool_libre(pool);
+            AEstado est = A_OK;
+            for (int i = 0; i < nf; i++) {
+                if (t.estados[i] != A_OK) { est = t.estados[i]; break; }
+            }
+            if (est == A_OK) {
+                for (int i = 0; i < nf; i++) {
+                    const unsigned char *src = t.bufs[i];
+                    for (int y = 0; y < m->alto; y++) {
+                        int py = m->y0 + y;
+                        const unsigned char *sf = src + (size_t)y * (size_t)m->ancho * 4;
+                        unsigned char *df =
+                            m->l->datos + ((size_t)py * (size_t)m->l->ancho + (size_t)m->x0) * 4;
+                        for (int x = 0; x < m->ancho; x++, sf += 4, df += 4) {
+                            unsigned sa = sf[3];
+                            if (sa == 0) continue;
+                            if (sa == 255) {
+                                df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = 255;
+                            } else {
+                                float a = (float)sa / 255.0f;
+                                float ia = 1.0f - a;
+                                df[0] = a_byte((float)sf[0] / 255.0f + ia * ((float)df[0] / 255.0f));
+                                df[1] = a_byte((float)sf[1] / 255.0f + ia * ((float)df[1] / 255.0f));
+                                df[2] = a_byte((float)sf[2] / 255.0f + ia * ((float)df[2] / 255.0f));
+                                df[3] = a_byte(a + ia * ((float)df[3] / 255.0f));
+                            }
+                        }
+                    }
+                }
+                for (int i = 0; i < nf; i++) free(t.bufs[i]);
+                return A_OK;
+            }
+        }
+        for (int i = 0; i < nf; i++) free(t.bufs[i]);
+    }
+
     size_t tam = (size_t)def->columnas * (size_t)paso;
     float *fila_a = a_malloc(tam * sizeof(float));
     float *fila_b = a_malloc(tam * sizeof(float));
@@ -831,11 +1005,11 @@ static AEstado pintar_tipo5(Malla *m, const SombraDef *def) {
         return A_ERR_MEMORIA;
     }
     LectorBits lb = {def->datos, def->datos_len, 0, 0, 0, 0};
-    int na = leer_fila(&lb, def, fila_a);
+    int na = leer_fila_rapida(&lb, def, &ve, fila_a);
     if (na > 0) malla_transforma(m, fila_a, na, paso);
     AEstado est = na >= 2 ? A_OK : A_ERR_FORMATO;
     while (est == A_OK) {
-        int nb = leer_fila(&lb, def, fila_b);
+        int nb = leer_fila_rapida(&lb, def, &ve, fila_b);
         if (nb > 0) malla_transforma(m, fila_b, nb, paso);
         int n = na < nb ? na : nb;
         for (int i = 0; i + 1 < n; i++) {
@@ -1060,7 +1234,7 @@ static AEstado pintar_def(LienzoSombra *l, const SombraDef *def, Matriz m, Rect 
         Malla malla;
         malla_iniciar(&malla, l, def, m, ix0, iy0, ix1, iy1);
         AEstado est;
-        if (def->tipo == SOMBRA_MALLA_RETICULA) est = pintar_tipo5(&malla, def);
+        if (def->tipo == SOMBRA_MALLA_RETICULA) est = pintar_tipo5_paralelo(&malla, def, n_hilos);
         else if (def->tipo == SOMBRA_MALLA_LIBRE) est = pintar_tipo4(&malla, def);
         else est = pintar_parches(&malla, def, def->tipo == SOMBRA_PARCHE_TENSOR);
         malla_terminar(&malla);

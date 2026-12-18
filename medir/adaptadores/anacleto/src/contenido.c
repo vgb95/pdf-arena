@@ -1977,6 +1977,7 @@ static void cierra_marco(Interprete *it) {
 // ------------------------------------------------------------------ XObjects
 
 static void hacer_xobject(Interprete *it, const char *nombre) {
+    if (it->disp->saltando && it->disp->saltando(it->ctx)) return;
     const PdfObj *xo = recurso(it, "XObject", nombre);
     if (!xo) return;
     const char *sub = nombre_de(dget(it, xo, "Subtype"));
@@ -2070,6 +2071,20 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             it->estado.opacidad_r = 1.0;
             it->estado.opacidad_t = 1.0;
             it->estado.fusion = "Normal";
+            if (it->disp->saltando && it->disp->saltando(it->ctx)) {
+                if (datos_libres) free((void *)datos);
+                if (it->n_estado > n_estado_base) {
+                    it->estado = it->pila_estado[n_estado_base];
+                    it->n_estado = n_estado_base;
+                }
+                if (it->n_pila > n_pila_base) it->n_pila = n_pila_base;
+                it->n_recortes = it->estado.n_recortes;
+                it->caja_clip = it->estado.caja_clip;
+                arena_rebobina(&it->arena_clip, it->estado.marca_clip);
+                reconciliar_mascara(it);
+                if (it->disp->grupo_fin) it->disp->grupo_fin(it->ctx);
+                return;
+            }
         }
     }
 

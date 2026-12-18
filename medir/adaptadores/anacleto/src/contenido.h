@@ -145,6 +145,9 @@ typedef struct Dispositivo {
     // sustituye por el color plano anterior).
     void (*rellenar_patron)(void *ctx, const RutaContenido *ruta, int regla,
                             const PatronRelleno *patron, const Clip *clip);
+    // Opcional: devuelve distinto de 0 cuando el dispositivo está omitiendo el
+    // contenido de un grupo cacheado, permitiendo saltar subárboles enteros.
+    int (*saltando)(void *ctx);
 } Dispositivo;
 
 // ------------------------------------------------------------------ límites
