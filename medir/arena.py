@@ -165,12 +165,6 @@ def compilar(_args):
                                          os.path.join(rel, 'libmupdf.a'), '-lz',
                                          os.path.join(rel, 'libmupdf-third.a'), '-lm',
                                          '-o', os.path.join(BIN, 'puntillista')]))
-        fuentes = sorted(glob.glob(os.path.join(ADAPT, 'quijote', '*.c')))
-        trabajos.append(('quijote', ['cc', '-std=c11', '-O3', '-Wall', '-Wextra',
-                                     '-I', os.path.join(mupdf, 'include'), *fuentes,
-                                     os.path.join(rel, 'libmupdf.a'), '-lz',
-                                     os.path.join(rel, 'libmupdf-third.a'), '-lm',
-                                     '-o', os.path.join(BIN, 'quijote')]))
     # El MuPDF modificado que va en el repositorio de SumatraPDF (la versión sale del nombre de la carpeta).
     sumatra = primero('sumatrapdf/sumatrapdf-*')
     rel = os.path.join(LECT, 'sumatrapdf', 'motor', 'build/release')
@@ -211,6 +205,13 @@ def compilar(_args):
             cmake, '-S', os.path.join(ADAPT, 'kret-pdf-engine'), '-B', dir_kret, '-DCMAKE_BUILD_TYPE=Release',
             f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
             cmake, '--build', dir_kret, '--parallel'])]))
+        if mupdf and os.path.exists(os.path.join(mupdf, 'build/release/libmupdf.a')):
+            dir_quijote = os.path.join(LECT, 'quijote')
+            trabajos.append(('quijote', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
+                cmake, '-S', os.path.join(ADAPT, 'quijote'), '-B', dir_quijote, '-DCMAKE_BUILD_TYPE=Release',
+                f'-DQUIJOTE_MUPDF_DIR={mupdf}',
+                f'-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={BIN}']) + ' && ' + ' '.join(shlex.quote(x) for x in [
+                cmake, '--build', dir_quijote, '--parallel'])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -453,7 +454,8 @@ TEXTO_LECTORES = (
     'PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF. [LaminaPDF](https://github.com/SecureCMD/laminapdf) '
     'lo descarga y compila CMake desde su repositorio, en la versión fijada en su adaptador; dibuja con todos los '
     'núcleos. [kret-pdf-engine](https://github.com/no0bie/kret-pdf-engine), igual: motor propio en C11 (AGPL-3.0), '
-    'sin MuPDF ni PDFium, que también dibuja con todos los núcleos. [Quijote](medir/adaptadores/quijote/README.md) dibuja con motores propios lo que a un rasterizador '
+    'sin MuPDF ni PDFium, que también dibuja con todos los núcleos. [Quijote](https://github.com/DVerdeV/quijote) '
+    'también se descarga y compila con CMake desde su repositorio (sobre MuPDF 1.28.7): dibuja con motores propios lo que a un rasterizador '
     'corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, '
     'imágenes y mallas enormes) y deja el resto a MuPDF; también reparte el trabajo entre todos los núcleos. '
     '[Churro](medir/adaptadores/churro/README.md) está escrito en PHP puro, sin librerías de dibujo (solo el zlib '
