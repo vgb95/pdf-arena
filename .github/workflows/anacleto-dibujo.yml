@@ -94,6 +94,11 @@ jobs:
       # La semilla de cada variante se ve en el resumen del job.
       - name: Comparar el dibujo de Anacleto con el de MuPDF
         continue-on-error: true
+        env:
+          # Vuelca la tabla de fases (perfil) de cada página en el log del
+          # adaptador: sirve para saber qué se lleva el tiempo antes de tocar
+          # la ruta que lo gasta.
+          ANACLETO_TRAZA: 1
         run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh probar
 
       # always(): los pasos con continue-on-error no marcan el job como

@@ -112,6 +112,11 @@ const PdfObj *pdf_array_get(const PdfObj *o, int i);
 // siguiendo referencias. NULL si no está.
 const PdfObj *pdf_dict_get(const PdfObj *o, const char *clave);
 
+// i-ésimo par del diccionario (o del de un flujo), en el orden en que se leyó:
+// devuelve 1 y deja en *clave (terminada en cero) y *valor (SIN resolver
+// referencias) el par; 0 si no hay tal índice.
+int pdf_dict_en(const PdfObj *o, int i, const char **clave, const PdfObj **valor);
+
 // Datos de un flujo ya decodificados. DCTDecode y JPXDecode se devuelven en
 // bruto (decide quien dibuja). Lo libera quien llama con free().
 uint8_t *pdf_stream(const PdfObj *o, size_t *n);

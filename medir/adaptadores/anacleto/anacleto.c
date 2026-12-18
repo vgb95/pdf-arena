@@ -50,9 +50,7 @@
 
 // contenido.h y raster.h definen cada uno Ruta y ReglaRelleno. Se incluye
 // primero contenido.h con los nombres renombrados (lo mismo que hace
-// dispositivo.c), después raster.h con los suyos y, al final, dispositivo.h
-// otra vez con el renombrado de contenido.h para que su declaración de
-// dispositivo_rellenar_patron hable del mismo tipo que su definición.
+// dispositivo.c), después raster.h con los suyos.
 #define Ruta RutaContenido
 #define ReglaRelleno ReglaRellenoContenido
 #include "contenido.h"
@@ -64,11 +62,10 @@
 #include "arbol.h"
 #include "hilos.h"
 #include "pdf.h"
+#include "perfil.h"
 #include "ppm.h"
 
-#define Ruta RutaContenido
 #include "dispositivo.h"
-#undef Ruta
 
 static volatile sig_atomic_t senal_recibida = 0;
 
@@ -318,6 +315,11 @@ int main(int argc, char **argv) {
             continue;
         }
         evento_pagina(p, tiempo, w, h, wpx, hpx);
+        // La tabla de fases se vuelca al terminar cada página (si
+        // ANACLETO_TRAZA): así se ve lo medido aunque la siguiente se corte
+        // por tiempo.
+        perfil_fin();
+        perfil_reinicia();
 
         // Volcado fuera de la medición: RGB compuesto sobre blanco y PPM
         // atómico (temporal + rename dentro de ppm_escribir).

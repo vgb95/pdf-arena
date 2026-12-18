@@ -139,9 +139,9 @@ static void escribe_pdf(Buf *b, size_t *off) {
                "/Resources << /ExtGState << /GS1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
 
     // Volteo de página como el del adaptador (PDF con y hacia arriba, píxeles
-    // hacia abajo): con él, el cuadrante inferior izquierdo de la máscara cae en
-    // la mitad inferior del lienzo.
-    static const char contenido[] = "q 1 0 0 -1 0 100 cm /GS1 gs 1 0 0 rg 0 0 100 100 re f Q";
+    // hacia abajo) en la matriz del dispositivo: con él, el cuadrante inferior
+    // izquierdo de la máscara cae en la mitad inferior del lienzo.
+    static const char contenido[] = "q /GS1 gs 1 0 0 rg 0 0 100 100 re f Q";
     off[4] = b->n;
     b_printf(b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
              sizeof contenido - 1, contenido);
@@ -217,6 +217,7 @@ static void prueba_mascara_de_grupo(void) {
     COMPROBAR(disp != NULL, "máscara: dispositivo");
     if (pagina && disp && lienzo) {
         dispositivo_documento(disp, doc);
+        dispositivo_matriz(disp, (Matriz){1, 0, 0, -1, 0, 100});  // volteo de página
         e = contenido_ejecutar(doc, pagina, disp, disp);
         COMPROBAR(e == A_OK, "máscara: ejecuta el contenido (%d)", (int)e);
         const uint8_t *datos = lienzo_datos_const(lienzo);

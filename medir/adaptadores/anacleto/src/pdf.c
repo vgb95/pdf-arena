@@ -3090,6 +3090,19 @@ const PdfObj *pdf_dict_get(const PdfObj *o, const char *clave) {
     return v ? pdf_resolver(o->doc, v) : NULL;
 }
 
+int pdf_dict_en(const PdfObj *o, int i, const char **clave, const PdfObj **valor) {
+    if (clave) *clave = NULL;
+    if (valor) *valor = NULL;
+    if (!o || i < 0) return 0;
+    o = pdf_resolver(o->doc, o);
+    if (!o) return 0;
+    if (o->tipo == PDF_STREAM) o = o->u.flujo.dic;
+    if (!o || o->tipo != PDF_DIC || (size_t)i >= o->u.dic.n) return 0;
+    if (clave) *clave = o->u.dic.v[i].clave;
+    if (valor) *valor = o->u.dic.v[i].valor;
+    return 1;
+}
+
 uint8_t *pdf_stream(const PdfObj *o, size_t *n) {
     if (n) *n = 0;
     if (!o) return NULL;

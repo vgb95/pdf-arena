@@ -81,13 +81,6 @@ void dispositivo_opacidad(Dispositivo *d, double relleno, double trazo);
 void dispositivo_fuente(Dispositivo *d, Fuente *f, double tamano);
 void dispositivo_modo_render(Dispositivo *d, int modo);
 
-// Relleno con un patrón de mosaico: el motivo `p` se pinta recortado por `r`
-// y por el recorte actual, con `m` como matriz del motivo en espacio de
-// usuario. Es una entrada extra que el intérprete usa cuando el color de
-// relleno es un patrón (la vtable solo lleva colores).
-void dispositivo_rellenar_patron(Dispositivo *d, const Ruta *r, int regla,
-                                const Patron *p, Matriz m);
-
 #ifdef ANACLETO_PRUEBAS
 // Veces que un grupo reutilizó una textura cacheada en vez de reinterpretar su
 // contenido. Sirve para comprobar con un Form repetido que la caché funciona.

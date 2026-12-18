@@ -1661,6 +1661,7 @@ static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub 
     pintor_rellenar(p, r, REGLA_NO_NULA);
     printf("diag %s\n", nombre);
     int malos = 0;
+    long suma = 0, suma_ref = 0;
     for (int y = 0; y < alto; y++)
         for (int x = 0; x < ancho; x++) {
             int ref = 0;
@@ -1669,6 +1670,8 @@ static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub 
                     if (diag_w(s, ns, x + (sx + 0.5) / 4, y + (sy + 0.5) / 4) != 0) ref++;
             ref = ref * 255 / 16;
             int alfa = pixel(l, x, y)[3];
+            suma += alfa;
+            suma_ref += ref;
             if (abs(alfa - ref) > 160) {
                 printf("  (%d,%d) alfa %d ref %d\n", x, y, alfa, ref);
                 if (++malos > 30) {
@@ -1678,6 +1681,7 @@ static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub 
                 }
             }
         }
+    printf("  suma alfa %ld, referencia %ld\n", suma, suma_ref);
     ruta_libre(r);
     pintor_libre(p);
     lienzo_libre(l);
@@ -1697,9 +1701,9 @@ static void prueba_diag(void) {
         DiagSub s = {v, n};
         diag_compara("disco r=4 en (16,16)", 32, 32, &s, 1);
     }
-    // 2. Unión redonda del codo (10,10)-(30,10)-(30,30), grosor 10.
+    // 2. Unión redonda del codo (10,10)-(30,10)-(30,30), grosor 8.
     {
-        double h = 5, paso = 2 * acos(1 - 0.1 / h);
+        double h = 4, paso = 2 * acos(1 - 0.1 / h);
         int k = (int)ceil((pi / 2) / paso);
         Punto a[4] = {{10, 15}, {30, 15}, {30, 5}, {10, 5}};
         Punto b[4] = {{25, 10}, {25, 30}, {35, 30}, {35, 10}};

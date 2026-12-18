@@ -334,13 +334,29 @@ static void prueba_fuzz_poligonos(void) {
         if (caso <= 1) {
             printf("diag fuzz %d: n=%d regla=%d suma lib %ld ref %ld\n", caso, n,
                    (int)regla, suma_lib, suma_ref);
-            for (int i = 0; i < n; i++) printf("  v[%d] = %.4f, %.4f\n", i, v[i].x, v[i].y);
             for (int y = 0; y < alto; y++)
                 for (int x = 0; x < ancho; x++) {
                     int ref = referencia_pixel(v, n, x, y, regla) * 255 / 16;
                     int alfa = pixel(l, x, y)[3];
-                    if (abs(alfa - ref) > 200)
-                        printf("  (%d,%d) alfa %d ref %d\n", x, y, alfa, ref);
+                    if (abs(alfa - ref) > 200) {
+                        int fino = 0;
+                        for (int sy = 0; sy < 16; sy++)
+                            for (int sx = 0; sx < 16; sx++) {
+                                double px = x + ((double)sx + 0.5) / 16.0;
+                                double py = y + ((double)sy + 0.5) / 16.0;
+                                int dev = 0;
+                                for (int i = 0; i < n; i++) {
+                                    Punto a = v[i], b = v[(i + 1) % n];
+                                    if ((a.y > py) != (b.y > py)) {
+                                        double xc = a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y);
+                                        if (xc > px) dev += a.y < b.y ? 1 : -1;
+                                    }
+                                }
+                                if (regla == REGLA_NO_NULA ? dev != 0 : (dev % 2) != 0) fino++;
+                            }
+                        printf("  (%d,%d) alfa %d ref4 %d ref16 %d\n", x, y, alfa, ref,
+                               fino * 255 / 256);
+                    }
                 }
         }
         long tol_total = denso ? suma_ref / 4 : suma_ref / 5 + 1000;

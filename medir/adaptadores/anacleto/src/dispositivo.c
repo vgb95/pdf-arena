@@ -55,10 +55,9 @@
 #include "trans.h"
 #include "color.h"
 #include "jit.h"
+#include "perfil.h"
 
-#define Ruta RutaContenido
 #include "dispositivo.h"
-#undef Ruta
 
 // ------------------------------------------------------------------ constantes
 
@@ -236,7 +235,18 @@ struct DispositivoAnacleto;
 typedef struct {
     struct DispositivoAnacleto *d;
     int profundidad;
+    Color color_base;  // color del espacio base para un patrón incoloro
+    int sin_color;
 } CtxCelda;
+
+// Un patrón de mosaico construido desde su objeto PDF. El contenido
+// decodificado vive aquí (patron_contenido no lo copia) hasta liberar el
+// dispositivo, y los hijos se comparten por la caché del dispositivo.
+typedef struct {
+    const PdfObj *objeto;
+    Patron *patron;
+    uint8_t *contenido;
+} PatronConstruido;
 
 struct DispositivoAnacleto {
     Dispositivo base;  // primero: el cast desde Dispositivo * es válido
@@ -261,6 +271,9 @@ struct DispositivoAnacleto {
     size_t n_sombras, cap_sombras;
     PintorPatron *pintor_patron;
     CtxCelda celda;
+    // Patrones de mosaico construidos desde sus objetos PDF, por objeto.
+    PatronConstruido *patrones;
+    int n_patrones, cap_patrones;
     int profundidad_mascara;  // /SMask que se están pintando ahora mismo
     // Caché de texturas de grupos repetidos.
     Textura *texturas;
@@ -954,6 +967,7 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
     marcar_sucio(d, area);
     Color c = color_con_alfa(color, opacidad);
     int n = bandas_para(d, area);
+    double t0 = perfil_ahora();
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, e->grosor, e->guion,
                                    e->nguion, e->fase,
@@ -975,6 +989,7 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
         t.fase = e->fase;
         pool_paralelo(d->pool, banda_rellenar, &t, n);
     }
+    PERFIL(PERFIL_RASTERIZAR, perfil_ns_desde(t0));
     ruta_libre(ruta);
 }
 
@@ -1699,8 +1714,10 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
                        lienzo_datos(d->destino)};
     EvalSombra ev = {g->funcion, g->ncomp};
     marcar_sucio(d, area);
+    double t0 = perfil_ahora();
     sombra_pintar(&ls, g->sombra, m, rect_trasladar(area, -d->origen.x, -d->origen.y),
                   g->funcion ? evalua_sombra : NULL, &ev);
+    PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
 }
 
 // ------------------------------------------------------------------ imágenes
@@ -1799,6 +1816,86 @@ static void imagen(void *base, const ImagenPintada *im, const Clip *clip) {
 
 // ------------------------------------------------------------------ patrones
 
+// Tope de patrones construidos por dispositivo: un PDF hostil con miles de
+// patrones distintos no puede crecer sin límite. Al llegar, los nuevos no se
+// construyen (se dejan de pintar) y los ya hechos se siguen usando.
+#define PATRONES_MAX 4096
+
+static const PdfObj *resolver_en(DispositivoAnacleto *d, const PdfObj *o) {
+    return d->doc ? pdf_resolver(d->doc, o) : o;
+}
+
+// Construye (o reutiliza) el Patron de un objeto PDF de patrón de mosaico. Los
+// hijos de /Resources /Pattern se construyen también y se guardan en la caché
+// del dispositivo: cuando el contenido de una celda hace /A Do, el intérprete
+// entrega el mismo objeto resuelto y se encuentra el mismo Patron.
+//
+// La /Matrix del patrón no se pone aquí: el intérprete la compone en la matriz
+// que llega con el relleno, así que el Patron va con identidad.
+//
+// Los sombreados de patrón (/PatternType 2) no tienen celda que interpretar y
+// no se construyen: se dejan sin pintar.
+static Patron *patron_de_objeto(DispositivoAnacleto *d, const PdfObj *obj, int profundidad) {
+    if (!d || !obj || profundidad > PATRON_PROFUNDIDAD) return NULL;
+    for (int i = 0; i < d->n_patrones; i++)
+        if (d->patrones[i].objeto == obj) return d->patrones[i].patron;
+    if (d->n_patrones >= PATRONES_MAX) return NULL;
+    int tipo = pdf_tipo(obj);
+    if (tipo != PDF_DIC && tipo != PDF_STREAM) return NULL;
+    if ((int)pdf_num(pdf_dict_get(obj, "PatternType"), 1) != 1) return NULL;
+
+    if (d->n_patrones == d->cap_patrones) {
+        int cap = d->cap_patrones ? d->cap_patrones * 2 : 16;
+        if (cap > PATRONES_MAX) cap = PATRONES_MAX;
+        PatronConstruido *q = a_realloc(d->patrones, (size_t)cap * sizeof *q);
+        if (!q) return NULL;
+        d->patrones = q;
+        d->cap_patrones = cap;
+    }
+    Patron *p = patron_nuevo();
+    if (!p) return NULL;
+    Rect caja = {0, 0, 1, 1};
+    rect_de_array(pdf_dict_get(obj, "BBox"), &caja);
+    patron_bbox(p, caja);
+    patron_paso(p, pdf_num(pdf_dict_get(obj, "XStep"), 1),
+                pdf_num(pdf_dict_get(obj, "YStep"), 1));
+    patron_matriz(p, matriz_identidad());
+    patron_recursos(p, pdf_dict_get(obj, "Resources"));
+    uint8_t *datos = NULL;
+    size_t n = 0;
+    if (tipo == PDF_STREAM) datos = pdf_stream(obj, &n);
+    patron_contenido(p, datos, n);
+
+    // Se guarda antes de bajar: un ciclo del PDF (/A contiene /A) reencuentra
+    // este mismo patrón y termina por el límite de profundidad.
+    int entrada = d->n_patrones++;
+    d->patrones[entrada].objeto = obj;
+    d->patrones[entrada].patron = p;
+    d->patrones[entrada].contenido = datos;
+
+    const PdfObj *recursos = pdf_dict_get(obj, "Resources");
+    const PdfObj *hijos = recursos ? pdf_dict_get(recursos, "Pattern") : NULL;
+    int n_hijos = 0;
+    for (int i = 0; hijos && pdf_dict_en(hijos, i, NULL, NULL); i++) {
+        const char *nombre = NULL;
+        const PdfObj *valor = NULL;
+        if (!pdf_dict_en(hijos, i, &nombre, &valor) || !nombre || !nombre[0] || !valor)
+            continue;
+        if (patron_de_objeto(d, resolver_en(d, valor), profundidad + 1)) n_hijos++;
+    }
+    // Peso igual para todos: sin interpretar el contenido no se sabe qué parte
+    // de la celda tapa cada hijo, y solo se usa para el color medio.
+    for (int i = 0; n_hijos > 0 && pdf_dict_en(hijos, i, NULL, NULL); i++) {
+        const char *nombre = NULL;
+        const PdfObj *valor = NULL;
+        if (!pdf_dict_en(hijos, i, &nombre, &valor) || !nombre || !nombre[0] || !valor)
+            continue;
+        Patron *hijo = patron_de_objeto(d, resolver_en(d, valor), profundidad + 1);
+        if (hijo) patron_hijo(p, nombre, hijo, 1.0 / (double)n_hijos);
+    }
+    return p;
+}
+
 // Pinta el contenido de una celda de patrón con su matriz (espacio del patrón
 // al lienzo del destino) y su región visible.
 static void celda_pintar(void *ctx, const Patron *hijo, Matriz m, Rect region) {
@@ -1813,13 +1910,16 @@ static void celda_pintar(void *ctx, const Patron *hijo, Matriz m, Rect region) {
     dispositivo_guardar(&d->base);
     if (d->n_estado <= base_n) return;
     Estado *e = estado_actual(d);
+    if (c->sin_color) e->relleno = c->color_base;  // el patrón incoloro usa el color base
     // El contenido de la celda se interpreta como si su matriz fuese la CTM:
     // m va del espacio del patrón al del lienzo y se deshace la traslación del
     // origen para volver al espacio de dispositivo.
     e->ctm = matriz_mul(m, traslacion(d->origen.x, d->origen.y));
     e->clip = rect_interseca(e->clip, rect_trasladar(region, d->origen.x, d->origen.y));
     c->profundidad++;
+    double t0 = perfil_ahora();
     contenido_ejecutar_bytes(d->doc, datos, n, (PdfObj *)recursos, &d->base, d, NULL);
+    PERFIL(PERFIL_PATRONES, perfil_ns_desde(t0));
     c->profundidad--;
     // Un contenido desequilibrado no debe dejar estados colgando.
     while (d->n_estado > base_n) dispositivo_restaurar(&d->base);
@@ -1844,16 +1944,18 @@ static void celda_color(void *ctx, Color color, Rect region) {
     marcar_sucio(d, rect_trasladar(region, d->origen.x, d->origen.y));
 }
 
-void dispositivo_rellenar_patron(Dispositivo *base, const RutaContenido *r, int regla,
-                                const Patron *p, Matriz m) {
+static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int regla,
+                                       const PatronRelleno *patron, const Clip *clip) {
     (void)regla;  // el recorte exacto del camino no lo da el rasterizador
-    DispositivoAnacleto *d = (DispositivoAnacleto *)base;
+    DispositivoAnacleto *d = (DispositivoAnacleto *)ctx;
     if (d->saltar) return;  // contenido de una textura ya dibujada
     Estado *e = estado_actual(d);
-    if (!d->destino || !r || !p) return;
+    if (!d->destino || !r || !patron) return;
     Rect area = rect_interseca(caja_transformada(r->caja, e->ctm),
-                               recorte_operacion(d, e, NULL));
+                               recorte_operacion(d, e, clip));
     if (rect_vacio_p(area)) return;
+    Patron *p = patron_de_objeto(d, patron->objeto, 0);
+    if (!p) return;
     if (!d->pintor_patron) {
         d->pintor_patron = pintor_patron_nuevo(PATRON_PROFUNDIDAD);
         if (!d->pintor_patron) return;
@@ -1861,8 +1963,10 @@ void dispositivo_rellenar_patron(Dispositivo *base, const RutaContenido *r, int 
         d->celda.profundidad = 0;
         pintor_patron_color(d->pintor_patron, celda_color, &d->celda);
     }
+    d->celda.color_base = patron->color_base;
+    d->celda.sin_color = patron->sin_color;
     marcar_sucio(d, area);
-    patron_pintar(d->pintor_patron, p, matriz_mul(m, matriz_lienzo(d, e)),
+    patron_pintar(d->pintor_patron, p, matriz_mul(patron->matriz, matriz_lienzo(d, e)),
                   rect_trasladar(area, -d->origen.x, -d->origen.y), celda_pintar, &d->celda);
 }
 
@@ -1946,9 +2050,11 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona
     if (d->n_estado > estado_base) {
         Estado *e = estado_actual(d);
         e->ctm = ajuste;
+        double t0 = perfil_ahora();
         contenido_ejecutar_bytes(d->doc, datos, n,
                                  (PdfObj *)pdf_dict_get(form, "Resources"),
                                  &d->base, d, NULL);
+        PERFIL(PERFIL_TRANSPARENCIA, perfil_ns_desde(t0));
         // Un contenido desequilibrado no debe dejar grupos ni estados colgando.
         while (d->n_grupos > grupos_base) grupo_fin(&d->base);
         while (d->n_estado > estado_base) dispositivo_restaurar(&d->base);
@@ -2211,6 +2317,7 @@ static const Dispositivo VTABLE = {
     .sombreado = sombreado,
     .grupo_inicio = grupo_inicio,
     .grupo_fin = grupo_fin,
+    .rellenar_patron = dispositivo_rellenar_patron,
 };
 
 Dispositivo *dispositivo_nuevo(Lienzo *lienzo, Pool *pool) {
@@ -2256,6 +2363,11 @@ void dispositivo_libre(Dispositivo *base) {
     for (int i = 0; i < d->n_texturas; i++) free(d->texturas[i].datos);
     free(d->texturas);
     if (d->pintor_patron) pintor_patron_libre(d->pintor_patron);
+    for (int i = 0; i < d->n_patrones; i++) {
+        patron_libre(d->patrones[i].patron);
+        free(d->patrones[i].contenido);
+    }
+    free(d->patrones);
     if (d->pincel) pintor_libre(d->pincel);
     free(d);
 }
