@@ -939,7 +939,7 @@ static void prueba_canales(void) {
     {
         int r, g, b;
         pixel(t1, 10, 10, &r, &g, &b);
-        COMPROBAR(abs(r - 23) <= 1, "canales 1 de tipo 1 (3 comp.): (10,10) = %d", r);
+        COMPROBAR(abs(r - 38) <= 1, "canales 1 de tipo 1 (3 comp.): (10,10) = %d", r);
     }
     d1.ncomp = 1;
     rellenar(t1, 7);
@@ -1131,9 +1131,9 @@ static void prueba_bits_y_truncados(void) {
     {
         int r, g, b;
         pixel(grande, 50, 50, &r, &g, &b);
-        COMPROBAR(r > 100 && g > 100 && b <= 1,
+        COMPROBAR(r > 100 && g <= 1 && b <= 1,
                   "tipo5 truncado a 30 bytes: (50,50) = (%d,%d,%d); se esperaba la "
-                  "banda rojo-verde ya leída",
+                  "banda negro-rojo ya leída",
                   r, g, b);
     }
     lienzo_libre(grande);

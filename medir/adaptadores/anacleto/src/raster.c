@@ -415,7 +415,11 @@ static void ruta_anade(Ruta *r, uint8_t cmd, const Punto *ps, int m) {
             r->pts.d[2 * (r->np + i)] = ps[i].x;
             r->pts.d[2 * (r->np + i) + 1] = ps[i].y;
         }
-        r->caja = rect_union(r->caja, (Rect){ps[i].x, ps[i].y, ps[i].x, ps[i].y});
+        // Un punto no finito no puede caer dentro del lienzo y contamina la
+        // caja para siempre: el aplanado ya decide qué hacer con él (cuerda al
+        // destino si es finito), así que la caja solo crece con lo finito.
+        if (isfinite(ps[i].x) && isfinite(ps[i].y))
+            r->caja = rect_union(r->caja, (Rect){ps[i].x, ps[i].y, ps[i].x, ps[i].y});
     }
     r->cmd[r->n++] = cmd;
     r->np += m;

@@ -394,6 +394,7 @@ static PdfDoc *abrir_con_cuerpo5(const uint8_t *cuerpo, size_t nc) {
     Buf b = {0};
     size_t off[8] = {0};
     escribir_base(&b, off, "[3 0 R]", "1", "2 0 R", " /Resources 5 0 R");
+    off[5] = b.n;
     b_texto(&b, "5 0 obj\n");
     b_datos(&b, cuerpo, nc);
     xref_clasica_tam(&b, off, 6, 6, "");

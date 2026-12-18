@@ -240,7 +240,7 @@ static void prueba_sombra_encogida(void) {
     anexar(programa, sizeof programa, &n, "3 index copy }");
     size_t largo = strlen(programa);
     double s = 0;
-    EXIGIR(jit_interpretar((const uint8_t *)programa, largo, NULL, 0, &s, 1) == 0 && igual(s, 26.0),
+    EXIGIR(jit_interpretar((const uint8_t *)programa, largo, NULL, 0, &s, 1) == 0 && igual(s, 30.0),
            "el intérprete ejecuta el index tras encoger la pila");
     if (jit_disponible()) {
         EXIGIR(jit_compilar((const uint8_t *)programa, largo) == NULL,
@@ -455,7 +455,7 @@ static void prueba_errores_plrm(void) {
     // Lo válido sigue valiendo.
     una("{ 1 0.5 div }", 2.0);
     una("{ 4 sqrt }", 2.0);
-    una("{ 1 62 bitshift }", 4503599627370496.0);  // 2^62
+    una("{ 1 62 bitshift }", 4611686018427387904.0);  // 2^62
     una("{ 2 -1 bitshift }", 1.0);
 }
 

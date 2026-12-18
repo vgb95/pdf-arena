@@ -138,7 +138,10 @@ static void escribe_pdf(Buf *b, size_t *off) {
     b_texto(b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
                "/Resources << /ExtGState << /GS1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
 
-    static const char contenido[] = "q /GS1 gs 1 0 0 rg 0 0 100 100 re f Q";
+    // Volteo de página como el del adaptador (PDF con y hacia arriba, píxeles
+    // hacia abajo): con él, el cuadrante inferior izquierdo de la máscara cae en
+    // la mitad inferior del lienzo.
+    static const char contenido[] = "q 1 0 0 -1 0 100 cm /GS1 gs 1 0 0 rg 0 0 100 100 re f Q";
     off[4] = b->n;
     b_printf(b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
              sizeof contenido - 1, contenido);

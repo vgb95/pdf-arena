@@ -1101,6 +1101,11 @@ static void cadena_pdf(Buf *b, int xref_mentirosa, int parent_falso) {
                          " /MediaBox [0 0 %d %d]", 1000 + k, 1000 + k);
             if (k == 1900)
                 snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " /UserUnit 2");
+            // El nodo raíz (k = 1, objeto 3) no tiene /Parent; el resto cuelga
+            // del nodo anterior (objeto k + 1), como exige ISO 32000.
+            if (k > 1)
+                snprintf(extra + strlen(extra), sizeof extra - strlen(extra),
+                         " /Parent %d 0 R", k + 1);
             if (k < N)
                 snprintf(objs[n].valor, sizeof objs[n].valor,
                          "<< /Type /Pages /Kids [%d 0 R %d 0 R] /Count %d%s >>", 2 + N + k,

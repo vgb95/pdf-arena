@@ -331,6 +331,18 @@ static void prueba_fuzz_poligonos(void) {
             }
         }
         double media = (double)suma_dif / (double)(ancho * alto);
+        if (caso <= 1) {
+            printf("diag fuzz %d: n=%d regla=%d suma lib %ld ref %ld\n", caso, n,
+                   (int)regla, suma_lib, suma_ref);
+            for (int i = 0; i < n; i++) printf("  v[%d] = %.4f, %.4f\n", i, v[i].x, v[i].y);
+            for (int y = 0; y < alto; y++)
+                for (int x = 0; x < ancho; x++) {
+                    int ref = referencia_pixel(v, n, x, y, regla) * 255 / 16;
+                    int alfa = pixel(l, x, y)[3];
+                    if (abs(alfa - ref) > 200)
+                        printf("  (%d,%d) alfa %d ref %d\n", x, y, alfa, ref);
+                }
+        }
         long tol_total = denso ? suma_ref / 4 : suma_ref / 5 + 1000;
         int tol_max = denso ? 240 : 224;
         double tol_media = denso ? 64.0 : 16.0;

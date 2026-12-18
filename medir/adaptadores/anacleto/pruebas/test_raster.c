@@ -1629,7 +1629,113 @@ static void prueba_bandas_camino_grande(void) {
 
 // ------------------------------------------------------------------ main
 
+// DIAGNÓSTICO TEMPORAL: compara el ráster con una referencia ingenua 4x4 del
+// mismo contorno (varios subcaminos cerrados, regla no nula).
+typedef struct {
+    const Punto *v;
+    int n;
+} DiagSub;
+
+static int diag_w(const DiagSub *s, int ns, double px, double py) {
+    int d = 0;
+    for (int k = 0; k < ns; k++)
+        for (int i = 0; i < s[k].n; i++) {
+            Punto a = s[k].v[i], b = s[k].v[(i + 1) % s[k].n];
+            if ((a.y > py) != (b.y > py)) {
+                double xc = a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y);
+                if (xc > px) d += a.y < b.y ? 1 : -1;
+            }
+        }
+    return d;
+}
+
+static void diag_compara(const char *nombre, int ancho, int alto, const DiagSub *s, int ns) {
+    Lienzo *l = lienzo_nuevo(ancho, alto);
+    Pintor *p = pintor_nuevo(l);
+    Ruta *r = ruta_nueva();
+    for (int k = 0; k < ns; k++) {
+        ruta_mover(r, s[k].v[0].x, s[k].v[0].y);
+        for (int i = 1; i < s[k].n; i++) ruta_linea(r, s[k].v[i].x, s[k].v[i].y);
+        ruta_cerrar(r);
+    }
+    pintor_rellenar(p, r, REGLA_NO_NULA);
+    printf("diag %s\n", nombre);
+    int malos = 0;
+    for (int y = 0; y < alto; y++)
+        for (int x = 0; x < ancho; x++) {
+            int ref = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++)
+                    if (diag_w(s, ns, x + (sx + 0.5) / 4, y + (sy + 0.5) / 4) != 0) ref++;
+            ref = ref * 255 / 16;
+            int alfa = pixel(l, x, y)[3];
+            if (abs(alfa - ref) > 160) {
+                printf("  (%d,%d) alfa %d ref %d\n", x, y, alfa, ref);
+                if (++malos > 30) {
+                    printf("  ...\n");
+                    y = alto;
+                    break;
+                }
+            }
+        }
+    ruta_libre(r);
+    pintor_libre(p);
+    lienzo_libre(l);
+}
+
+static void prueba_diag(void) {
+    const double pi = 3.14159265358979323846;
+    // 1. Disco del extremo redondo: abanico del centro y k+1 puntos.
+    {
+        double h = 4, paso = 2 * acos(1 - 0.1 / h);
+        int k = (int)ceil(2 * pi / paso);
+        Punto v[64];
+        int n = 0;
+        v[n++] = (Punto){16, 16};
+        for (int j = 0; j <= k; j++)
+            v[n++] = (Punto){16 + h * cos(2 * pi * j / k), 16 + h * sin(2 * pi * j / k)};
+        DiagSub s = {v, n};
+        diag_compara("disco r=4 en (16,16)", 32, 32, &s, 1);
+    }
+    // 2. Unión redonda del codo (10,10)-(30,10)-(30,30), grosor 10.
+    {
+        double h = 5, paso = 2 * acos(1 - 0.1 / h);
+        int k = (int)ceil((pi / 2) / paso);
+        Punto a[4] = {{10, 15}, {30, 15}, {30, 5}, {10, 5}};
+        Punto b[4] = {{25, 10}, {25, 30}, {35, 30}, {35, 10}};
+        Punto u[64];
+        int n = 0;
+        u[n++] = (Punto){30, 10};
+        for (int j = 0; j <= k; j++) {
+            double ang = -pi / 2 + (pi / 2) * j / k;
+            u[n++] = (Punto){30 + h * cos(ang), 10 + h * sin(ang)};
+        }
+        DiagSub s[3] = {{a, 4}, {b, 4}, {u, n}};
+        diag_compara("union redonda codo", 40, 40, s, 3);
+    }
+    // 3. Rectángulo 8x4 girado 45 grados.
+    {
+        double c = sqrt(0.5);
+        Punto v[4];
+        double x[4] = {0, 8, 8, 0}, y[4] = {0, 0, 4, 4};
+        for (int i = 0; i < 4; i++)
+            v[i] = (Punto){c * x[i] - c * y[i] + 8, c * x[i] + c * y[i] + 8};
+        DiagSub s = {v, 4};
+        diag_compara("rect girado 45", 32, 32, &s, 1);
+    }
+    // 4. Caja de una ruta con curva no finita.
+    {
+        Ruta *r = ruta_nueva();
+        ruta_mover(r, 4, 4);
+        ruta_curva(r, INFINITY, 4, NAN, 4, 28, 4);
+        Rect c = ruta_caja(r);
+        printf("diag curva no finita: caja %g %g %g %g\n", c.x0, c.y0, c.x1, c.y1);
+        ruta_libre(r);
+    }
+}
+
 int main(void) {
+    prueba_diag();
     prueba_nulos();
     prueba_rect_exacto();
     prueba_rect_parcial();
