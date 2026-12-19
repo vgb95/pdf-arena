@@ -77,6 +77,10 @@ def gs_bin():
     return primero('ghostscript/ghostscript-*/bin/gs')
 
 
+# Compilación de ONLYOFFICE Desktop Editors (10.0.0) cuyas librerías se usan, y etiqueta de su repositorio core
+# de la que salen las cabeceras (commit 76af764).
+ONLYOFFICE_VERSION = '10.0.0.169'
+
 # Commit de Darkline que se compila (ver compilar); al subirlo, revisar otra vez su código.
 DARKLINE_COMMIT = '68cc8303d2e0dd77fb2866a32f2da3a15361a488'
 
@@ -116,6 +120,7 @@ LECTORES = {
     'vibepdf': 'el mejor peor lector de PDFs del mundo',
     'pdfinitivo': 'motor propio en Rust',
     'darkline': 'su motor, hayro, en Rust',
+    'onlyoffice': 'Desktop Editors y Docs',
 }
 
 
@@ -148,7 +153,8 @@ def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
-                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo', 'darkline'):
+                  'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo', 'darkline',
+                  'onlyoffice'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -234,6 +240,18 @@ def compilar(_args):
     if pc and pc.returncode == 0:
         trabajos.append(('poppler', ['c++', '-O2', '-std=c++17', '-I', ADAPT, os.path.join(ADAPT, 'poppler.cpp'),
                                      *pc.stdout.split(), '-o', os.path.join(BIN, 'poppler')]))
+    # ONLYOFFICE: librerías oficiales de su paquete para Mac y cabeceras de su repositorio core, en
+    # lectores/onlyoffice (ver CLAUDE.md). Compilación ONLYOFFICE_VERSION.
+    oo = os.path.join(LECT, 'onlyoffice')
+    if os.path.exists(os.path.join(oo, 'frameworks', 'PdfFile.framework')):
+        fw = os.path.join(oo, 'frameworks')
+        trabajos.append(('onlyoffice', ['c++', '-O2', '-std=c++14', '-Wno-deprecated-register', '-D_MAC', '-DMAC',
+                                        '-DLINUX', '-D_LINUX', '-DUNICODE', '-D_UNICODE',
+                                        f'-DONLYOFFICE_VERSION="{ONLYOFFICE_VERSION}"', '-I', os.path.join(oo, 'core'),
+                                        '-I', ADAPT, os.path.join(ADAPT, 'onlyoffice.cpp'), '-F', fw,
+                                        '-framework', 'PdfFile', '-framework', 'graphics', '-framework', 'kernel',
+                                        '-framework', 'UnicodeConverter', f'-Wl,-rpath,{fw}',
+                                        '-o', os.path.join(BIN, 'onlyoffice')]))
     if shutil.which('swiftc'):
         trabajos.append(('pdfkit', ['swiftc', '-O', os.path.join(ADAPT, 'pdfkit.swift'), '-o', os.path.join(BIN, 'pdfkit')]))
     # LaminaPDF: CMake descarga el motor de su repositorio (versión fijada en adaptadores/laminapdf) y lo compila.
@@ -555,6 +573,7 @@ TEXTO_LECTORES = """\
 - **[vibe-pdf](medir/adaptadores/vibepdf/README.md)**: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).
 - **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.
 - **[Darkline](https://github.com/anomalyco/darkline)**: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate `reader-core` (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en `medir/arena.py` y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden `darkline render`, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.
+- **[ONLYOFFICE](https://github.com/ONLYOFFICE/core)**: su motor de PDF (`PdfFile`, que lee el PDF con un Xpdf modificado y dibuja con su propio rasterizador, sobre AGG), el de las aplicaciones de escritorio y, compilado a WebAssembly, el del visor de ONLYOFFICE Docs. Se usan las librerías oficiales de ONLYOFFICE Desktop Editors 10.0.0 para Mac, con las cabeceras de su repositorio en la misma compilación. Dibuja cada página entera como su visor (`ConvertToPixels`); las fuentes del sistema se cargan antes de abrir el documento.
 """
 
 TEXTO_HOJA = (

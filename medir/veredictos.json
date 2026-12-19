@@ -35,5 +35,11 @@
   "quijote:enigma:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: en vez del ruido sale un degradado (diferencia media 70,4; este PDF se lo deja a MuPDF)",
   "sioyek:enigma:1": "Evalúa la función en una rejilla todavía más gruesa que MuPDF e interpola: en vez del ruido salen manchas (diferencia media 74,0)",
   "anacleto:enigma:1": "Se cae (SIGBUS) dentro del código que genera su JIT: un salto lleva a una zona sin escribir. Con 200 rondas dibuja bien; desde unas 5.000, se cae",
-  "anacleto:cebolla:1": "Recorta por la caja de cada círculo, no por el círculo: sale una cebolla de cuadrados (diferencia media 57,1)"
+  "anacleto:cebolla:1": "Recorta por la caja de cada círculo, no por el círculo: sale una cebolla de cuadrados (diferencia media 57,1)",
+  "onlyoffice:oraculo:1": "No aplica bien la /Matrix del sombreado cuando lleva traslación (o su /Domain empieza en negativo): con un degradado de prueba así, difiere 71 de MuPDF. Sale una esquina ampliada del conjunto",
+  "onlyoffice:firmamento:1": "No aplica bien la /Matrix del sombreado cuando lleva traslación (o su /Domain empieza en negativo): con un degradado de prueba así, difiere 71 de MuPDF. Sale de un solo color",
+  "onlyoffice:enigma:1": "Evalúa la función en bloques de unos 10 × 10 píxeles: en vez del ruido salen cuadros (diferencia media 85,1)",
+  "onlyoffice:ovillo:1": "Solo dibuja el trozo de una aguja, junto a una esquina: el resto del path se pierde",
+  "onlyoffice:abismo:1": "Dibujo inconsistente, como PDFium: la parte de arriba del plano sale distinta del resto, y no se ven la rejilla ni los rótulos",
+  "onlyoffice:guiones:1": "Pinta las líneas continuas y se pierde el dibujo: con guiones de 0,2 px sí respeta la proporción de guion y hueco, así que no pinta todo píxel tocado"
 }
