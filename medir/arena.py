@@ -121,6 +121,7 @@ LECTORES = {
     'pdfinitivo': 'motor propio en Rust',
     'darkline': 'su motor, hayro, en Rust',
     'onlyoffice': 'Desktop Editors y Docs',
+    'galgo': 'motor propio en Rust, sin dependencias',
 }
 
 
@@ -135,6 +136,7 @@ AUTORES = {
     'boquitapdf': 'AlekJulM',
     'vibepdf': 'vgb95',
     'pdfinitivo': 'WinixRunFun',
+    'galgo': 's-counago',
 }
 
 # Lectores cuyas celdas de resultados se tapan con un emoji en la web y en la hoja (decisión del
@@ -154,7 +156,7 @@ def comando(lector, fichero, prefijo, paginas):
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
                   'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo', 'darkline',
-                  'onlyoffice'):
+                  'onlyoffice', 'galgo'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -309,6 +311,14 @@ def compilar(_args):
              cargo, 'build', '--release', '--locked', '--manifest-path', os.path.join(fuente, 'Cargo.toml'),
              '-p', 'reader-core', '--example', 'arena'],
             ['cp', os.path.join(dir_darkline, 'target', 'release', 'examples', 'arena'), os.path.join(BIN, 'darkline')]])]))
+        # Galgo, como PDFinitivo: Cargo lo descarga en la etiqueta fijada aquí; su binario `galgo` ya es el adaptador.
+        dir_galgo = os.path.join(LECT, 'galgo')
+        trabajos.append(('galgo', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
+            'env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}',
+            f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}', cargo, 'install',
+            '--git', 'https://github.com/s-counago/galgo.git', '--tag', 'v0.1.0',
+            '--locked', '--force', '--root', dir_galgo, '--bin', 'galgo', 'galgo']) + ' && ' + ' '.join(
+            shlex.quote(x) for x in ['cp', os.path.join(dir_galgo, 'bin', 'galgo'), os.path.join(BIN, 'galgo')])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -574,6 +584,7 @@ TEXTO_LECTORES = """\
 - **[PDFinitivo](https://github.com/WinixRunFun/PDFinitivo)**: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Dibuja con todos los núcleos.
 - **[Darkline](https://github.com/anomalyco/darkline)**: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate `reader-core` (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en `medir/arena.py` y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden `darkline render`, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.
 - **[ONLYOFFICE](https://github.com/ONLYOFFICE/core)**: su motor de PDF (`PdfFile`, que lee el PDF con un Xpdf modificado y dibuja con su propio rasterizador, sobre AGG), el de las aplicaciones de escritorio y, compilado a WebAssembly, el del visor de ONLYOFFICE Docs. Se usan las librerías oficiales de ONLYOFFICE Desktop Editors 10.0.0 para Mac, con las cabeceras de su repositorio en la misma compilación. Dibuja cada página entera como su visor (`ConvertToPixels`); las fuentes del sistema se cargan antes de abrir el documento.
+- **[Galgo](https://github.com/s-counago/galgo)**: motor propio en Rust, sin MuPDF ni PDFium y sin dependencias, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Descomprime cada flujo Deflate con todos los núcleos a la vez y dibuja por área cubierta, también con todos los núcleos.
 """
 
 TEXTO_HOJA = (
