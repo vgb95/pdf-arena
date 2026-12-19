@@ -123,6 +123,7 @@ typedef struct {
     Rect bbox_local;          // /BBox del Form en su espacio local
     int hay_bbox_local;
     Matriz ctm_local;         // espacio local del Form -> espacio de página
+    int recortado;            // 1 si el /BBox quedó recortado significativamente por el clip padre
 } Grupo;
 
 // Destino de las operaciones. Todos los callbacks son opcionales (NULL).

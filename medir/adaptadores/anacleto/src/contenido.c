@@ -2045,7 +2045,25 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
 
     Rect caja = {0, 0, 0, 0};
     int hay_caja = rect_de(dget(it, xo, "BBox"), &caja);
+    int form_recortado = 0;
     if (hay_caja) {
+        Rect caja_pag = rect_transforma(e->ctm, caja);
+        Rect inter = rect_interseca(it->caja_clip, caja_pag);
+        if (rect_vacio_p(inter) || inter.x1 <= inter.x0 || inter.y1 <= inter.y0) {
+            if (datos_libres) free((void *)datos);
+            it->estado = it->pila_estado[n_estado_base];
+            it->n_estado = n_estado_base;
+            it->n_pila = n_pila_base;
+            it->n_recortes = it->estado.n_recortes;
+            it->caja_clip = it->estado.caja_clip;
+            arena_rebobina(&it->arena_clip, it->estado.marca_clip);
+            return;
+        }
+        double aw = caja_pag.x1 - caja_pag.x0, ah = caja_pag.y1 - caja_pag.y0;
+        if (aw > 0 && ah > 0) {
+            double iw = inter.x1 - inter.x0, ih = inter.y1 - inter.y0;
+            if (iw < aw * 0.90 || ih < ah * 0.90) form_recortado = 1;
+        }
         RutaContenido ru;
         memset(&ru, 0, sizeof ru);
         ru.caja = rect_vacio();
@@ -2088,6 +2106,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             gr.bbox_local = caja;
             gr.hay_bbox_local = hay_caja;
             gr.ctm_local = e->ctm;
+            gr.recortado = form_recortado;
             it->disp->grupo_inicio(it->ctx, &gr);
             grupo = 1;
             // ISO 32000 11.6.4.4: en un grupo de transparencia, /ca, /CA y /BM

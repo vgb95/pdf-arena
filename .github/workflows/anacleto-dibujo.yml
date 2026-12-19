@@ -313,9 +313,14 @@ jobs:
               xx, yy = 10, 20
               for kk in ks_e:
                   xx, yy = yy, (xx + yy * yy + kk) % P_E
-              ref = (int(round(xx / (P_E - 1) * 255)), int(round(yy / (P_E - 1) * 255)), int(round((1 - yy / (P_E - 1)) * 255)))
+              ref = (int(round(xx / (P_E - 1) * 255)), int(round(yy / (P_E - 1) * 255)), int(round((1 - xx / (P_E - 1)) * 255)))
               got = tuple(int(c) for c in arr_e[999 - 20, 10])
               print(f"  enigma check (10,20): got={got} ref={ref} ok={all(abs(a-b)<=1 for a,b in zip(got,ref))}")
+
+          # Cebolla (50 vueltas x 2000 recortes circulares = 100000 recortes)
+          if hasattr(g, 'gen_cebolla'):
+              g.gen_cebolla('out/diag/cebolla.pdf', 50)
+              medir('cebolla', 'out/diag/cebolla.pdf', 1)
           EOF
 
       # always(): los pasos con continue-on-error no marcan el job como

@@ -4030,7 +4030,7 @@ static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_po
         const Item *it = &raiz->items[pre_fin];
         if (it->tipo == IT_OP &&
             (it->op == OP_CVI || it->op == OP_CVR || it->op == OP_EXCH ||
-             it->op == OP_ROLL || it->op == OP_DUP)) {
+             it->op == OP_ROLL)) {
             pre_fin++;
         } else if (it->tipo == IT_NUM && pre_fin + 1 < raiz->n) {
             pre_fin++;
@@ -4278,10 +4278,10 @@ static void rondas_eval_bloque16(const JitRondas *jr, uint32_t x[16], uint32_t y
             int32x4_t r1 = vreinterpretq_s32_u32(vmlsq_u32(t1, q1, vPu));
             int32x4_t r2 = vreinterpretq_s32_u32(vmlsq_u32(t2, q2, vPu));
             int32x4_t r3 = vreinterpretq_s32_u32(vmlsq_u32(t3, q3, vPu));
-            r0 = vaddq_s32(r0, vandq_s32(vcltzq_s32(r0), vPs));
-            r1 = vaddq_s32(r1, vandq_s32(vcltzq_s32(r1), vPs));
-            r2 = vaddq_s32(r2, vandq_s32(vcltzq_s32(r2), vPs));
-            r3 = vaddq_s32(r3, vandq_s32(vcltzq_s32(r3), vPs));
+            r0 = vaddq_s32(r0, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r0)), vPs));
+            r1 = vaddq_s32(r1, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r1)), vPs));
+            r2 = vaddq_s32(r2, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r2)), vPs));
+            r3 = vaddq_s32(r3, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r3)), vPs));
             x0 = y0; y0 = vreinterpretq_u32_s32(r0);
             x1 = y1; y1 = vreinterpretq_u32_s32(r1);
             x2 = y2; y2 = vreinterpretq_u32_s32(r2);
