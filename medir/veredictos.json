@@ -55,5 +55,9 @@
   "asscii:firmamento:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
   "asscii:enigma:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
   "asscii:guiones:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
-  "asscii:ovillo:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella"
+  "asscii:ovillo:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "tinta:guiones:1": "Pinta las líneas continuas y se pierde el dibujo: con guiones más gruesos sí respeta la proporción de guion y hueco",
+  "tinta:firmamento:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: las estrellas salen deformadas y cerca de la punta del cardioide hay zonas sin estrellas",
+  "tinta:enigma:1": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: en vez del ruido sale un degradado (diferencia media 70,4)",
+  "tinta:ovillo:1": "Fondo negro: el adaptador (tinta --arena) dibuja la página con canal alfa y al escribir el PPM lo descarta, así que lo que la página no pinta sale negro en vez de blanco (su visor sí la pinta sobre papel blanco). En las demás pruebas el fondo está pintado y no se nota"
 }
