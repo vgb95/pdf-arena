@@ -41,5 +41,19 @@
   "onlyoffice:enigma:1": "Evalúa la función en bloques de unos 10 × 10 píxeles: en vez del ruido salen cuadros (diferencia media 85,1)",
   "onlyoffice:ovillo:1": "Solo dibuja el trozo de una aguja, junto a una esquina: el resto del path se pierde",
   "onlyoffice:abismo:1": "Dibujo inconsistente, como PDFium: la parte de arriba del plano sale distinta del resto, y no se ven la rejilla ni los rótulos",
-  "onlyoffice:guiones:1": "Pinta las líneas continuas y se pierde el dibujo: con guiones de 0,2 px sí respeta la proporción de guion y hueco, así que no pinta todo píxel tocado"
+  "onlyoffice:guiones:1": "Pinta las líneas continuas y se pierde el dibujo: con guiones de 0,2 px sí respeta la proporción de guion y hueco, así que no pinta todo píxel tocado",
+  "asscii:fractal:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:gigapixel:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:abismo:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:malla:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:infinito:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:infinito:982335": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:infinito:999999": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:babel:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:babel:2": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:oraculo:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:firmamento:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:enigma:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:guiones:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella",
+  "asscii:ovillo:1": "Arte ASCII: dibuja la página con 80 × 40 caracteres de colores (glifos de 8 × 8 ampliados a 1000 px), no una imagen de ella"
 }
