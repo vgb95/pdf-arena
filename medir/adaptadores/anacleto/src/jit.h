@@ -21,6 +21,13 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n);
 // Devuelve 0 si va bien y -1 si la pila desborda, falta o f sobra.
 int jit_eval(JitFunc *f, const double *entrada, int nin, double *salida, int nout);
 
+// Evalúa `n` puntos de forma contigua (in[i*nin..], out[i*nout..]). Devuelve 0
+// si va bien y -1 si alguno falla. Permite rutas SIMD por lotes cuando aplica.
+int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, int nout, int n);
+
+// 1 si la función compilada dispone de ruta vectorizada por lotes.
+int jit_tiene_lote(const JitFunc *f);
+
 // Libera la función compilada (y su memoria ejecutable).
 void jit_libre(JitFunc *f);
 

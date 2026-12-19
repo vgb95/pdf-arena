@@ -384,10 +384,46 @@ static void malla_pixel(Malla *m, const Gouraud *g, int x, int y, double r0, dou
                         double r2, double *comp, float rgb[3]) {
     if (!(r0 >= -g->u0 && r1 >= -g->u1 && r2 >= -g->u2)) return;
     unsigned mask = 0;
-    if (m->muestras == 1) {
+    if (m->muestras == 1 && g->n == 1) {
         if (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) mask = 1u;
     } else if (r0 >= g->u0 && r1 >= g->u1 && r2 >= g->u2) {
-        mask = 0xFu;
+        mask = m->muestras == 1 ? 1u : 0xFu;
+    } else if (m->muestras == 1 && !m->sub) {
+        // Sin búfer de submuestras (p. ej. triángulo grande suelto): cobertura
+        // exacta g->n x g->n (2x2 o 4x4) para igualar la referencia suavizada.
+        int n = g->n;
+        double paso = g->paso_m;
+        int dentro = 0;
+        for (int sy = 0; sy < n; sy++) {
+            double oy = (sy + 0.5) * paso - 0.5;
+            double e0 = r0 + oy * g->d0y, e1 = r1 + oy * g->d1y, e2 = r2 + oy * g->d2y;
+            for (int sx = 0; sx < n; sx++) {
+                double ox = (sx + 0.5) * paso - 0.5;
+                if (e0 + ox * g->d0x > 0.0 && e1 + ox * g->d1x > 0.0 &&
+                    e2 + ox * g->d2x > 0.0)
+                    dentro++;
+            }
+        }
+        if (!dentro) return;
+        double l0 = r0 * g->inv_area, l1 = r1 * g->inv_area, l2 = r2 * g->inv_area;
+        if (l0 < 0.0) l0 = 0.0;
+        if (l1 < 0.0) l1 = 0.0;
+        if (l2 < 0.0) l2 = 0.0;
+        double suma = l0 + l1 + l2;
+        if (suma > 0.0) {
+            double isuma = 1.0 / suma;
+            l0 *= isuma; l1 *= isuma; l2 *= isuma;
+        } else {
+            l0 = l1 = l2 = 1.0 / 3.0;
+        }
+        int ncomp = m->def->ncomp;
+        for (int k = 0; k < ncomp; k++)
+            comp[k] = l0 * g->ca[k] + l1 * g->cb[k] + l2 * g->cc[k];
+        aplicar_color(m->def, comp, rgb);
+        lienzo_mezclar(m->l, x, y, rgb, (float)dentro / (float)(n * n));
+        return;
+    } else if (m->muestras == 1) {
+        if (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) mask = 1u;
     } else {
         unsigned bit = 1u;
         for (int sy = 0; sy < 2; sy++) {
@@ -707,6 +743,44 @@ static void tipo1_celda(const TareaTipo1 *t, int cx, int cy, int cx1, int cy1,
 static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
     double comp[SOMBRA_MAX_COMP];
     float rgb[3];
+    const SombraDef *def = t->def;
+    if (def->fn_lote) {
+        // Ruta directa por lotes (16 píxeles por llamada): evita las sondas de
+        // suavidad en funciones con alta frecuencia (p. ej. cifrados por píxel)
+        // y aprovecha evaluación vectorizada.
+        int ncomp = def->ncomp;
+        double in_b[16 * 2];
+        double out_b[16 * SOMBRA_MAX_COMP];
+        int xs[16];
+        for (int y = y_ini; y <= y_fin; y++) {
+            int nb = 0;
+            for (int x = t->ix0; x <= t->ix1; x++) {
+                Punto p = matriz_aplica(t->inv, (Punto){x + 0.5, y + 0.5});
+                if (p.x >= t->xmin && p.x <= t->xmax && p.y >= t->ymin && p.y <= t->ymax) {
+                    in_b[nb * 2 + 0] = p.x;
+                    in_b[nb * 2 + 1] = p.y;
+                    xs[nb] = x;
+                    nb++;
+                    if (nb == 16) {
+                        def->fn_lote(t->fnctx, in_b, out_b, 16);
+                        for (int k = 0; k < 16; k++) {
+                            aplicar_color(def, out_b + k * ncomp, rgb);
+                            lienzo_poner(t->l, xs[k], y, rgb);
+                        }
+                        nb = 0;
+                    }
+                }
+            }
+            if (nb > 0) {
+                def->fn_lote(t->fnctx, in_b, out_b, nb);
+                for (int k = 0; k < nb; k++) {
+                    aplicar_color(def, out_b + k * ncomp, rgb);
+                    lienzo_poner(t->l, xs[k], y, rgb);
+                }
+            }
+        }
+        return;
+    }
     for (int cy = y_ini; cy <= y_fin; cy += CELDA) {
         int cy1 = cy + CELDA - 1;
         if (cy1 > y_fin) cy1 = y_fin;
@@ -1004,13 +1078,262 @@ static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos
     vert_escala_init(&ve, def);
     int paso = 2 + ncomp;
 
-    // Camino paralelo cuando las filas tienen longitud constante: cada hilo
-    // rasteriza a su búfer de submuestras y luego se fusionan en orden estricto
-    // (la submuestra más reciente gana, preservando la oclusión exacta de pliegues).
+    // Camino rápido de oclusión inversa (a o b = b): para retículas opacas de
+    // 16 bits de coordenada y 3 componentes de 8 bits (7 bytes por vértice)
+    // recorremos las filas y columnas de atrás hacia delante. Como lo último
+    // tapa por completo a lo anterior, cada píxel se escribe una única vez.
+    // Una máscara de 16x16 píxeles por fila de bloques (un uint64_t por fila
+    // cuando tw <= 64) permite descartar grupos enteros de 16 quads sin ni
+    // siquiera decodificar colores ni evaluar aristas.
+    static const int GRUPO_COL = 16;
     uint64_t fila_bits = (uint64_t)def->columnas * bits_vertice;
     if (def->alinear_filas) fila_bits = (fila_bits + 7u) & ~(uint64_t)7u;
     uint64_t n_filas = fila_bits ? ((uint64_t)def->datos_len * 8u) / fila_bits : 0;
     size_t npix = (size_t)m->ancho * (size_t)m->alto;
+    int tw = (m->ancho + 15) >> 4;
+    int th = (m->alto + 15) >> 4;
+    if (def->bits_flag == 0 && def->bits_coord == 16 && def->bits_comp == 8 &&
+        ncomp == 3 && !def->a_rgb && m->l->canales == 4 &&
+        (fila_bits & 7u) == 0 && n_filas >= 32 &&
+        npix >= 65536 && npix <= ((size_t)1 << 20) &&
+        tw > 0 && tw <= 64 && th > 0) {
+        int w = m->ancho, h = m->alto;
+        size_t fila_bytes = (size_t)(fila_bits >> 3);
+        int cols = def->columnas;
+        // Solo es seguro cuando la escala de color es identidad en [0, 1].
+        int dec_rgb_ok = 1;
+        for (int k = 0; k < 3; k++) {
+            double c0 = def->decode[4 + 2 * k], c1 = def->decode[5 + 2 * k];
+            if (fabs(c0) > 1e-9 || fabs(c1 - 1.0) > 1e-9) { dec_rgb_ok = 0; break; }
+        }
+        if (dec_rgb_ok) {
+            uint32_t *dest = a_calloc(npix, sizeof(uint32_t));
+            uint16_t *pend = a_malloc((size_t)tw * (size_t)th * sizeof(uint16_t));
+            uint64_t *viva = a_calloc((size_t)th, sizeof(uint64_t));
+            float *xa = a_malloc((size_t)cols * sizeof(float));
+            float *ya = a_malloc((size_t)cols * sizeof(float));
+            float *xb = a_malloc((size_t)cols * sizeof(float));
+            float *yb = a_malloc((size_t)cols * sizeof(float));
+            if (dest && pend && viva && xa && ya && xb && yb) {
+                for (int ty = 0; ty < th; ty++) {
+                    int bh = h - (ty << 4);
+                    if (bh > 16) bh = 16;
+                    uint64_t vm = 0;
+                    for (int tx = 0; tx < tw; tx++) {
+                        int bw = w - (tx << 4);
+                        if (bw > 16) bw = 16;
+                        pend[ty * tw + tx] = (uint16_t)(bw * bh);
+                        vm |= UINT64_C(1) << tx;
+                    }
+                    viva[ty] = vm;
+                }
+                int pix_rest = w * h;
+                double mx = 65535.0;
+                double sx = (def->decode[1] - def->decode[0]) / mx;
+                double sy = (def->decode[3] - def->decode[2]) / mx;
+                double x0d = def->decode[0], y0d = def->decode[2];
+                Matriz mt = m->m;
+                mt.e -= (double)m->x0;
+                mt.f -= (double)m->y0;
+                // Compone la decodificación (vx, vy) -> dispositivo en una sola afín.
+                float ma = (float)(sx * mt.a);
+                float mb = (float)(sx * mt.b);
+                float mc = (float)(sy * mt.c);
+                float md = (float)(sy * mt.d);
+                float me = (float)(x0d * mt.a + y0d * mt.c + mt.e);
+                float mf = (float)(x0d * mt.b + y0d * mt.d + mt.f);
+
+                const unsigned char *base_b = def->datos;
+                const unsigned char *ptr_a = base_b + (n_filas - 1) * fila_bytes;
+                for (int c = 0; c < cols; c++) {
+                    const unsigned char *v = ptr_a + (size_t)c * 7u;
+                    float vx = (float)(((unsigned)v[0] << 8) | v[1]);
+                    float vy = (float)(((unsigned)v[2] << 8) | v[3]);
+                    xa[c] = ma * vx + mc * vy + me;
+                    ya[c] = mb * vx + md * vy + mf;
+                }
+                for (uint64_t r = n_filas - 1; r > 0 && pix_rest > 0; r--) {
+                    const unsigned char *ptr_b = base_b + (r - 1) * fila_bytes;
+                    // Transforma la fila anterior (solo coordenadas, sin color).
+                    for (int c = 0; c < cols; c++) {
+                        const unsigned char *v = ptr_b + (size_t)c * 7u;
+                        float vx = (float)(((unsigned)v[0] << 8) | v[1]);
+                        float vy = (float)(((unsigned)v[2] << 8) | v[3]);
+                        xb[c] = ma * vx + mc * vy + me;
+                        yb[c] = mb * vx + md * vy + mf;
+                    }
+                    // Recorre columnas de derecha a izquierda en grupos de GRUPO_COL.
+                    for (int c1 = cols - 1; c1 > 0 && pix_rest > 0; c1 -= GRUPO_COL) {
+                        int c0 = c1 - GRUPO_COL;
+                        if (c0 < 0) c0 = 0;
+                        float gx0 = xa[c0], gx1 = gx0;
+                        float gy0 = ya[c0], gy1 = gy0;
+                        for (int c = c0; c <= c1; c++) {
+                            float px0 = xa[c], py0 = ya[c];
+                            float px1 = xb[c], py1 = yb[c];
+                            if (px0 < gx0) gx0 = px0;
+                            if (px0 > gx1) gx1 = px0;
+                            if (px1 < gx0) gx0 = px1;
+                            if (px1 > gx1) gx1 = px1;
+                            if (py0 < gy0) gy0 = py0;
+                            if (py0 > gy1) gy1 = py0;
+                            if (py1 < gy0) gy0 = py1;
+                            if (py1 > gy1) gy1 = py1;
+                        }
+                        int igx0 = (int)gx0;
+                        if (igx0 > gx0) igx0--;
+                        int igy0 = (int)gy0;
+                        if (igy0 > gy0) igy0--;
+                        int igx1 = (int)gx1;
+                        int igy1 = (int)gy1;
+                        if (igx1 < 0 || igy1 < 0 || igx0 >= w || igy0 >= h) continue;
+                        if (igx0 < 0) igx0 = 0;
+                        if (igy0 < 0) igy0 = 0;
+                        if (igx1 >= w) igx1 = w - 1;
+                        if (igy1 >= h) igy1 = h - 1;
+                        int tx0 = igx0 >> 4, tx1 = igx1 >> 4;
+                        int ty0 = igy0 >> 4, ty1 = igy1 >> 4;
+                        uint64_t gmask = (tx1 - tx0 >= 63)
+                                             ? ~UINT64_C(0)
+                                             : ((UINT64_C(1) << (tx1 - tx0 + 1)) - 1u) << tx0;
+                        int hay_vivo = 0;
+                        for (int ty = ty0; ty <= ty1; ty++) {
+                            if (viva[ty] & gmask) { hay_vivo = 1; break; }
+                        }
+                        if (!hay_vivo) continue;
+
+                        // Pinta los quads del grupo en orden estrictamente inverso.
+                        for (int c = c1 - 1; c >= c0 && pix_rest > 0; c--) {
+                            const unsigned char *va0 = ptr_b + (size_t)c * 7u;
+                            const unsigned char *va1 = va0 + 7u;
+                            const unsigned char *vb0 = ptr_a + (size_t)c * 7u;
+                            const unsigned char *vb1 = vb0 + 7u;
+                            // Vértices de la celda (a0=r-1,c; b0=r,c; a1=r-1,c+1; b1=r,c+1)
+                            // Orden original del quad: (a0,b0,a1) y luego (a1,b0,b1).
+                            // En inverso: primero (a1,b0,b1), después (a0,b0,a1).
+                            float p_x[2][3] = {
+                                {xb[c + 1], xa[c], xa[c + 1]},
+                                {xb[c],     xa[c], xb[c + 1]},
+                            };
+                            float p_y[2][3] = {
+                                {yb[c + 1], ya[c], ya[c + 1]},
+                                {yb[c],     ya[c], yb[c + 1]},
+                            };
+                            const unsigned char *vc[2][3] = {
+                                {va1, vb0, vb1},
+                                {va0, vb0, va1},
+                            };
+                            for (int t_i = 0; t_i < 2; t_i++) {
+                                float ax = p_x[t_i][0], ay = p_y[t_i][0];
+                                float bx = p_x[t_i][1], by = p_y[t_i][1];
+                                float cx = p_x[t_i][2], cy = p_y[t_i][2];
+                                const unsigned char *ca = vc[t_i][0];
+                                const unsigned char *cb = vc[t_i][1];
+                                const unsigned char *cc = vc[t_i][2];
+                                float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+                                if (!(area > 1e-6f || area < -1e-6f)) continue;
+                                if (area < 0.0f) {
+                                    float tf;
+                                    tf = bx; bx = cx; cx = tf;
+                                    tf = by; by = cy; cy = tf;
+                                    const unsigned char *tc = cb; cb = cc; cc = tc;
+                                    area = -area;
+                                }
+                                float fx0 = ax < bx ? ax : bx;
+                                if (cx < fx0) fx0 = cx;
+                                float fx1 = ax > bx ? ax : bx;
+                                if (cx > fx1) fx1 = cx;
+                                float fy0 = ay < by ? ay : by;
+                                if (cy < fy0) fy0 = cy;
+                                float fy1 = ay > by ? ay : by;
+                                if (cy > fy1) fy1 = cy;
+                                int ix0 = (int)(fx0 + 0.5f);
+                                int ix1 = (int)(fx1 - 0.5f);
+                                int iy0 = (int)(fy0 + 0.5f);
+                                int iy1 = (int)(fy1 - 0.5f);
+                                if (fx0 < 0.0f) ix0 = 0;
+                                if (fy0 < 0.0f) iy0 = 0;
+                                if (ix1 < 0 || iy1 < 0 || ix0 >= w || iy0 >= h || ix0 > ix1 || iy0 > iy1)
+                                    continue;
+                                if (ix0 < 0) ix0 = 0;
+                                if (iy0 < 0) iy0 = 0;
+                                if (ix1 >= w) ix1 = w - 1;
+                                if (iy1 >= h) iy1 = h - 1;
+                                int qtx0 = ix0 >> 4, qtx1 = ix1 >> 4;
+                                int qty0 = iy0 >> 4, qty1 = iy1 >> 4;
+                                uint64_t qmask = (qtx1 - qtx0 >= 63)
+                                                     ? ~UINT64_C(0)
+                                                     : ((UINT64_C(1) << (qtx1 - qtx0 + 1)) - 1u) << qtx0;
+                                int qv = 0;
+                                for (int ty = qty0; ty <= qty1; ty++) {
+                                    if (viva[ty] & qmask) { qv = 1; break; }
+                                }
+                                if (!qv) continue;
+
+                                float d0x = -(cy - by), d0y = cx - bx;
+                                float d1x = -(ay - cy), d1y = ax - cx;
+                                float d2x = -(by - ay), d2y = bx - ax;
+                                float px = (float)ix0 + 0.5f, py = (float)iy0 + 0.5f;
+                                float e0r = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+                                float e1r = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+                                float e2r = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+                                float ia = 1.0f / area;
+                                for (int y = iy0; y <= iy1; y++) {
+                                    uint64_t fv = viva[y >> 4];
+                                    if (fv & qmask) {
+                                        float e0 = e0r, e1 = e1r, e2 = e2r;
+                                        uint32_t *df = dest + (size_t)y * (size_t)w;
+                                        int tyw = (y >> 4) * tw;
+                                        for (int x = ix0; x <= ix1; x++) {
+                                            if (!df[x] && e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f) {
+                                                float l0 = e0 * ia, l1 = e1 * ia, l2 = e2 * ia;
+                                                float rf = l0 * ca[4] + l1 * cb[4] + l2 * cc[4] + 0.5f;
+                                                float gf = l0 * ca[5] + l1 * cb[5] + l2 * cc[5] + 0.5f;
+                                                float bf = l0 * ca[6] + l1 * cb[6] + l2 * cc[6] + 0.5f;
+                                                unsigned rb = rf < 0.0f ? 0u : (rf > 255.0f ? 255u : (unsigned)rf);
+                                                unsigned gb = gf < 0.0f ? 0u : (gf > 255.0f ? 255u : (unsigned)gf);
+                                                unsigned bb = bf < 0.0f ? 0u : (bf > 255.0f ? 255u : (unsigned)bf);
+                                                df[x] = UINT32_C(0xFF000000) | (bb << 16) | (gb << 8) | rb;
+                                                pix_rest--;
+                                                int tx = x >> 4;
+                                                if (--pend[tyw + tx] == 0)
+                                                    viva[y >> 4] &= ~(UINT64_C(1) << tx);
+                                            }
+                                            e0 += d0x; e1 += d1x; e2 += d2x;
+                                        }
+                                    }
+                                    e0r += d0y; e1r += d1y; e2r += d2y;
+                                }
+                            }
+                        }
+                    }
+                    ptr_a = ptr_b;
+                    float *txp = xa; xa = xb; xb = txp;
+                    float *typ = ya; ya = yb; yb = typ;
+                }
+                malla_volcar_sub(m->l, dest, 1, m->x0, m->y0, w, h);
+                free(dest);
+                free(pend);
+                free(viva);
+                free(xa);
+                free(ya);
+                free(xb);
+                free(yb);
+                return A_OK;
+            }
+            free(dest);
+            free(pend);
+            free(viva);
+            free(xa);
+            free(ya);
+            free(xb);
+            free(yb);
+        }
+    }
+
+    // Camino paralelo cuando las filas tienen longitud constante: cada hilo
+    // rasteriza a su búfer de submuestras y luego se fusionan en orden estricto
+    // (la submuestra más reciente gana, preservando la oclusión exacta de pliegues).
     if (n_hilos > 1 && def->bits_flag == 0 && m->l->canales == 4 &&
         n_filas >= 32 && npix > 0 && npix <= ((size_t)1 << 20)) {
         int nf = n_hilos > 8 ? 8 : n_hilos;

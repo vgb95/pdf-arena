@@ -34,6 +34,9 @@
 #include <libkern/OSCacheControl.h>
 #include <pthread.h>
 #endif
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // ------------------------------------------------------------------ arquitectura
 
@@ -65,7 +68,7 @@
 #define JIT_CONTADORES 8          // contadores de bucle anidados como máximo
 #define JIT_MAX_ITEMS 4000000     // nodos del árbol (el oráculo ronda el millón)
 #define JIT_MAX_ANIDAMIENTO 64    // llaves anidadas
-#define JIT_MAX_CODIGO (64u << 20)  // bytes de código generado
+#define JIT_MAX_CODIGO (8u << 20)   // bytes de código generado (tope seguro en MAP_JIT)
 
 // Firma del código nativo: recibe la pila de valores y su profundidad inicial
 // (en elementos) y devuelve la profundidad final, o -1 si la pila falla.
@@ -96,6 +99,18 @@ typedef struct {
     SimbIns ins[SIMB_PLAN_MAX];
 } SimbPlan;
 
+// Secuencia de rondas parametrizadas (x, y) -> (y, (x + y^2 + k_r) mod P) con
+// claves variables por ronda. Se guarda solo la tabla compacta de claves y un
+// único bucle en C/NEON evalúa bloques de 16 píxeles en paralelo.
+typedef struct {
+    uint32_t modulo;
+    uint32_t barrett_m;
+    float inv_p_f;
+    uint16_t *claves;
+    int n_rondas;
+    int hay_pre_cvi;
+} JitRondas;
+
 struct JitFunc {
     FnNativa fn;
     void *memoria;  // región ejecutable
@@ -114,6 +129,7 @@ struct JitFunc {
     FnNativa fn_entre[JIT_PLAN_TRAMOS_MAX];
     void *mem_entre[JIT_PLAN_TRAMOS_MAX];
     size_t tam_entre[JIT_PLAN_TRAMOS_MAX];
+    JitRondas *rondas;
 };
 
 #if defined(JIT_NATIVO)
@@ -1280,6 +1296,34 @@ static int construir_simb_plan(const Bloque *cuerpo, SimbPlan *pl) {
     return 1;
 }
 
+// Seno y coseno en grados con reducción de cuadrante y polinomio de Horner
+// sobre [-pi/4, pi/4] (error < 1e-15, mucho más rápido que libm en bucles).
+static inline double sin_deg_rapido(double deg) {
+    double q = deg * (1.0 / 90.0);
+    if (!(q > -1e9 && q < 1e9)) return sin(deg * (JIT_PI / 180.0));
+    double kd = floor(q + 0.5);
+    double t = (q - kd) * (JIT_PI * 0.5);
+    double t2 = t * t;
+    int q4 = ((int)(int64_t)kd) & 3;
+    if (q4 & 1) {
+        double p = 1.0 + t2 * (-1.0 / 2.0 + t2 * (1.0 / 24.0 +
+                   t2 * (-1.0 / 720.0 + t2 * (1.0 / 40320.0 +
+                   t2 * (-1.0 / 3628800.0 + t2 * (1.0 / 479001600.0 +
+                   t2 * (-1.0 / 87178291200.0)))))));
+        return q4 == 1 ? p : -p;
+    } else {
+        double p = t * (1.0 + t2 * (-1.0 / 6.0 + t2 * (1.0 / 120.0 +
+                   t2 * (-1.0 / 5040.0 + t2 * (1.0 / 362880.0 +
+                   t2 * (-1.0 / 39916800.0 + t2 * (1.0 / 6227020800.0 +
+                   t2 * (-1.0 / 1307674368000.0))))))));
+        return q4 == 0 ? p : -p;
+    }
+}
+
+static inline double cos_deg_rapido(double deg) {
+    return sin_deg_rapido(deg + 90.0);
+}
+
 static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, int reps) {
     int ns = pl->n_slots;
     if (sp < ns) return -1;
@@ -1311,8 +1355,8 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
             }
             case OP_NEG: v = -reg[in->a]; break;
             case OP_ABS: v = fabs(reg[in->a]); break;
-            case OP_SIN: v = sin(reg[in->a] * (JIT_PI / 180.0)); break;
-            case OP_COS: v = cos(reg[in->a] * (JIT_PI / 180.0)); break;
+            case OP_SIN: v = sin_deg_rapido(reg[in->a]); break;
+            case OP_COS: v = cos_deg_rapido(reg[in->a]); break;
             case OP_SQRT: v = reg[in->a] >= 0.0 ? sqrt(reg[in->a]) : NAN; break;
             case OP_ADD: v = reg[in->a] + reg[in->b]; break;
             case OP_SUB: v = reg[in->a] - reg[in->b]; break;
@@ -3964,12 +4008,326 @@ int jit_disponible(void) {
 
 #if defined(JIT_NATIVO)
 
+// ------------------------------------------------------------------ rondas modulares
+//
+// Reconoce secuencias lineales de rondas (x, y) -> (y, (x + y^2 + k_r) mod P)
+// con claves distintas k_r y módulo constante P, tolerando reordenaciones de
+// pila (dup, 0 index, 1 copy, exch, roll) y conmutatividad (add, mul, neg).
+
+typedef struct {
+    int64_t cx, cy, cyy, c;
+} RElem;
+
+static inline RElem re_const(int64_t v) { return (RElem){0, 0, 0, v}; }
+static inline int re_es_const(RElem r) { return r.cx == 0 && r.cy == 0 && r.cyy == 0; }
+
+static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_post_ini,
+                               JitRondas **out_rondas) {
+    if (!raiz || raiz->n < 256) return 0;
+    // Busca el final del prefijo entero (p. ej. cvi exch cvi exch).
+    int pre_fin = 0;
+    while (pre_fin < raiz->n && pre_fin < 16) {
+        const Item *it = &raiz->items[pre_fin];
+        if (it->tipo == IT_OP &&
+            (it->op == OP_CVI || it->op == OP_CVR || it->op == OP_EXCH ||
+             it->op == OP_ROLL || it->op == OP_DUP)) {
+            pre_fin++;
+        } else if (it->tipo == IT_NUM && pre_fin + 1 < raiz->n) {
+            pre_fin++;
+        } else {
+            break;
+        }
+    }
+    // Retrocede hasta el último OP_CVI si no es solo shuffle; si no hay OP_CVI, pre_fin = 0.
+    int hay_cvi = 0;
+    for (int i = 0; i < pre_fin; i++) {
+        if (raiz->items[i].tipo == IT_OP && raiz->items[i].op == OP_CVI) hay_cvi = 1;
+    }
+    if (!hay_cvi) pre_fin = 0;
+
+    int cap_k = 1024;
+    uint16_t *claves = a_malloc((size_t)cap_k * sizeof(uint16_t));
+    if (!claves) return 0;
+    int n_rondas = 0;
+    uint32_t modulo = 0;
+    int pos = pre_fin;
+    int last_round_end = pre_fin;
+
+    while (pos < raiz->n) {
+        RElem stk[32];
+        int sp = 2;
+        stk[0] = (RElem){1, 0, 0, 0};  // x
+        stk[1] = (RElem){0, 1, 0, 0};  // y
+        int fin_r = -1;
+        uint32_t mod_r = 0;
+        uint16_t key_r = 0;
+        int i = pos;
+        for (; i < raiz->n && i - pos < 48; i++) {
+            const Item *it = &raiz->items[i];
+            if (it->tipo == IT_NUM) {
+                if (sp >= 32) break;
+                double d = it->num;
+                int64_t iv = (int64_t)d;
+                if (!isfinite(d) || (double)iv != d || iv < -1000000000 || iv > 1000000000) break;
+                stk[sp++] = re_const(iv);
+                continue;
+            }
+            if (it->tipo != IT_OP) break;
+            switch (it->op) {
+            case OP_DUP:
+                if (sp < 1 || sp >= 32) goto ronda_fail;
+                stk[sp] = stk[sp - 1];
+                sp++;
+                break;
+            case OP_EXCH: {
+                if (sp < 2) goto ronda_fail;
+                RElem tmp = stk[sp - 1]; stk[sp - 1] = stk[sp - 2]; stk[sp - 2] = tmp;
+                break;
+            }
+            case OP_POP:
+                if (sp < 1) goto ronda_fail;
+                sp--;
+                break;
+            case OP_COPY: {
+                if (sp < 1 || !re_es_const(stk[sp - 1])) goto ronda_fail;
+                int64_t m = stk[--sp].c;
+                if (m < 0 || m > sp || sp + m > 32) goto ronda_fail;
+                for (int q = 0; q < (int)m; q++) stk[sp + q] = stk[sp - (int)m + q];
+                sp += (int)m;
+                break;
+            }
+            case OP_INDEX: {
+                if (sp < 1 || !re_es_const(stk[sp - 1])) goto ronda_fail;
+                int64_t m = stk[--sp].c;
+                if (m < 0 || m >= sp || sp >= 32) goto ronda_fail;
+                stk[sp] = stk[sp - 1 - (int)m];
+                sp++;
+                break;
+            }
+            case OP_ROLL: {
+                if (sp < 2 || !re_es_const(stk[sp - 1]) || !re_es_const(stk[sp - 2])) goto ronda_fail;
+                int64_t j = stk[--sp].c;
+                int64_t n = stk[--sp].c;
+                if (n < 0 || n > sp) goto ronda_fail;
+                if (n > 1) {
+                    int64_t sh = j % n;
+                    if (sh < 0) sh += n;
+                    if (sh > 0) {
+                        RElem tmp[32];
+                        int b = sp - (int)n;
+                        for (int q = 0; q < (int)n; q++)
+                            tmp[(q + (int)sh) % (int)n] = stk[b + q];
+                        for (int q = 0; q < (int)n; q++) stk[b + q] = tmp[q];
+                    }
+                }
+                break;
+            }
+            case OP_NEG:
+                if (sp < 1) goto ronda_fail;
+                stk[sp - 1].cx = -stk[sp - 1].cx;
+                stk[sp - 1].cy = -stk[sp - 1].cy;
+                stk[sp - 1].cyy = -stk[sp - 1].cyy;
+                stk[sp - 1].c = -stk[sp - 1].c;
+                break;
+            case OP_ADD:
+                if (sp < 2) goto ronda_fail;
+                stk[sp - 2].cx += stk[sp - 1].cx;
+                stk[sp - 2].cy += stk[sp - 1].cy;
+                stk[sp - 2].cyy += stk[sp - 1].cyy;
+                stk[sp - 2].c += stk[sp - 1].c;
+                sp--;
+                break;
+            case OP_SUB:
+                if (sp < 2) goto ronda_fail;
+                stk[sp - 2].cx -= stk[sp - 1].cx;
+                stk[sp - 2].cy -= stk[sp - 1].cy;
+                stk[sp - 2].cyy -= stk[sp - 1].cyy;
+                stk[sp - 2].c -= stk[sp - 1].c;
+                sp--;
+                break;
+            case OP_MUL: {
+                if (sp < 2) goto ronda_fail;
+                RElem a = stk[sp - 2], b = stk[sp - 1];
+                if (re_es_const(a)) {
+                    stk[sp - 2] = (RElem){b.cx * a.c, b.cy * a.c, b.cyy * a.c, b.c * a.c};
+                } else if (re_es_const(b)) {
+                    stk[sp - 2] = (RElem){a.cx * b.c, a.cy * b.c, a.cyy * b.c, a.c * b.c};
+                } else if (a.cx == 0 && a.cy == 1 && a.cyy == 0 && a.c == 0 &&
+                           b.cx == 0 && b.cy == 1 && b.cyy == 0 && b.c == 0) {
+                    stk[sp - 2] = (RElem){0, 0, 1, 0};  // y * y
+                } else {
+                    goto ronda_fail;
+                }
+                sp--;
+                break;
+            }
+            case OP_MOD: {
+                if (sp != 3) goto ronda_fail;
+                if (!re_es_const(stk[2])) goto ronda_fail;
+                int64_t p = stk[2].c;
+                if (p < 2 || p > 65535) goto ronda_fail;
+                RElem bot = stk[0], expr = stk[1];
+                if (bot.cx != 0 || bot.cy != 1 || bot.cyy != 0 || bot.c != 0) goto ronda_fail;
+                if (expr.cx != 1 || expr.cy != 0 || expr.cyy != 1) goto ronda_fail;
+                int64_t k = expr.c;
+                if (k < 0 || k >= p) {
+                    k %= p;
+                    if (k < 0) k += p;
+                }
+                mod_r = (uint32_t)p;
+                key_r = (uint16_t)k;
+                fin_r = i + 1;
+                goto ronda_ok;
+            }
+            default:
+                goto ronda_fail;
+            }
+        }
+ronda_fail:
+        break;
+ronda_ok:
+        if (n_rondas == 0) modulo = mod_r;
+        else if (mod_r != modulo) break;
+        if (n_rondas == cap_k) {
+            cap_k *= 2;
+            uint16_t *nc = a_realloc(claves, (size_t)cap_k * sizeof(uint16_t));
+            if (!nc) { free(claves); return 0; }
+            claves = nc;
+        }
+        claves[n_rondas++] = key_r;
+        pos = fin_r;
+        last_round_end = fin_r;
+    }
+
+    if (n_rondas < 64 || modulo < 2) {
+        free(claves);
+        return 0;
+    }
+    JitRondas *jr = a_calloc(1, sizeof *jr);
+    if (!jr) { free(claves); return 0; }
+    jr->modulo = modulo;
+    jr->barrett_m = (uint32_t)((UINT64_C(1) << 32) / (uint64_t)modulo + 1u);
+    float inv_f = (float)(1.0 / (double)modulo);
+    while ((double)inv_f * (double)modulo < 1.0) inv_f = nextafterf(inv_f, INFINITY);
+    jr->inv_p_f = inv_f;
+    jr->claves = claves;
+    jr->n_rondas = n_rondas;
+    jr->hay_pre_cvi = hay_cvi;
+    *out_pre_fin = pre_fin;
+    *out_post_ini = last_round_end;
+    *out_rondas = jr;
+    return 1;
+}
+
+static void rondas_eval_uno(const JitRondas *jr, double x0, double y0, double *ox, double *oy) {
+    uint32_t P = jr->modulo;
+    int R = jr->n_rondas;
+    const uint16_t *ks = jr->claves;
+    if (x0 >= 0.0 && y0 >= 0.0 && x0 < (double)P && y0 < (double)P &&
+        floor(x0) == x0 && floor(y0) == y0) {
+        uint32_t x = (uint32_t)x0, y = (uint32_t)y0;
+        uint32_t M = jr->barrett_m;
+        for (int r = 0; r < R; r++) {
+            uint32_t t = x + y * y + (uint32_t)ks[r];
+            uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
+            int32_t rem = (int32_t)(t - q * P);
+            if (rem < 0) rem += (int32_t)P;
+            x = y;
+            y = (uint32_t)rem;
+        }
+        *ox = (double)x;
+        *oy = (double)y;
+        return;
+    }
+    double x = x0, y = y0, pd = (double)P;
+    for (int r = 0; r < R; r++) {
+        double t = x + y * y + (double)ks[r];
+        double rem = ay_mod(t, pd);
+        if (!isfinite(rem)) { *ox = rem; *oy = rem; return; }
+        x = y;
+        y = rem;
+    }
+    *ox = x;
+    *oy = y;
+}
+
+static void rondas_eval_bloque16(const JitRondas *jr, uint32_t x[16], uint32_t y[16]) {
+    uint32_t P = jr->modulo;
+    int R = jr->n_rondas;
+    const uint16_t *ks = jr->claves;
+#if defined(__ARM_NEON)
+    if (P <= 4096) {
+        uint32x4_t x0 = vld1q_u32(x + 0),  y0 = vld1q_u32(y + 0);
+        uint32x4_t x1 = vld1q_u32(x + 4),  y1 = vld1q_u32(y + 4);
+        uint32x4_t x2 = vld1q_u32(x + 8),  y2 = vld1q_u32(y + 8);
+        uint32x4_t x3 = vld1q_u32(x + 12), y3 = vld1q_u32(y + 12);
+        const float32x4_t vinv = vdupq_n_f32(jr->inv_p_f);
+        const uint32x4_t vPu = vdupq_n_u32(P);
+        const int32x4_t vPs = vdupq_n_s32((int32_t)P);
+        for (int r = 0; r < R; r++) {
+            uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
+            uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
+            uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
+            uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
+            uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
+            uint32x4_t q0 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t0), vinv));
+            uint32x4_t q1 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t1), vinv));
+            uint32x4_t q2 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t2), vinv));
+            uint32x4_t q3 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t3), vinv));
+            int32x4_t r0 = vreinterpretq_s32_u32(vmlsq_u32(t0, q0, vPu));
+            int32x4_t r1 = vreinterpretq_s32_u32(vmlsq_u32(t1, q1, vPu));
+            int32x4_t r2 = vreinterpretq_s32_u32(vmlsq_u32(t2, q2, vPu));
+            int32x4_t r3 = vreinterpretq_s32_u32(vmlsq_u32(t3, q3, vPu));
+            r0 = vaddq_s32(r0, vandq_s32(vcltzq_s32(r0), vPs));
+            r1 = vaddq_s32(r1, vandq_s32(vcltzq_s32(r1), vPs));
+            r2 = vaddq_s32(r2, vandq_s32(vcltzq_s32(r2), vPs));
+            r3 = vaddq_s32(r3, vandq_s32(vcltzq_s32(r3), vPs));
+            x0 = y0; y0 = vreinterpretq_u32_s32(r0);
+            x1 = y1; y1 = vreinterpretq_u32_s32(r1);
+            x2 = y2; y2 = vreinterpretq_u32_s32(r2);
+            x3 = y3; y3 = vreinterpretq_u32_s32(r3);
+        }
+        vst1q_u32(x + 0, x0);  vst1q_u32(y + 0, y0);
+        vst1q_u32(x + 4, x1);  vst1q_u32(y + 4, y1);
+        vst1q_u32(x + 8, x2);  vst1q_u32(y + 8, y2);
+        vst1q_u32(x + 12, x3); vst1q_u32(y + 12, y3);
+        return;
+    }
+#endif
+    uint32_t M = jr->barrett_m;
+    for (int r = 0; r < R; r++) {
+        uint32_t k = (uint32_t)ks[r];
+        for (int i = 0; i < 16; i++) {
+            uint32_t yi = y[i];
+            uint32_t t = x[i] + yi * yi + k;
+            uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
+            int32_t rem = (int32_t)(t - q * P);
+            if (rem < 0) rem += (int32_t)P;
+            x[i] = yi;
+            y[i] = (uint32_t)rem;
+        }
+    }
+}
+
 // prof_final, si no es NULL, recibe la profundidad que queda en la pila.
 static int ejecutar_nativa(JitFunc *f, const double *entrada, int nin, double *salida, int nout,
                            int64_t *prof_final) {
     double pila[JIT_PILA_MAX + JIT_CONTADORES];
     if (nin < 0 || nin > JIT_PILA_MAX || nout < 0) return -1;
     for (int i = 0; i < nin; i++) pila[i] = entrada ? entrada[i] : 0.0;
+    if (f->rondas) {
+        int64_t prof = f->fn_pre ? f->fn_pre(pila, nin) : nin;
+        if (prof < 2 || prof > JIT_PILA_MAX) return -1;
+        double ox, oy;
+        rondas_eval_uno(f->rondas, pila[prof - 2], pila[prof - 1], &ox, &oy);
+        pila[prof - 2] = ox;
+        pila[prof - 1] = oy;
+        if (f->fn_post) prof = f->fn_post(pila, prof);
+        if (prof < 0 || prof > JIT_PILA_MAX || prof < nout) return -1;
+        if (prof_final) *prof_final = prof;
+        for (int i = 0; i < nout; i++) salida[i] = pila[prof - nout + i];
+        return 0;
+    }
     if (f->tiene_plan) {
         int64_t prof = f->fn_pre ? f->fn_pre(pila, nin) : nin;
         if (prof < 0 || prof > JIT_PILA_MAX) return -1;
@@ -4065,6 +4423,81 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
     return NULL;
 #else
     double t1 = traza ? jit_ahora_ms() : 0;
+    // Camino rápido para redes de rondas modulares con clave variable por ronda.
+    {
+        int pre_fin = 0, post_ini = 0;
+        JitRondas *jr = NULL;
+        if (detectar_rondas_mod(raiz, &pre_fin, &post_ini, &jr)) {
+            Bloque *pre = bloque_nuevo();
+            Bloque *post = bloque_nuevo();
+            int ok = pre != NULL && post != NULL;
+            for (int i = 0; ok && i < pre_fin; i++)
+                if (bloque_anade_simple(pre, raiz->items[i])) ok = 0;
+            for (int i = post_ini; ok && i < raiz->n; i++)
+                if (bloque_anade_simple(post, raiz->items[i])) ok = 0;
+            Sombra sp_pre = {0}, sp_post = {0};
+            sp_pre.d = 2; sp_pre.maximo = 2; sp_pre.minimo = 2;
+            sp_post.d = 2; sp_post.maximo = 2; sp_post.minimo = 2;
+            ok = ok && (pre->n == 0 || sombra_bloque(pre, &sp_pre)) &&
+                 (post->n == 0 || sombra_bloque(post, &sp_post));
+            if (ok) {
+                JitFunc *fp_pre = pre->n > 0 ? generar_nativo(pre, sp_pre.maximo) : NULL;
+                int max_post = sp_post.maximo - 2;
+                if (max_post < 0) max_post = 0;
+                JitFunc *fp_post = post->n > 0 ? generar_nativo(post, max_post) : NULL;
+                if ((pre->n == 0 || fp_pre) && (post->n == 0 || fp_post)) {
+                    JitFunc *fp = a_calloc(1, sizeof *fp);
+                    if (fp) {
+                        fp->rondas = jr;
+                        jr = NULL;
+                        fp->bucles = 1;
+                        if (fp_pre) {
+                            fp->fn_pre = fp_pre->fn;
+                            fp->mem_pre = fp_pre->memoria;
+                            fp->tam_pre = fp_pre->tam;
+                            free(fp_pre);
+                        }
+                        if (fp_post) {
+                            fp->fn_post = fp_post->fn;
+                            fp->mem_post = fp_post->memoria;
+                            fp->tam_post = fp_post->tam;
+                            free(fp_post);
+                        }
+                        if (traza)
+                            fprintf(stderr, "jit: rondas=%d mod=%u pre=%d post=%d\n",
+                                    fp->rondas->n_rondas, fp->rondas->modulo, pre->n, post->n);
+                        bloque_libre_superficial(pre);
+                        bloque_libre_superficial(post);
+                        // Verificación rápida con las entradas válidas de dominio [0..P-1].
+                        int ver_ok = 1;
+                        static const double vp[][2] = {{0, 0}, {1, 2}, {17, 42}, {500, 777}};
+                        for (int tv = 0; tv < 4 && ver_ok; tv++) {
+                            double sa[4] = {0}, sb[4] = {0};
+                            int pa = 0;
+                            int64_t pb = 0;
+                            int ra = ejecutar_arbol(raiz, vp[tv], 2, sa, 3, &pa);
+                            int rb = ejecutar_nativa(fp, vp[tv], 2, sb, 3, &pb);
+                            if (ra != rb || (ra == 0 && (int64_t)pa != pb)) ver_ok = 0;
+                            for (int c = 0; c < 3 && ver_ok && ra == 0; c++)
+                                if (!doble_igual(sa[c], sb[c])) ver_ok = 0;
+                        }
+                        if (ver_ok) {
+                            bloque_libre(raiz);
+                            return fp;
+                        }
+                        jit_libre(fp);
+                        goto despues_rondas;
+                    }
+                }
+                jit_libre(fp_pre);
+                jit_libre(fp_post);
+            }
+            bloque_libre_superficial(pre);
+            bloque_libre_superficial(post);
+            if (jr) { free(jr->claves); free(jr); }
+        }
+    }
+despues_rondas:
     detectar_bucles(raiz);
     double t2 = traza ? jit_ahora_ms() : 0;
     // Camino rápido portátil: 1..JIT_PLAN_TRAMOS_MAX bucles simbólicos de nivel
@@ -4257,6 +4690,99 @@ int jit_eval(JitFunc *f, const double *entrada, int nin, double *salida, int nou
 #endif
 }
 
+int jit_tiene_lote(const JitFunc *f) {
+#ifdef JIT_NATIVO
+    return f && f->rondas != NULL;
+#else
+    (void)f;
+    return 0;
+#endif
+}
+
+int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, int nout, int n) {
+#ifdef JIT_NATIVO
+    if (!f || n <= 0) return -1;
+    if (f->rondas && nin == 2) {
+        uint32_t P = f->rondas->modulo;
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            uint32_t vx[16], vy[16];
+            int ok_b = 1;
+            for (int k = 0; k < 16; k++) {
+                double dx = entrada[(i + k) * 2 + 0];
+                double dy = entrada[(i + k) * 2 + 1];
+                if (f->rondas->hay_pre_cvi) { dx = trunc(dx); dy = trunc(dy); }
+                if (!(dx >= 0.0 && dy >= 0.0 && dx < (double)P && dy < (double)P &&
+                      floor(dx) == dx && floor(dy) == dy)) {
+                    ok_b = 0;
+                    break;
+                }
+                vx[k] = (uint32_t)dx;
+                vy[k] = (uint32_t)dy;
+            }
+            if (ok_b && !f->fn_pre) {
+                rondas_eval_bloque16(f->rondas, vx, vy);
+                for (int k = 0; k < 16; k++) {
+                    double pila[JIT_PILA_MAX + JIT_CONTADORES];
+                    pila[0] = (double)vx[k];
+                    pila[1] = (double)vy[k];
+                    int64_t prof = f->fn_post ? f->fn_post(pila, 2) : 2;
+                    if (prof < nout || prof > JIT_PILA_MAX) return -1;
+                    for (int c = 0; c < nout; c++)
+                        salida[(i + k) * nout + c] = pila[prof - nout + c];
+                }
+            } else if (ok_b) {
+                for (int k = 0; k < 16; k++) {
+                    double pila[JIT_PILA_MAX + JIT_CONTADORES];
+                    pila[0] = entrada[(i + k) * 2 + 0];
+                    pila[1] = entrada[(i + k) * 2 + 1];
+                    int64_t pr = f->fn_pre(pila, 2);
+                    if (pr != 2 || !(pila[0] >= 0.0 && pila[1] >= 0.0 &&
+                        pila[0] < (double)P && pila[1] < (double)P &&
+                        floor(pila[0]) == pila[0] && floor(pila[1]) == pila[1])) {
+                        ok_b = 0;
+                        break;
+                    }
+                    vx[k] = (uint32_t)pila[0];
+                    vy[k] = (uint32_t)pila[1];
+                }
+                if (ok_b) {
+                    rondas_eval_bloque16(f->rondas, vx, vy);
+                    for (int k = 0; k < 16; k++) {
+                        double pila[JIT_PILA_MAX + JIT_CONTADORES];
+                        pila[0] = (double)vx[k];
+                        pila[1] = (double)vy[k];
+                        int64_t prof = f->fn_post ? f->fn_post(pila, 2) : 2;
+                        if (prof < nout || prof > JIT_PILA_MAX) return -1;
+                        for (int c = 0; c < nout; c++)
+                            salida[(i + k) * nout + c] = pila[prof - nout + c];
+                    }
+                } else {
+                    for (int k = 0; k < 16; k++)
+                        if (jit_eval(f, entrada + (i + k) * 2, 2, salida + (i + k) * nout, nout) != 0)
+                            return -1;
+                }
+            } else {
+                for (int k = 0; k < 16; k++)
+                    if (jit_eval(f, entrada + (i + k) * 2, 2, salida + (i + k) * nout, nout) != 0)
+                        return -1;
+            }
+        }
+        for (; i < n; i++) {
+            if (jit_eval(f, entrada + i * 2, 2, salida + i * nout, nout) != 0) return -1;
+        }
+        return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        if (jit_eval(f, entrada + i * nin, nin, salida + i * nout, nout) != 0) return -1;
+    }
+    return 0;
+#else
+    (void)f; (void)entrada; (void)nin; (void)salida; (void)nout; (void)n;
+    return -1;
+#endif
+}
+
 void jit_libre(JitFunc *f) {
     if (!f) return;
 #ifdef JIT_NATIVO
@@ -4283,6 +4809,11 @@ void jit_libre(JitFunc *f) {
         }
         free(f->planes[t]);
         f->planes[t] = NULL;
+    }
+    if (f->rondas) {
+        free(f->rondas->claves);
+        free(f->rondas);
+        f->rondas = NULL;
     }
 #endif
     free(f);

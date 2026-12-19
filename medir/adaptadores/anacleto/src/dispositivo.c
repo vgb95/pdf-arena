@@ -1707,6 +1707,18 @@ static void evalua_sombra(void *ctx, const double *in, double *out) {
     for (int k = 0; k < ev->ncomp; k++) out[k] = k < n ? tmp[k] : 0;
 }
 
+static void evalua_sombra_lote(void *ctx, const double *in, double *out, int n) {
+    EvalSombra *ev = (EvalSombra *)ctx;
+    const FuncionPdf *f = ev->funcion;
+    if (f && f->tipo == 4 && f->jit && jit_tiene_lote(f->jit) &&
+        f->n_entrada == 2 && f->n_salida == ev->ncomp &&
+        jit_eval_lote(f->jit, in, 2, out, ev->ncomp, n) == 0) {
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        evalua_sombra(ctx, in + i * 2, out + i * ev->ncomp);
+}
+
 // Rellena una definición de sombreado desde el diccionario PDF. Devuelve 0 si
 // no se puede dibujar. La /Matrix del sombreado sale en *matriz.
 static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
@@ -1736,6 +1748,8 @@ static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
         memcpy(def->dominio, dominio, sizeof dominio);
         sp->funcion = funcion_pdf(doc, pdf_dict_get(obj, "Function"), sp, 0);
         if (!sp->funcion) return 0;
+        if (sp->funcion->tipo == 4 && sp->funcion->jit && jit_tiene_lote(sp->funcion->jit))
+            def->fn_lote = evalua_sombra_lote;
     } else if (tipo <= 3) {
         lee_nums(pdf_dict_get(obj, "Coords"), def->coords, tipo == 2 ? 4 : 6);
         const PdfObj *ext = pdf_dict_get(obj, "Extend");
@@ -1839,10 +1853,12 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
         return;
     Rect area = recorte_operacion(d, e, clip);
     if (getenv("ANACLETO_TRAZA") != NULL && d->n_grupos >= 10)
-        fprintf(stderr, "somb[%zu]: area=(%.1f,%.1f..%.1f,%.1f) orig=(%.1f,%.1f) dst=%dx%d ctm=(%.3f,%.3f,%.3f,%.3f)\n",
+        fprintf(stderr, "somb[%zu]: area=(%.1f,%.1f..%.1f,%.1f) orig=(%.1f,%.1f) dst=%dx%d ctm=(%.3f,%.3f,%.3f,%.3f,%.1f,%.1f) clip=(%.2f,%.2f..%.2f,%.2f)\n",
                 d->n_grupos, area.x0, area.y0, area.x1, area.y1,
                 d->origen.x, d->origen.y, lienzo_ancho(d->destino), lienzo_alto(d->destino),
-                e->ctm.a, e->ctm.b, e->ctm.c, e->ctm.d);
+                e->ctm.a, e->ctm.b, e->ctm.c, e->ctm.d, e->ctm.e, e->ctm.f,
+                clip ? clip->caja.x0 : -1.0, clip ? clip->caja.y0 : -1.0,
+                clip ? clip->caja.x1 : -1.0, clip ? clip->caja.y1 : -1.0);
     if (rect_vacio_p(area)) return;
     SombraGuardada *g = sombra_de_objeto(d, s->objeto);
     if (!g) return;

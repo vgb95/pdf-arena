@@ -275,6 +275,47 @@ jobs:
           g.gen_infinito('out/diag/infinito.pdf', paginas=100_000, fractal_pagina=5, objstm=2000)
           medir('infinito_1', 'out/diag/infinito.pdf', 1)
           medir('infinito_98k', 'out/diag/infinito.pdf', 98233)
+
+          # Enigma (10000 rondas Feistel, verificacion exacta de un pixel de muestra)
+          import random
+          P_E, R_E = 4093, 10000
+          p_e = g.PDF('out/diag/enigma.pdf')
+          ce, pe_s, pg_e = p_e.ids(3)
+          fn_e = p_e.alloc()
+          rng_e = random.Random('enigma')
+          ks_e = [rng_e.randrange(P_E) for _ in range(R_E)]
+          def cod_e():
+              yield "{ cvi exch cvi exch\n"
+              for k in ks_e:
+                  yield f"dup dup mul {k} add 3 -1 roll add {P_E} mod\n"
+              yield f"exch {P_E-1} div exch {P_E-1} div 1 2 index sub }}"
+          p_e.stream(fn_e, "/FunctionType 4 /Domain [0 1000 0 1000] /Range [0 1 0 1 0 1]", cod_e())
+          sh_e = p_e.alloc()
+          p_e.obj(sh_e, f"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1000 0 1000] /Function {fn_e} 0 R >>")
+          ct_e = p_e.alloc()
+          p_e.small_stream(ct_e, "", "/Sh sh")
+          p_e.obj(pg_e, f"<< /Type /Page /Parent {pe_s} 0 R /MediaBox [0 0 1000 1000] /Resources << /Shading << /Sh {sh_e} 0 R >> >> /Contents {ct_e} 0 R >>")
+          p_e.obj(pe_s, f"<< /Type /Pages /Kids [{pg_e} 0 R] /Count 1 >>")
+          p_e.obj(ce, f"<< /Type /Catalog /Pages {pe_s} 0 R >>")
+          p_e.close(ce)
+          medir('enigma10k', 'out/diag/enigma.pdf', 1)
+          # Verifica pixel (10, 20) en coordenadas PDF -> imagen y=979, x=10
+          ppm_e = 'out/diag/enigma10k_p1.ppm'
+          if os.path.exists(ppm_e):
+              raw_e = open(ppm_e, 'rb').read()
+              ii = 0; tks = []
+              while len(tks) < 4:
+                  while raw_e[ii:ii+1].isspace(): ii += 1
+                  jj = ii
+                  while jj < len(raw_e) and not raw_e[jj:jj+1].isspace(): jj += 1
+                  tks.append(raw_e[ii:jj]); ii = jj
+              arr_e = np.frombuffer(raw_e[ii+1:], dtype=np.uint8).reshape(1000, 1000, 3)
+              xx, yy = 10, 20
+              for kk in ks_e:
+                  xx, yy = yy, (xx + yy * yy + kk) % P_E
+              ref = (int(round(xx / (P_E - 1) * 255)), int(round(yy / (P_E - 1) * 255)), int(round((1 - yy / (P_E - 1)) * 255)))
+              got = tuple(int(c) for c in arr_e[999 - 20, 10])
+              print(f"  enigma check (10,20): got={got} ref={ref} ok={all(abs(a-b)<=1 for a,b in zip(got,ref))}")
           EOF
 
       # always(): los pasos con continue-on-error no marcan el job como
