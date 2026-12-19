@@ -148,11 +148,12 @@ function seccionResumen() {
         if (f.l.emoji) return celdaEmoji(f.l, c.css === 'na' ? `N/A: ${c.motivo}` : plano(c.html));
         const v = c.s ?? c.v;
         const best = c.ok && mejor[i] != null && v === mejor[i] ? ' mejor' : '';
-        // En la matriz, los N/A solo llevan la etiqueta: el motivo y el tiempo van en el título.
+        // En la matriz, los N/A llevan la etiqueta y, si terminó, el tiempo entre paréntesis; el motivo va en el título.
         if (c.css === 'na') {
           const r = res(f.l.id, SESIONES[i].pdf, SESIONES[i].id);
           const s = metrica === 'abrir' ? r.abrir : r.pagina;
-          return `<td class="na" title="${esc(c.motivo)}${s != null ? ` (${fmtS(s)})` : ''}"><span class="etiqueta-na">N/A</span></td>`;
+          const t = s != null ? ` <span class="lim">(${fmtS(s)})</span>` : '';
+          return `<td class="na" title="${esc(c.motivo)}"><span class="etiqueta-na">N/A</span>${t}</td>`;
         }
         return `<td class="${c.css}${best}">${c.html}</td>`;
       }).join('')}
