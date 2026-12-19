@@ -2064,6 +2064,16 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             double iw = inter.x1 - inter.x0, ih = inter.y1 - inter.y0;
             if (iw < aw * 0.90 || ih < ah * 0.90) form_recortado = 1;
         }
+        // Si es un Form aislado sin máscara, se dibuja contra su propio /BBox
+        // sin recortarlo a la ventana del padre: así una copia parcialmente
+        // visible en un borde puede guardarse completa en la caché de texturas,
+        // y el dispositivo recorta al componer.
+        const PdfObj *grp_pre = dget(it, xo, "Group");
+        if (form_recortado && grp_pre && pdf_tipo(grp_pre) == PDF_DICT &&
+            bool_de(dget(it, grp_pre, "I"), 0) && !it->estado.smask) {
+            it->caja_clip = caja_pag;
+            form_recortado = 0;
+        }
         RutaContenido ru;
         memset(&ru, 0, sizeof ru);
         ru.caja = rect_vacio();

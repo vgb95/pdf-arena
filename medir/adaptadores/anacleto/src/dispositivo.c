@@ -1209,19 +1209,18 @@ static void circ_pintar_tramo(uint8_t *fila, int w, float x0, float x1, uint32_t
     if (x0 < 0.0f) x0 = 0.0f;
     if (x1 > (float)w) x1 = (float)w;
     if (!(x1 > x0)) return;
-    int i0 = (int)floorf(x0);
-    int i1 = (int)floorf(x1);
+    int i0 = (int)x0;
+    int i1 = (int)x1;
     if (i0 == i1) {
-        if (i0 >= 0 && i0 < w) mezclar_px_opaco(fila + i0 * 4, rgba, x1 - x0);
+        if (i0 < w) mezclar_px_opaco(fila + i0 * 4, rgba, x1 - x0);
         return;
     }
     int ini = i0;
     if (x0 > (float)i0) {
-        if (i0 >= 0 && i0 < w) mezclar_px_opaco(fila + i0 * 4, rgba, (float)(i0 + 1) - x0);
+        mezclar_px_opaco(fila + i0 * 4, rgba, (float)(i0 + 1) - x0);
         ini = i0 + 1;
     }
-    int fin = i1;
-    if (fin > w) fin = w;
+    int fin = i1 < w ? i1 : w;
     for (int x = ini; x < fin; x++) memcpy(fila + x * 4, &rgba, 4);
     if (i1 < w && x1 > (float)i1)
         mezclar_px_opaco(fila + i1 * 4, rgba, x1 - (float)i1);
@@ -1367,7 +1366,18 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                 int dpaso = lienzo_paso(d->destino);
                 uint32_t prev_c = d->circ_color;
                 int ny0 = d->circ_y1 + 1, ny1 = -1;
-                for (int y = d->circ_y0; y <= d->circ_y1; y++) {
+                int y_lo = (int)(cy - rad) - 1;
+                int y_hi = (int)(cy + rad) + 1;
+                if (y_lo < d->circ_y0) y_lo = d->circ_y0;
+                if (y_hi > d->circ_y1) y_hi = d->circ_y1;
+                for (int y = d->circ_y0; y < y_lo; y++) {
+                    float wl = d->circ_l[y], wr = d->circ_r[y];
+                    if (wr > wl) {
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, wl, wr, prev_c);
+                        d->circ_l[y] = d->circ_r[y] = 0.0f;
+                    }
+                }
+                for (int y = y_lo; y <= y_hi; y++) {
                     float wl = d->circ_l[y], wr = d->circ_r[y];
                     if (wr <= wl) continue;
                     float dy = (float)y + 0.5f - cy;
@@ -1400,6 +1410,13 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                     if (wr > wl) {
                         if (y < ny0) ny0 = y;
                         ny1 = y;
+                    }
+                }
+                for (int y = y_hi + 1; y <= d->circ_y1; y++) {
+                    float wl = d->circ_l[y], wr = d->circ_r[y];
+                    if (wr > wl) {
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, wl, wr, prev_c);
+                        d->circ_l[y] = d->circ_r[y] = 0.0f;
                     }
                 }
                 d->circ_y0 = ny0;
