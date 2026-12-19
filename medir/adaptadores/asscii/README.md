@@ -439,6 +439,8 @@ En una segunda prueba con los parámetros originales y límite de 12 segundos, O
 
 Para repetir la primera prueba con los parámetros predeterminados de tres documentos y un Gigapixel **reducido**, usa una copia de pruebas sin PDFs anteriores. Arena añade registros a su JSONL. No mezcles el ensayo reducido con resultados oficiales.
 
+**No lo ejecutes en la raíz de PDF Arena:** estas órdenes sobrescriben los PDFs de `out/` y añaden registros a `medir/resultados.jsonl`. Para un ensayo aislado, usa `python3 medir/adaptadores/asscii/tests/arena_smoke.py DIRECTORIO_NUEVO`.
+
 ```sh
 for p in fractal guiones oraculo; do python3 generar.py "$p" --semilla 764228; done
 python3 generar.py gigapixel --lado 4096 --semilla 764228
