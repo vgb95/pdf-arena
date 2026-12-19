@@ -110,6 +110,8 @@ typedef struct {
     float inv_p_f;
     uint8_t pm_b;   // >0 si modulo = (1<<pm_b) - pm_c y 2 pliegues bastan (< 2*P)
     uint8_t pm_c;
+    uint8_t pm_lazy;       // 1 si la reducción perezosa (un solo clamp final) es exacta
+    uint8_t pre_es_cvi_id; // 1 si el prefijo solo hace (cvi, cvi) en el mismo orden
     uint16_t *claves;
     int n_rondas;
     int hay_pre_cvi;
@@ -4028,26 +4030,53 @@ static inline int re_es_const(RElem r) { return r.cx == 0 && r.cy == 0 && r.cyy 
 static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_post_ini,
                                JitRondas **out_rondas) {
     if (!raiz || raiz->n < 256) return 0;
-    // Busca el final del prefijo entero (p. ej. cvi exch cvi exch).
+    // Prefijo permitido: cvi/cvr/exch y ternas "2 ±1 roll" completas. Nunca un
+    // número suelto: con Pluma una ronda puede empezar por "0 index" y ese 0 no
+    // debe devorarse como si fuera parte del prefijo.
     int pre_fin = 0;
-    while (pre_fin < raiz->n && pre_fin < 16) {
-        const Item *it = &raiz->items[pre_fin];
-        if (it->tipo == IT_OP &&
-            (it->op == OP_CVI || it->op == OP_CVR || it->op == OP_EXCH ||
-             it->op == OP_ROLL)) {
-            pre_fin++;
-        } else if (it->tipo == IT_NUM && pre_fin + 1 < raiz->n) {
-            pre_fin++;
-        } else {
-            break;
+    int hay_cvi = 0;
+    int pre_es_cvi_id = 0;
+    {
+        struct { int id; int cvi; } e[2] = {{0, 0}, {1, 0}};
+        while (pre_fin < raiz->n && pre_fin < 16) {
+            const Item *it = &raiz->items[pre_fin];
+            if (it->tipo == IT_OP) {
+                if (it->op == OP_CVI) {
+                    e[1].cvi = 1;
+                    hay_cvi = 1;
+                } else if (it->op == OP_CVR) {
+                    // no cambia el valor simbólico
+                } else if (it->op == OP_EXCH) {
+                    int ti = e[0].id, tc = e[0].cvi;
+                    e[0].id = e[1].id; e[0].cvi = e[1].cvi;
+                    e[1].id = ti; e[1].cvi = tc;
+                } else {
+                    break;
+                }
+                pre_fin++;
+            } else if (it->tipo == IT_NUM && pre_fin + 2 < raiz->n &&
+                       raiz->items[pre_fin + 1].tipo == IT_NUM &&
+                       raiz->items[pre_fin + 2].tipo == IT_OP &&
+                       raiz->items[pre_fin + 2].op == OP_ROLL) {
+                double dn = it->num, dj = raiz->items[pre_fin + 1].num;
+                int64_t n = (int64_t)dn, j = (int64_t)dj;
+                if (!isfinite(dn) || !isfinite(dj) || (double)n != dn || (double)j != dj ||
+                    n != 2 || (j != 1 && j != -1))
+                    break;
+                int ti = e[0].id, tc = e[0].cvi;
+                e[0].id = e[1].id; e[0].cvi = e[1].cvi;
+                e[1].id = ti; e[1].cvi = tc;
+                pre_fin += 3;
+            } else {
+                break;
+            }
+        }
+        if (!hay_cvi) {
+            pre_fin = 0;
+        } else if (e[0].id == 0 && e[1].id == 1 && e[0].cvi && e[1].cvi) {
+            pre_es_cvi_id = 1;
         }
     }
-    // Retrocede hasta el último OP_CVI si no es solo shuffle; si no hay OP_CVI, pre_fin = 0.
-    int hay_cvi = 0;
-    for (int i = 0; i < pre_fin; i++) {
-        if (raiz->items[i].tipo == IT_OP && raiz->items[i].op == OP_CVI) hay_cvi = 1;
-    }
-    if (!hay_cvi) pre_fin = 0;
 
     int cap_k = 1024;
     uint16_t *claves = a_malloc((size_t)cap_k * sizeof(uint16_t));
@@ -4229,12 +4258,29 @@ ronda_ok:
             if (f2 < 2u * (uint64_t)modulo) {
                 jr->pm_b = (uint8_t)b;
                 jr->pm_c = (uint8_t)c;
+                // Reducción perezosa: si [0, B] es cerrado bajo una ronda
+                // (x + y*y + k) y 2 pliegues, un único clamp final basta y no
+                // hace falta recortar en cada ronda. Punto fijo desde B = P-1.
+                uint64_t B = (uint64_t)modulo - 1u;
+                for (int iter = 0; iter < 4; iter++) {
+                    uint64_t mx_l = B * B + B + ((uint64_t)modulo - 1u);
+                    if (mx_l >= (UINT64_C(1) << 31)) break;
+                    uint64_t f1_max = mask + c * (mx_l >> b);
+                    uint64_t q2 = f1_max >> b;
+                    uint64_t hi_max = (f1_max & mask) + c * q2;
+                    uint64_t hi_ant = q2 > 0 ? mask + c * (q2 - 1) : 0;
+                    uint64_t B_next = hi_max > hi_ant ? hi_max : hi_ant;
+                    if (B_next >= 2u * (uint64_t)modulo) break;
+                    if (B_next <= B) { jr->pm_lazy = 1; break; }
+                    B = B_next;
+                }
             }
         }
     }
     jr->claves = claves;
     jr->n_rondas = n_rondas;
     jr->hay_pre_cvi = hay_cvi;
+    jr->pre_es_cvi_id = (uint8_t)pre_es_cvi_id;
     *out_pre_fin = pre_fin;
     *out_post_ini = last_round_end;
     *out_rondas = jr;
@@ -4274,92 +4320,85 @@ static void rondas_eval_uno(const JitRondas *jr, double x0, double y0, double *o
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+// Un pliegue pseudo-Mersenne y un recorte canónico sobre un valor < 2^31.
+#define PM_PLIEGUE(t)                                                          \
+    do {                                                                       \
+        __m256i h_ = _mm256_srlv_epi32((t), vshift);                            \
+        (t) = _mm256_add_epi32(_mm256_and_si256((t), vmask),                    \
+                              _mm256_mullo_epi32(h_, vc));                      \
+    } while (0)
+#define PM_RECORTA(t)                                                          \
+    ((t) = _mm256_sub_epi32((t),                                                \
+                           _mm256_and_si256(_mm256_cmpgt_epi32((t), vPm1), vP)))
+
+// Dos vectores a la vez (16 px por iteración): con pm_lazy no hay clamp por
+// ronda y el desenrollado 2× evita las copias de intercambio x = y; y = t.
 __attribute__((target("avx2")))
 static void rondas_eval_bloque32_pm_avx2(const JitRondas *jr, uint32_t x[32], uint32_t y[32]) {
     const uint32_t P = jr->modulo;
-    const int b = (int)jr->pm_b;
-    const int c = (int)jr->pm_c;
-    const uint32_t mask = (UINT32_C(1) << b) - 1u;
     const int R = jr->n_rondas;
     const uint16_t *ks = jr->claves;
-    __m256i x0 = _mm256_loadu_si256((const __m256i *)(x + 0));
-    __m256i y0 = _mm256_loadu_si256((const __m256i *)(y + 0));
-    __m256i x1 = _mm256_loadu_si256((const __m256i *)(x + 8));
-    __m256i y1 = _mm256_loadu_si256((const __m256i *)(y + 8));
-    __m256i x2 = _mm256_loadu_si256((const __m256i *)(x + 16));
-    __m256i y2 = _mm256_loadu_si256((const __m256i *)(y + 16));
-    __m256i x3 = _mm256_loadu_si256((const __m256i *)(x + 24));
-    __m256i y3 = _mm256_loadu_si256((const __m256i *)(y + 24));
-    const __m256i vmask = _mm256_set1_epi32((int)mask);
+    const int lazy = jr->pm_lazy != 0;
+    const __m256i vmask = _mm256_set1_epi32((int)((UINT32_C(1) << jr->pm_b) - 1u));
+    const __m256i vshift = _mm256_set1_epi32((int)jr->pm_b);
+    const __m256i vc = _mm256_set1_epi32((int)jr->pm_c);
     const __m256i vP = _mm256_set1_epi32((int)P);
     const __m256i vPm1 = _mm256_set1_epi32((int)(P - 1u));
-    const __m256i vc = _mm256_set1_epi32(c);
-    if (c == 3 && b == 12) {
-        for (int r = 0; r < R; r++) {
-            __m256i vk = _mm256_set1_epi32((int)ks[r]);
-            __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
-            __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
-            __m256i t2 = _mm256_add_epi32(_mm256_add_epi32(x2, vk), _mm256_mullo_epi32(y2, y2));
-            __m256i t3 = _mm256_add_epi32(_mm256_add_epi32(x3, vk), _mm256_mullo_epi32(y3, y3));
-            __m256i h0 = _mm256_srli_epi32(t0, 12);
-            __m256i h1 = _mm256_srli_epi32(t1, 12);
-            __m256i h2 = _mm256_srli_epi32(t2, 12);
-            __m256i h3 = _mm256_srli_epi32(t3, 12);
-            t0 = _mm256_add_epi32(_mm256_and_si256(t0, vmask), _mm256_add_epi32(h0, _mm256_slli_epi32(h0, 1)));
-            t1 = _mm256_add_epi32(_mm256_and_si256(t1, vmask), _mm256_add_epi32(h1, _mm256_slli_epi32(h1, 1)));
-            t2 = _mm256_add_epi32(_mm256_and_si256(t2, vmask), _mm256_add_epi32(h2, _mm256_slli_epi32(h2, 1)));
-            t3 = _mm256_add_epi32(_mm256_and_si256(t3, vmask), _mm256_add_epi32(h3, _mm256_slli_epi32(h3, 1)));
-            h0 = _mm256_srli_epi32(t0, 12);
-            h1 = _mm256_srli_epi32(t1, 12);
-            h2 = _mm256_srli_epi32(t2, 12);
-            h3 = _mm256_srli_epi32(t3, 12);
-            t0 = _mm256_add_epi32(_mm256_and_si256(t0, vmask), _mm256_add_epi32(h0, _mm256_slli_epi32(h0, 1)));
-            t1 = _mm256_add_epi32(_mm256_and_si256(t1, vmask), _mm256_add_epi32(h1, _mm256_slli_epi32(h1, 1)));
-            t2 = _mm256_add_epi32(_mm256_and_si256(t2, vmask), _mm256_add_epi32(h2, _mm256_slli_epi32(h2, 1)));
-            t3 = _mm256_add_epi32(_mm256_and_si256(t3, vmask), _mm256_add_epi32(h3, _mm256_slli_epi32(h3, 1)));
-            t0 = _mm256_sub_epi32(t0, _mm256_and_si256(_mm256_cmpgt_epi32(t0, vPm1), vP));
-            t1 = _mm256_sub_epi32(t1, _mm256_and_si256(_mm256_cmpgt_epi32(t1, vPm1), vP));
-            t2 = _mm256_sub_epi32(t2, _mm256_and_si256(_mm256_cmpgt_epi32(t2, vPm1), vP));
-            t3 = _mm256_sub_epi32(t3, _mm256_and_si256(_mm256_cmpgt_epi32(t3, vPm1), vP));
-            x0 = y0; y0 = t0;
-            x1 = y1; y1 = t1;
-            x2 = y2; y2 = t2;
-            x3 = y3; y3 = t3;
+    for (int blk = 0; blk < 32; blk += 16) {
+        __m256i x0 = _mm256_loadu_si256((const __m256i *)(x + blk));
+        __m256i y0 = _mm256_loadu_si256((const __m256i *)(y + blk));
+        __m256i x1 = _mm256_loadu_si256((const __m256i *)(x + blk + 8));
+        __m256i y1 = _mm256_loadu_si256((const __m256i *)(y + blk + 8));
+        int r = 0;
+        if (lazy) {
+            for (; r + 1 < R; r += 2) {
+                __m256i vk = _mm256_set1_epi32((int)ks[r]);
+                __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
+                __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
+                PM_PLIEGUE(t0);
+                PM_PLIEGUE(t1);
+                vk = _mm256_set1_epi32((int)ks[r + 1]);
+                __m256i u0 = _mm256_add_epi32(_mm256_add_epi32(y0, vk), _mm256_mullo_epi32(t0, t0));
+                __m256i u1 = _mm256_add_epi32(_mm256_add_epi32(y1, vk), _mm256_mullo_epi32(t1, t1));
+                PM_PLIEGUE(u0);
+                PM_PLIEGUE(u1);
+                x0 = t0; y0 = u0;
+                x1 = t1; y1 = u1;
+            }
+            if (r < R) {
+                __m256i vk = _mm256_set1_epi32((int)ks[r]);
+                __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
+                __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
+                PM_PLIEGUE(t0);
+                PM_PLIEGUE(t1);
+                x0 = y0; y0 = t0;
+                x1 = y1; y1 = t1;
+            }
+            PM_RECORTA(x0);
+            PM_RECORTA(y0);
+            PM_RECORTA(x1);
+            PM_RECORTA(y1);
+        } else {
+            for (; r < R; r++) {
+                __m256i vk = _mm256_set1_epi32((int)ks[r]);
+                __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
+                __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
+                PM_PLIEGUE(t0);
+                PM_PLIEGUE(t1);
+                PM_RECORTA(t0);
+                PM_RECORTA(t1);
+                x0 = y0; y0 = t0;
+                x1 = y1; y1 = t1;
+            }
         }
-    } else {
-        for (int r = 0; r < R; r++) {
-            __m256i vk = _mm256_set1_epi32((int)ks[r]);
-            __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
-            __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
-            __m256i t2 = _mm256_add_epi32(_mm256_add_epi32(x2, vk), _mm256_mullo_epi32(y2, y2));
-            __m256i t3 = _mm256_add_epi32(_mm256_add_epi32(x3, vk), _mm256_mullo_epi32(y3, y3));
-            t0 = _mm256_add_epi32(_mm256_and_si256(t0, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t0, b), vc));
-            t1 = _mm256_add_epi32(_mm256_and_si256(t1, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t1, b), vc));
-            t2 = _mm256_add_epi32(_mm256_and_si256(t2, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t2, b), vc));
-            t3 = _mm256_add_epi32(_mm256_and_si256(t3, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t3, b), vc));
-            t0 = _mm256_add_epi32(_mm256_and_si256(t0, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t0, b), vc));
-            t1 = _mm256_add_epi32(_mm256_and_si256(t1, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t1, b), vc));
-            t2 = _mm256_add_epi32(_mm256_and_si256(t2, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t2, b), vc));
-            t3 = _mm256_add_epi32(_mm256_and_si256(t3, vmask), _mm256_mullo_epi32(_mm256_srli_epi32(t3, b), vc));
-            t0 = _mm256_sub_epi32(t0, _mm256_and_si256(_mm256_cmpgt_epi32(t0, vPm1), vP));
-            t1 = _mm256_sub_epi32(t1, _mm256_and_si256(_mm256_cmpgt_epi32(t1, vPm1), vP));
-            t2 = _mm256_sub_epi32(t2, _mm256_and_si256(_mm256_cmpgt_epi32(t2, vPm1), vP));
-            t3 = _mm256_sub_epi32(t3, _mm256_and_si256(_mm256_cmpgt_epi32(t3, vPm1), vP));
-            x0 = y0; y0 = t0;
-            x1 = y1; y1 = t1;
-            x2 = y2; y2 = t2;
-            x3 = y3; y3 = t3;
-        }
+        _mm256_storeu_si256((__m256i *)(x + blk), x0);
+        _mm256_storeu_si256((__m256i *)(y + blk), y0);
+        _mm256_storeu_si256((__m256i *)(x + blk + 8), x1);
+        _mm256_storeu_si256((__m256i *)(y + blk + 8), y1);
     }
-    _mm256_storeu_si256((__m256i *)(x + 0), x0);
-    _mm256_storeu_si256((__m256i *)(y + 0), y0);
-    _mm256_storeu_si256((__m256i *)(x + 8), x1);
-    _mm256_storeu_si256((__m256i *)(y + 8), y1);
-    _mm256_storeu_si256((__m256i *)(x + 16), x2);
-    _mm256_storeu_si256((__m256i *)(y + 16), y2);
-    _mm256_storeu_si256((__m256i *)(x + 24), x3);
-    _mm256_storeu_si256((__m256i *)(y + 24), y3);
 }
+#undef PM_PLIEGUE
+#undef PM_RECORTA
 
 __attribute__((target("avx2")))
 static void rondas_eval_bloque32_avx2(const JitRondas *jr, uint32_t x[32], uint32_t y[32]) {
@@ -4418,47 +4457,90 @@ static void rondas_eval_bloque32(const JitRondas *jr, uint32_t x[32], uint32_t y
     if (jr->pm_b == 12 && jr->pm_c == 3) {
         const uint32x4_t vmask = vdupq_n_u32(4095u);
         const uint32x4_t vPu = vdupq_n_u32(P);
+        const uint32x4_t v3 = vdupq_n_u32(3u);
+        const int lazy = jr->pm_lazy != 0;
+#define PM12_PLIEGUE(t) \
+        ((t) = vmlaq_u32(vandq_u32((t), vmask), vshrq_n_u32((t), 12), v3))
+#define PM12_RECORTA(t) \
+        ((t) = vsubq_u32((t), vandq_u32(vcgeq_u32((t), vPu), vPu)))
         for (int blk = 0; blk < 32; blk += 16) {
             uint32x4_t x0 = vld1q_u32(x + blk + 0),  y0 = vld1q_u32(y + blk + 0);
             uint32x4_t x1 = vld1q_u32(x + blk + 4),  y1 = vld1q_u32(y + blk + 4);
             uint32x4_t x2 = vld1q_u32(x + blk + 8),  y2 = vld1q_u32(y + blk + 8);
             uint32x4_t x3 = vld1q_u32(x + blk + 12), y3 = vld1q_u32(y + blk + 12);
-            for (int r = 0; r < R; r++) {
-                uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
-                uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
-                uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
-                uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
-                uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
-                uint32x4_t h0 = vshrq_n_u32(t0, 12);
-                uint32x4_t h1 = vshrq_n_u32(t1, 12);
-                uint32x4_t h2 = vshrq_n_u32(t2, 12);
-                uint32x4_t h3 = vshrq_n_u32(t3, 12);
-                t0 = vaddq_u32(vandq_u32(t0, vmask), vaddq_u32(h0, vshlq_n_u32(h0, 1)));
-                t1 = vaddq_u32(vandq_u32(t1, vmask), vaddq_u32(h1, vshlq_n_u32(h1, 1)));
-                t2 = vaddq_u32(vandq_u32(t2, vmask), vaddq_u32(h2, vshlq_n_u32(h2, 1)));
-                t3 = vaddq_u32(vandq_u32(t3, vmask), vaddq_u32(h3, vshlq_n_u32(h3, 1)));
-                h0 = vshrq_n_u32(t0, 12);
-                h1 = vshrq_n_u32(t1, 12);
-                h2 = vshrq_n_u32(t2, 12);
-                h3 = vshrq_n_u32(t3, 12);
-                t0 = vaddq_u32(vandq_u32(t0, vmask), vaddq_u32(h0, vshlq_n_u32(h0, 1)));
-                t1 = vaddq_u32(vandq_u32(t1, vmask), vaddq_u32(h1, vshlq_n_u32(h1, 1)));
-                t2 = vaddq_u32(vandq_u32(t2, vmask), vaddq_u32(h2, vshlq_n_u32(h2, 1)));
-                t3 = vaddq_u32(vandq_u32(t3, vmask), vaddq_u32(h3, vshlq_n_u32(h3, 1)));
-                t0 = vsubq_u32(t0, vandq_u32(vcgeq_u32(t0, vPu), vPu));
-                t1 = vsubq_u32(t1, vandq_u32(vcgeq_u32(t1, vPu), vPu));
-                t2 = vsubq_u32(t2, vandq_u32(vcgeq_u32(t2, vPu), vPu));
-                t3 = vsubq_u32(t3, vandq_u32(vcgeq_u32(t3, vPu), vPu));
-                x0 = y0; y0 = t0;
-                x1 = y1; y1 = t1;
-                x2 = y2; y2 = t2;
-                x3 = y3; y3 = t3;
+            int r = 0;
+            if (lazy) {
+                // Reducción perezosa: [0, B] con B < 2P se mantiene cerrado sin
+                // clamp por ronda; el desenrollado 2× evita los intercambios.
+                for (; r + 1 < R; r += 2) {
+                    uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
+                    uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
+                    uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
+                    uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
+                    uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
+                    PM12_PLIEGUE(t0); PM12_PLIEGUE(t1);
+                    PM12_PLIEGUE(t2); PM12_PLIEGUE(t3);
+                    PM12_PLIEGUE(t0); PM12_PLIEGUE(t1);
+                    PM12_PLIEGUE(t2); PM12_PLIEGUE(t3);
+                    vk = vdupq_n_u32((uint32_t)ks[r + 1]);
+                    uint32x4_t u0 = vmlaq_u32(vaddq_u32(y0, vk), t0, t0);
+                    uint32x4_t u1 = vmlaq_u32(vaddq_u32(y1, vk), t1, t1);
+                    uint32x4_t u2 = vmlaq_u32(vaddq_u32(y2, vk), t2, t2);
+                    uint32x4_t u3 = vmlaq_u32(vaddq_u32(y3, vk), t3, t3);
+                    PM12_PLIEGUE(u0); PM12_PLIEGUE(u1);
+                    PM12_PLIEGUE(u2); PM12_PLIEGUE(u3);
+                    PM12_PLIEGUE(u0); PM12_PLIEGUE(u1);
+                    PM12_PLIEGUE(u2); PM12_PLIEGUE(u3);
+                    x0 = t0; y0 = u0;
+                    x1 = t1; y1 = u1;
+                    x2 = t2; y2 = u2;
+                    x3 = t3; y3 = u3;
+                }
+                if (r < R) {
+                    uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
+                    uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
+                    uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
+                    uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
+                    uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
+                    PM12_PLIEGUE(t0); PM12_PLIEGUE(t1);
+                    PM12_PLIEGUE(t2); PM12_PLIEGUE(t3);
+                    PM12_PLIEGUE(t0); PM12_PLIEGUE(t1);
+                    PM12_PLIEGUE(t2); PM12_PLIEGUE(t3);
+                    x0 = y0; y0 = t0;
+                    x1 = y1; y1 = t1;
+                    x2 = y2; y2 = t2;
+                    x3 = y3; y3 = t3;
+                }
+                PM12_RECORTA(x0); PM12_RECORTA(y0);
+                PM12_RECORTA(x1); PM12_RECORTA(y1);
+                PM12_RECORTA(x2); PM12_RECORTA(y2);
+                PM12_RECORTA(x3); PM12_RECORTA(y3);
+            } else {
+                for (; r < R; r++) {
+                    uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
+                    uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
+                    uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
+                    uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
+                    uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
+                    PM12_PLIEGUE(t0); PM12_PLIEGUE(t1);
+                    PM12_PLIEGUE(t2); PM12_PLIEGUE(t3);
+                    PM12_PLIEGUE(t0); PM12_PLIEGUE(t1);
+                    PM12_PLIEGUE(t2); PM12_PLIEGUE(t3);
+                    PM12_RECORTA(t0); PM12_RECORTA(t1);
+                    PM12_RECORTA(t2); PM12_RECORTA(t3);
+                    x0 = y0; y0 = t0;
+                    x1 = y1; y1 = t1;
+                    x2 = y2; y2 = t2;
+                    x3 = y3; y3 = t3;
+                }
             }
             vst1q_u32(x + blk + 0, x0);  vst1q_u32(y + blk + 0, y0);
             vst1q_u32(x + blk + 4, x1);  vst1q_u32(y + blk + 4, y1);
             vst1q_u32(x + blk + 8, x2);  vst1q_u32(y + blk + 8, y2);
             vst1q_u32(x + blk + 12, x3); vst1q_u32(y + blk + 12, y3);
         }
+#undef PM12_PLIEGUE
+#undef PM12_RECORTA
         return;
     }
     if (P <= 4096) {
@@ -4889,36 +4971,26 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
 #ifdef JIT_NATIVO
     if (!f || n <= 0) return -1;
     if (f->rondas && nin == 2) {
-        uint32_t P = f->rondas->modulo;
-        int i = 0;
-        for (; i + 32 <= n; i += 32) {
+        const uint32_t P = f->rondas->modulo;
+        const int sin_pre = !f->fn_pre || f->rondas->pre_es_cvi_id;
+        for (int i = 0; i < n; i += 32) {
+            const int rem = n - i;
+            const int ancho = rem >= 32 ? 32 : rem;
             uint32_t vx[32], vy[32];
             int ok_b = 1;
-            for (int k = 0; k < 32; k++) {
-                double dx = entrada[(i + k) * 2 + 0];
-                double dy = entrada[(i + k) * 2 + 1];
-                if (f->rondas->hay_pre_cvi) { dx = trunc(dx); dy = trunc(dy); }
-                if (!(dx >= 0.0 && dy >= 0.0 && dx < (double)P && dy < (double)P &&
-                      floor(dx) == dx && floor(dy) == dy)) {
-                    ok_b = 0;
-                    break;
-                }
-                vx[k] = (uint32_t)dx;
-                vy[k] = (uint32_t)dy;
-            }
-            if (ok_b && !f->fn_pre) {
-                rondas_eval_bloque32(f->rondas, vx, vy);
-                for (int k = 0; k < 32; k++) {
-                    double pila[JIT_PILA_MAX + JIT_CONTADORES];
-                    pila[0] = (double)vx[k];
-                    pila[1] = (double)vy[k];
-                    int64_t prof = f->fn_post ? f->fn_post(pila, 2) : 2;
-                    if (prof < nout || prof > JIT_PILA_MAX) return -1;
-                    for (int c = 0; c < nout; c++)
-                        salida[(i + k) * nout + c] = pila[prof - nout + c];
-                }
-            } else if (ok_b) {
-                for (int k = 0; k < 32; k++) {
+            for (int k = 0; k < ancho; k++) {
+                if (sin_pre) {
+                    double dx = entrada[(i + k) * 2 + 0];
+                    double dy = entrada[(i + k) * 2 + 1];
+                    if (f->rondas->hay_pre_cvi) { dx = trunc(dx); dy = trunc(dy); }
+                    if (!(dx >= 0.0 && dy >= 0.0 && dx < (double)P && dy < (double)P &&
+                          floor(dx) == dx && floor(dy) == dy)) {
+                        ok_b = 0;
+                        break;
+                    }
+                    vx[k] = (uint32_t)dx;
+                    vy[k] = (uint32_t)dy;
+                } else {
                     double pila[JIT_PILA_MAX + JIT_CONTADORES];
                     pila[0] = entrada[(i + k) * 2 + 0];
                     pila[1] = entrada[(i + k) * 2 + 1];
@@ -4932,30 +5004,26 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
                     vx[k] = (uint32_t)pila[0];
                     vy[k] = (uint32_t)pila[1];
                 }
-                if (ok_b) {
-                    rondas_eval_bloque32(f->rondas, vx, vy);
-                    for (int k = 0; k < 32; k++) {
-                        double pila[JIT_PILA_MAX + JIT_CONTADORES];
-                        pila[0] = (double)vx[k];
-                        pila[1] = (double)vy[k];
-                        int64_t prof = f->fn_post ? f->fn_post(pila, 2) : 2;
-                        if (prof < nout || prof > JIT_PILA_MAX) return -1;
-                        for (int c = 0; c < nout; c++)
-                            salida[(i + k) * nout + c] = pila[prof - nout + c];
-                    }
-                } else {
-                    for (int k = 0; k < 32; k++)
-                        if (jit_eval(f, entrada + (i + k) * 2, 2, salida + (i + k) * nout, nout) != 0)
-                            return -1;
+            }
+            if (ok_b) {
+                // La cola (ancho < 32) se rellena con 0 y se evalúa igualmente
+                // en SIMD; solo se usan las ancho primeras salidas.
+                for (int k = ancho; k < 32; k++) { vx[k] = 0; vy[k] = 0; }
+                rondas_eval_bloque32(f->rondas, vx, vy);
+                for (int k = 0; k < ancho; k++) {
+                    double pila[JIT_PILA_MAX + JIT_CONTADORES];
+                    pila[0] = (double)vx[k];
+                    pila[1] = (double)vy[k];
+                    int64_t prof = f->fn_post ? f->fn_post(pila, 2) : 2;
+                    if (prof < nout || prof > JIT_PILA_MAX) return -1;
+                    for (int c = 0; c < nout; c++)
+                        salida[(i + k) * nout + c] = pila[prof - nout + c];
                 }
             } else {
-                for (int k = 0; k < 32; k++)
+                for (int k = 0; k < ancho; k++)
                     if (jit_eval(f, entrada + (i + k) * 2, 2, salida + (i + k) * nout, nout) != 0)
                         return -1;
             }
-        }
-        for (; i < n; i++) {
-            if (jit_eval(f, entrada + i * 2, 2, salida + i * nout, nout) != 0) return -1;
         }
         return 0;
     }

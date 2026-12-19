@@ -28,6 +28,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ------------------------------------------------------------------ utilidades
@@ -670,6 +671,201 @@ static void prueba_errores_pila(void) {
            "el intérprete detecta que faltan salidas");
 }
 
+// ------------------------------------------------------------------ rondas modulares
+//
+// Redes (x, y) -> (y, (x + y^2 + k) mod P) que el JIT reconoce como lote SIMD.
+// Se comparan jit_eval y jit_eval_lote con el intérprete, también con el prefijo
+// y las mutaciones que introduce Pluma.
+
+typedef struct {
+    char *s;
+    size_t n, cap;
+} Buf;
+
+static void buf_anexa(Buf *b, const char *t) {
+    size_t l = strlen(t);
+    if (b->n + l + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 1024;
+        while (nc < b->n + l + 1) nc *= 2;
+        char *p = realloc(b->s, nc);
+        if (!p) return;
+        b->s = p;
+        b->cap = nc;
+    }
+    memcpy(b->s + b->n, t, l + 1);
+    b->n += l;
+}
+
+// Una ronda canónica escrita de cuatro formas equivalentes (todas con la misma
+// semántica que la red de Feistel, pero con operadores distintos).
+static void ronda_feistel(Buf *b, int variante, unsigned k, unsigned P) {
+    char t[192];
+    switch (variante % 4) {
+    case 0:
+        snprintf(t, sizeof t, "exch 1 index dup mul exch add %u add %u mod ", k, P);
+        break;
+    case 1:
+        snprintf(t, sizeof t,
+                 "exch 0 index pop 1 copy pop 1 index dup mul exch add %u exch add %u mod ",
+                 k, P);
+        break;
+    case 2:
+        snprintf(t, sizeof t,
+                 "exch 0 index pop 1 index dup exch mul exch add %u add %u 3 2 roll 3 1 roll mod ",
+                 k, P);
+        break;
+    default:
+        snprintf(t, sizeof t, "exch 1 index dup mul exch add %u add %u mod ", k, P);
+        break;
+    }
+    buf_anexa(b, t);
+}
+
+static char *programa_feistel(int rondas, unsigned P, int variante0) {
+    Buf b = {0};
+    buf_anexa(&b, "{ ");
+    for (int r = 0; r < rondas; r++)
+        ronda_feistel(&b, variante0 + r, (unsigned)((r * 37u + 11u) % P), P);
+    buf_anexa(&b, "}");
+    return b.s;
+}
+
+// Compara jit_eval y jit_eval_lote de n puntos con el intérprete (la
+// referencia), dos salidas por punto.
+static void paridad_lote(const char *programa, JitFunc *f, const double (*pts)[2], int n,
+                         const char *que) {
+    size_t largo = strlen(programa);
+    double *ent = malloc(sizeof(double) * 2 * (size_t)n);
+    double *ref = malloc(sizeof(double) * 2 * (size_t)n);
+    double *jl = malloc(sizeof(double) * 2 * (size_t)n);
+    if (!ent || !ref || !jl) {
+        free(ent);
+        free(ref);
+        free(jl);
+        fallo(__LINE__, "sin memoria");
+        return;
+    }
+    for (int k = 0; k < n; k++) {
+        ent[2 * k] = pts[k][0];
+        ent[2 * k + 1] = pts[k][1];
+    }
+    for (int k = 0; k < n; k++)
+        if (jit_interpretar((const uint8_t *)programa, largo, pts[k], 2, ref + 2 * k, 2) != 0)
+            fallo(__LINE__, que);
+    for (int k = 0; k < n; k++) {
+        double s[2] = {0, 0};
+        if (jit_eval(f, pts[k], 2, s, 2) != 0 || !igual(s[0], ref[2 * k]) ||
+            !igual(s[1], ref[2 * k + 1]))
+            fallo(__LINE__, que);
+    }
+    if (jit_eval_lote(f, ent, 2, jl, 2, n) != 0) {
+        fallo(__LINE__, que);
+    } else {
+        for (int k = 0; k < 2 * n; k++)
+            if (!igual(jl[k], ref[k])) {
+                fallo(__LINE__, que);
+                break;
+            }
+    }
+    free(ent);
+    free(ref);
+    free(jl);
+}
+
+static void prueba_rondas_modulares(void) {
+    if (!jit_disponible()) return;
+
+    double pts[64][2];
+    for (int k = 0; k < 64; k++) {
+        pts[k][0] = (double)((k * 613 + 7) % 4093);
+        pts[k][1] = (double)((k * 977 + 3) % 4093);
+    }
+
+    // 1. Red canónica con R par y R impar (n = 41 = 32 + cola de 9).
+    for (int impar = 0; impar < 2; impar++) {
+        char *prog = programa_feistel(200 + impar, 4093, 0);
+        JitFunc *f = prog ? jit_compilar((const uint8_t *)prog, strlen(prog)) : NULL;
+        EXIGIR(f != NULL && jit_tiene_lote(f) == 1, "red Feistel canónica usa el lote");
+        if (f) paridad_lote(prog, f, (const double (*)[2])pts, 41, "red Feistel canónica");
+        jit_libre(f);
+        free(prog);
+    }
+
+    // 2. Regresión Pluma: prefijo mutado y ronda 0 empezando por "0 index 1 copy mul".
+    {
+        Buf b = {0};
+        buf_anexa(&b, "{ cvi 2 1 roll cvi 2 -1 roll ");
+        for (int r = 0; r < 128; r++) {
+            unsigned k = (unsigned)((r * 37u + 11u) % 4093u);
+            if (r == 0) {
+                char t[192];
+                snprintf(t, sizeof t,
+                         "0 index 1 copy mul 2 index exch add 3 -1 roll pop %u add 4093 mod ", k);
+                buf_anexa(&b, t);
+            } else {
+                ronda_feistel(&b, r, k, 4093);
+            }
+        }
+        buf_anexa(&b, "2 -1 roll 2 1 roll }");
+        JitFunc *f = jit_compilar((const uint8_t *)b.s, strlen(b.s));
+        EXIGIR(f != NULL && jit_tiene_lote(f) == 1, "la red con prefijo de Pluma usa el lote");
+        if (f) {
+            double pts2[37][2];
+            for (int k = 0; k < 37; k++) {
+                pts2[k][0] = (double)((k * 613 + 7) % 4093) + 0.5;
+                pts2[k][1] = (double)((k * 977 + 3) % 4093) + 0.25;
+            }
+            paridad_lote(b.s, f, (const double (*)[2])pts2, 37, "red con prefijo de Pluma");
+        }
+        jit_libre(f);
+        free(b.s);
+    }
+
+    // 3. Primo no pseudo-Mersenne (P = 1009).
+    {
+        char *prog = programa_feistel(100, 1009, 1);
+        JitFunc *f = prog ? jit_compilar((const uint8_t *)prog, strlen(prog)) : NULL;
+        EXIGIR(f != NULL && jit_tiene_lote(f) == 1, "P = 1009 usa el lote");
+        if (f) {
+            double pts3[41][2];
+            for (int k = 0; k < 41; k++) {
+                pts3[k][0] = (double)((k * 131 + 5) % 1009);
+                pts3[k][1] = (double)((k * 271 + 9) % 1009);
+            }
+            paridad_lote(prog, f, (const double (*)[2])pts3, 41, "red con P = 1009");
+        }
+        jit_libre(f);
+        free(prog);
+    }
+
+    // 4. Estrés corto: 10.000 rondas en un lote de 64.
+    {
+        char *prog = programa_feistel(10000, 4093, 0);
+        JitFunc *f = prog ? jit_compilar((const uint8_t *)prog, strlen(prog)) : NULL;
+        EXIGIR(f != NULL, "la red de 10.000 rondas compila");
+        if (f) {
+            EXIGIR(jit_tiene_lote(f) == 1, "la red de 10.000 rondas usa el lote");
+            double ent[128] = {0}, sal[128] = {0};
+            for (int k = 0; k < 64; k++) {
+                ent[2 * k] = pts[k][0];
+                ent[2 * k + 1] = pts[k][1];
+            }
+            EXIGIR(jit_eval_lote(f, ent, 2, sal, 2, 64) == 0, "el lote de 10.000 rondas se evalúa");
+            const int ctrl[4] = {0, 7, 31, 63};
+            for (int q = 0; q < 4; q++) {
+                int k = ctrl[q];
+                double ref[2] = {0, 0};
+                EXIGIR(jit_interpretar((const uint8_t *)prog, strlen(prog), pts[k], 2, ref, 2) == 0,
+                       "el intérprete resuelve la red de 10.000 rondas");
+                EXIGIR(igual(sal[2 * k], ref[0]) && igual(sal[2 * k + 1], ref[1]),
+                       "el lote coincide con el intérprete en el estrés");
+            }
+        }
+        jit_libre(f);
+        free(prog);
+    }
+}
+
 // ------------------------------------------------------------------ main
 
 int main(void) {
@@ -688,6 +884,7 @@ int main(void) {
     prueba_errores_plrm();
     prueba_invalidas();
     prueba_errores_pila();
+    prueba_rondas_modulares();
     if (jit_disponible()) prueba_aleatorias();
     if (fallos) {
         printf("%d fallo(s)\n", fallos);
