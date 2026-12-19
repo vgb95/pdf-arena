@@ -4321,11 +4321,20 @@ static void rondas_eval_uno(const JitRondas *jr, double x0, double y0, double *o
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 // Un pliegue pseudo-Mersenne y un recorte canónico sobre un valor < 2^31.
+// Con P = 2^12 - 3 el pliegue se hace con desplazamientos (2 ciclos) en vez del
+// vpmulld general (~10 ciclos); en ambos casos hacen falta DOS pliegues.
+#define PM_UN_PLIEGUE(t)                                                       \
+    do {                                                                       \
+        __m256i h_ = corto ? _mm256_srli_epi32((t), 12)                         \
+                           : _mm256_srlv_epi32((t), vshift);                    \
+        __m256i hi_ = corto ? _mm256_add_epi32(h_, _mm256_slli_epi32(h_, 1))    \
+                            : _mm256_mullo_epi32(h_, vc);                       \
+        (t) = _mm256_add_epi32(_mm256_and_si256((t), vmask), hi_);              \
+    } while (0)
 #define PM_PLIEGUE(t)                                                          \
     do {                                                                       \
-        __m256i h_ = _mm256_srlv_epi32((t), vshift);                            \
-        (t) = _mm256_add_epi32(_mm256_and_si256((t), vmask),                    \
-                              _mm256_mullo_epi32(h_, vc));                      \
+        PM_UN_PLIEGUE(t);                                                      \
+        PM_UN_PLIEGUE(t);                                                      \
     } while (0)
 #define PM_RECORTA(t)                                                          \
     ((t) = _mm256_sub_epi32((t),                                                \
@@ -4339,6 +4348,7 @@ static void rondas_eval_bloque32_pm_avx2(const JitRondas *jr, uint32_t x[32], ui
     const int R = jr->n_rondas;
     const uint16_t *ks = jr->claves;
     const int lazy = jr->pm_lazy != 0;
+    const int corto = jr->pm_b == 12 && jr->pm_c == 3;
     const __m256i vmask = _mm256_set1_epi32((int)((UINT32_C(1) << jr->pm_b) - 1u));
     const __m256i vshift = _mm256_set1_epi32((int)jr->pm_b);
     const __m256i vc = _mm256_set1_epi32((int)jr->pm_c);
@@ -4397,6 +4407,7 @@ static void rondas_eval_bloque32_pm_avx2(const JitRondas *jr, uint32_t x[32], ui
         _mm256_storeu_si256((__m256i *)(y + blk + 8), y1);
     }
 }
+#undef PM_UN_PLIEGUE
 #undef PM_PLIEGUE
 #undef PM_RECORTA
 
