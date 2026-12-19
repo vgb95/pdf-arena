@@ -291,7 +291,7 @@ def compilar(_args):
         trabajos.append(('pdfinitivo', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
             'env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}',
             f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}', cargo, 'install',
-            '--git', 'https://github.com/WinixRunFun/PDFinitivo.git', '--tag', 'v0.1.1',
+            '--git', 'https://github.com/WinixRunFun/PDFinitivo.git', '--tag', 'v0.1.2',
             '--locked', '--force', '--root', dir_pdfinitivo, 'pdfinitivo-arena']) + ' && ' + ' '.join(
             shlex.quote(x) for x in ['cp', os.path.join(dir_pdfinitivo, 'bin', 'pdfinitivo-arena'),
                                      os.path.join(BIN, 'pdfinitivo')])]))
