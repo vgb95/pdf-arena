@@ -41,9 +41,12 @@ const barraLog = (v, min, max) => {
 
 const SESIONES = A.pruebas.flatMap(p => p.sesiones.map(s => ({ ...s, pdf: p.id })));
 const nombreLector = Object.fromEntries(A.lectores.map(l => [l.id, l.nombre]));
-// Nombre del lector y, si lo aportó alguien a la arena, su autor con enlace a GitHub.
+// Nombre del lector y, si lo aportó alguien a la arena, su autor con enlace a GitHub
+// (o a X, si el autor viene como '@usuario': hay quien prefiere no dar su GitHub).
+const enlaceAutor = a => a.startsWith('@')
+  ? `https://x.com/${encodeURIComponent(a.slice(1))}` : `https://github.com/${encodeURIComponent(a)}`;
 const conAutor = l => esc(l.nombre) + (l.autor
-  ? ` <a class="autor" href="https://github.com/${encodeURIComponent(l.autor)}" target="_blank" rel="noopener">(${esc(l.autor)})</a>` : '');
+  ? ` <a class="autor" href="${enlaceAutor(l.autor)}" target="_blank" rel="noopener">(${esc(l.autor)})</a>` : '');
 // Lectores con emoji (ver EMOJI en medir/arena.py): cada celda de resultados lleva el emoji, y el valor medido va en el título.
 const plano = h => { const e = document.createElement('div'); e.innerHTML = h; return e.textContent.trim(); };
 const celdaEmoji = (l, titulo = '', css = 'centro') =>

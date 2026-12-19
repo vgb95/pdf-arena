@@ -103,6 +103,7 @@ def xpdf_dir():
 LECTORES = {
     'pdfium': 'Chrome, Edge',
     'mupdf': 'zathura',
+    'asscii': 'MuPDF con dispositivo ASCII ANSI 256, hasta 80 × 40',
     'sumatrapdf': 'su motor, compilado en macOS',
     'pdfjs': 'Firefox; medido en Node',
     'pdfkit': 'Vista Previa, Safari',
@@ -125,7 +126,8 @@ LECTORES = {
 }
 
 
-# Usuario de GitHub de quien aportó el lector a la arena (la web lo enlaza junto al nombre).
+# Usuario de GitHub de quien aportó el lector a la arena (la web lo enlaza junto al nombre); con '@'
+# delante, su cuenta de X, para quien prefiere no dar su GitHub.
 AUTORES = {
     'puntillista': 'felipebasurto',
     'laminapdf': 'NachE',
@@ -137,6 +139,7 @@ AUTORES = {
     'vibepdf': 'vgb95',
     'pdfinitivo': 'WinixRunFun',
     'galgo': 's-counago',
+    'asscii': '@LarryWalters_',
 }
 
 # Lectores cuyas celdas de resultados se tapan con un emoji en la web y en la hoja (decisión del
@@ -154,7 +157,7 @@ SIN_MEDIR = {
 def comando(lector, fichero, prefijo, paginas):
     """Línea de comandos del adaptador, o None si el lector no está instalado."""
     pags = [str(p) for p in paginas]
-    if lector in ('pdfium', 'mupdf', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
+    if lector in ('pdfium', 'mupdf', 'asscii', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
                   'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo', 'darkline',
                   'onlyoffice', 'galgo'):
         exe = os.path.join(BIN, lector)
@@ -193,8 +196,12 @@ def compilar(_args):
                                     '-L', os.path.join(pdfium, 'lib'), '-lpdfium',
                                     '-Wl,-rpath,' + os.path.join(pdfium, 'lib'), '-o', os.path.join(BIN, 'pdfium')]))
     mupdf = primero('mupdf/mupdf-*-source')
+    asscii = sorted(glob.glob(os.path.join(ADAPT, 'asscii', '*.c')))
     if mupdf and os.path.exists(os.path.join(mupdf, 'build/release/libmupdf.a')):
         rel = os.path.join(mupdf, 'build/release')
+        trabajos.append(('asscii', ['cc', '-std=c11', '-O2', '-Wall', '-I', os.path.join(mupdf, 'include'),
+                                    *asscii, os.path.join(rel, 'libmupdf.a'), os.path.join(rel, 'libmupdf-third.a'),
+                                    '-lm', '-o', os.path.join(BIN, 'asscii')]))
         trabajos.append(('mupdf', ['cc', '-O2', '-Wall', '-I', ADAPT, '-I', os.path.join(mupdf, 'include'),
                                    os.path.join(ADAPT, 'mupdf.c'), os.path.join(rel, 'libmupdf.a'),
                                    os.path.join(rel, 'libmupdf-third.a'), '-lm', '-o', os.path.join(BIN, 'mupdf')]))
@@ -585,6 +592,7 @@ TEXTO_LECTORES = """\
 - **[Darkline](https://github.com/anomalyco/darkline)**: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate `reader-core` (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en `medir/arena.py` y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden `darkline render`, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.
 - **[ONLYOFFICE](https://github.com/ONLYOFFICE/core)**: su motor de PDF (`PdfFile`, que lee el PDF con un Xpdf modificado y dibuja con su propio rasterizador, sobre AGG), el de las aplicaciones de escritorio y, compilado a WebAssembly, el del visor de ONLYOFFICE Docs. Se usan las librerías oficiales de ONLYOFFICE Desktop Editors 10.0.0 para Mac, con las cabeceras de su repositorio en la misma compilación. Dibuja cada página entera como su visor (`ConvertToPixels`); las fuentes del sistema se cargan antes de abrir el documento.
 - **[Galgo](https://github.com/s-counago/galgo)**: motor propio en Rust, sin MuPDF ni PDFium y sin dependencias, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Descomprime cada flujo Deflate con todos los núcleos a la vez y dibuja por área cubierta, también con todos los núcleos.
+- **ASSCII** (de [@LarryWalters_](https://x.com/LarryWalters_)): lector de broma en C, sobre MuPDF 1.28.7, en `medir/adaptadores/asscii/`. MuPDF interpreta la página y un dispositivo propio la convierte en 80 × 40 caracteres ASCII con dos colores ANSI 256 cada uno; nunca la rasteriza. Para la arena, cada carácter se dibuja con su glifo de 8 × 8 y se amplía a 1000 px, así que todas sus pruebas salen N/A: es arte ASCII, no una imagen de la página.
 """
 
 TEXTO_HOJA = (
@@ -744,7 +752,8 @@ def md_bloques(texto):
         lineas = b.split('\n')
         if all(re.match(r'(- |\d+\. )', l) for l in lineas):
             tag = 'ol' if lineas[0][0].isdigit() else 'ul'
-            items = ''.join(f'<li>{md_html(re.sub(r"^(- |\d+\. )", "", l))}</li>' for l in lineas)
+            prefijo = re.compile(r'^(- |\d+\. )')
+            items = ''.join(f'<li>{md_html(prefijo.sub("", l))}</li>' for l in lineas)
             bloques.append(f'<{tag}>{items}</{tag}>')
         else:
             bloques.append(f'<p>{md_html(b)}</p>')
