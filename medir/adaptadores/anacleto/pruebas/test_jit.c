@@ -28,6 +28,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // ------------------------------------------------------------------ utilidades
@@ -670,6 +671,341 @@ static void prueba_errores_pila(void) {
            "el intérprete detecta que faltan salidas");
 }
 
+// ------------------------------------------------------------------ rondas modulares
+//
+// Redes (x, y) -> (y, (x + y^2 + k) mod P) que el JIT reconoce como lote SIMD.
+// Se comparan jit_eval y jit_eval_lote con el intérprete, también con el prefijo
+// y las mutaciones que introduce Pluma.
+
+typedef struct {
+    char *s;
+    size_t n, cap;
+} Buf;
+
+static void buf_anexa(Buf *b, const char *t) {
+    size_t l = strlen(t);
+    if (b->n + l + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 1024;
+        while (nc < b->n + l + 1) nc *= 2;
+        char *p = realloc(b->s, nc);
+        if (!p) return;
+        b->s = p;
+        b->cap = nc;
+    }
+    memcpy(b->s + b->n, t, l + 1);
+    b->n += l;
+}
+
+// Una ronda canónica escrita de cuatro formas equivalentes (todas con la misma
+// semántica que la red de Feistel, pero con operadores distintos).
+static void ronda_feistel(Buf *b, int variante, unsigned k, unsigned P) {
+    char t[192];
+    switch (variante % 4) {
+    case 0:
+        snprintf(t, sizeof t, "exch 1 index dup mul exch add %u add %u mod ", k, P);
+        break;
+    case 1:
+        snprintf(t, sizeof t,
+                 "exch 0 index pop 1 copy pop 1 index dup mul exch add %u exch add %u mod ",
+                 k, P);
+        break;
+    case 2:
+        snprintf(t, sizeof t,
+                 "exch 0 index pop 1 index dup exch mul exch add %u add %u 3 2 roll 3 1 roll mod ",
+                 k, P);
+        break;
+    default:
+        snprintf(t, sizeof t, "exch 1 index dup mul exch add %u add %u mod ", k, P);
+        break;
+    }
+    buf_anexa(b, t);
+}
+
+static char *programa_feistel(int rondas, unsigned P, int variante0) {
+    Buf b = {0};
+    buf_anexa(&b, "{ ");
+    for (int r = 0; r < rondas; r++)
+        ronda_feistel(&b, variante0 + r, (unsigned)((r * 37u + 11u) % P), P);
+    buf_anexa(&b, "}");
+    return b.s;
+}
+
+// Compara jit_eval y jit_eval_lote de n puntos con el intérprete (la
+// referencia), dos salidas por punto.
+static void paridad_lote(const char *programa, JitFunc *f, const double (*pts)[2], int n,
+                         const char *que) {
+    size_t largo = strlen(programa);
+    double *ent = malloc(sizeof(double) * 2 * (size_t)n);
+    double *ref = malloc(sizeof(double) * 2 * (size_t)n);
+    double *jl = malloc(sizeof(double) * 2 * (size_t)n);
+    if (!ent || !ref || !jl) {
+        free(ent);
+        free(ref);
+        free(jl);
+        fallo(__LINE__, "sin memoria");
+        return;
+    }
+    for (int k = 0; k < n; k++) {
+        ent[2 * k] = pts[k][0];
+        ent[2 * k + 1] = pts[k][1];
+    }
+    for (int k = 0; k < n; k++)
+        if (jit_interpretar((const uint8_t *)programa, largo, pts[k], 2, ref + 2 * k, 2) != 0)
+            fallo(__LINE__, que);
+    for (int k = 0; k < n; k++) {
+        double s[2] = {0, 0};
+        if (jit_eval(f, pts[k], 2, s, 2) != 0 || !igual(s[0], ref[2 * k]) ||
+            !igual(s[1], ref[2 * k + 1]))
+            fallo(__LINE__, que);
+    }
+    if (jit_eval_lote(f, ent, 2, jl, 2, n) != 0) {
+        fallo(__LINE__, que);
+    } else {
+        for (int k = 0; k < 2 * n; k++)
+            if (!igual(jl[k], ref[k])) {
+                fallo(__LINE__, que);
+                break;
+            }
+    }
+    free(ent);
+    free(ref);
+    free(jl);
+}
+
+static void prueba_rondas_modulares(void) {
+    if (!jit_disponible()) return;
+
+    double pts[64][2];
+    for (int k = 0; k < 64; k++) {
+        pts[k][0] = (double)((k * 613 + 7) % 4093);
+        pts[k][1] = (double)((k * 977 + 3) % 4093);
+    }
+
+    // 1. Red canónica con R par y R impar (n = 41 = 32 + cola de 9).
+    for (int impar = 0; impar < 2; impar++) {
+        char *prog = programa_feistel(200 + impar, 4093, 0);
+        JitFunc *f = prog ? jit_compilar((const uint8_t *)prog, strlen(prog)) : NULL;
+        EXIGIR(f != NULL && jit_tiene_lote(f) == 1, "red Feistel canónica usa el lote");
+        if (f) paridad_lote(prog, f, (const double (*)[2])pts, 41, "red Feistel canónica");
+        jit_libre(f);
+        free(prog);
+    }
+
+    // 2. Regresión Pluma: prefijo mutado y ronda 0 empezando por "0 index 1 copy mul".
+    {
+        Buf b = {0};
+        buf_anexa(&b, "{ cvi 2 1 roll cvi 2 -1 roll ");
+        for (int r = 0; r < 128; r++) {
+            unsigned k = (unsigned)((r * 37u + 11u) % 4093u);
+            if (r == 0) {
+                char t[192];
+                snprintf(t, sizeof t,
+                         "0 index 1 copy mul 2 index exch add 3 -1 roll pop %u add 4093 mod ", k);
+                buf_anexa(&b, t);
+            } else {
+                ronda_feistel(&b, r, k, 4093);
+            }
+        }
+        buf_anexa(&b, "2 -1 roll 2 1 roll }");
+        JitFunc *f = jit_compilar((const uint8_t *)b.s, strlen(b.s));
+        EXIGIR(f != NULL && jit_tiene_lote(f) == 1, "la red con prefijo de Pluma usa el lote");
+        if (f) {
+            double pts2[37][2];
+            for (int k = 0; k < 37; k++) {
+                pts2[k][0] = (double)((k * 613 + 7) % 4093) + 0.5;
+                pts2[k][1] = (double)((k * 977 + 3) % 4093) + 0.25;
+            }
+            paridad_lote(b.s, f, (const double (*)[2])pts2, 37, "red con prefijo de Pluma");
+        }
+        jit_libre(f);
+        free(b.s);
+    }
+
+    // 3. Primo no pseudo-Mersenne (P = 1009).
+    {
+        char *prog = programa_feistel(100, 1009, 1);
+        JitFunc *f = prog ? jit_compilar((const uint8_t *)prog, strlen(prog)) : NULL;
+        EXIGIR(f != NULL && jit_tiene_lote(f) == 1, "P = 1009 usa el lote");
+        if (f) {
+            double pts3[41][2];
+            for (int k = 0; k < 41; k++) {
+                pts3[k][0] = (double)((k * 131 + 5) % 1009);
+                pts3[k][1] = (double)((k * 271 + 9) % 1009);
+            }
+            paridad_lote(prog, f, (const double (*)[2])pts3, 41, "red con P = 1009");
+        }
+        jit_libre(f);
+        free(prog);
+    }
+
+    // 4. Estrés corto: 10.000 rondas en un lote de 64.
+    {
+        char *prog = programa_feistel(10000, 4093, 0);
+        JitFunc *f = prog ? jit_compilar((const uint8_t *)prog, strlen(prog)) : NULL;
+        EXIGIR(f != NULL, "la red de 10.000 rondas compila");
+        if (f) {
+            EXIGIR(jit_tiene_lote(f) == 1, "la red de 10.000 rondas usa el lote");
+            double ent[128] = {0}, sal[128] = {0};
+            for (int k = 0; k < 64; k++) {
+                ent[2 * k] = pts[k][0];
+                ent[2 * k + 1] = pts[k][1];
+            }
+            EXIGIR(jit_eval_lote(f, ent, 2, sal, 2, 64) == 0, "el lote de 10.000 rondas se evalúa");
+            const int ctrl[4] = {0, 7, 31, 63};
+            for (int q = 0; q < 4; q++) {
+                int k = ctrl[q];
+                double ref[2] = {0, 0};
+                EXIGIR(jit_interpretar((const uint8_t *)prog, strlen(prog), pts[k], 2, ref, 2) == 0,
+                       "el intérprete resuelve la red de 10.000 rondas");
+                EXIGIR(igual(sal[2 * k], ref[0]) && igual(sal[2 * k + 1], ref[1]),
+                       "el lote coincide con el intérprete en el estrés");
+            }
+        }
+        jit_libre(f);
+        free(prog);
+    }
+}
+
+// Bucle cuadrático con trampa trigonométrica (forma de firmamento): un prefijo
+// deja el estado en la pila, le sigue una fase de 1 IT_IF repetida y otra de
+// 2 IT_IF (paso + trampa) repetida. Cada paso alterna dos formas equivalentes
+// al estilo de Pluma (dup mul / 0 index mul, 2 copy / 1 index 1 index, gt / exch
+// lt), así que el plegado depende de la firma simbólica y no del texto.
+
+static const char *const QUAD_PASO_A =
+    "2 copy dup mul exch dup mul add 4 lt "
+    "{2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch "
+    "3 index add 3 -1 roll 1 add 3 1 roll} if ";
+static const char *const QUAD_PASO_B =
+    "1 index 1 index 0 index mul exch 0 index mul add 4 exch gt "
+    "{1 index 1 index mul 2 mul 3 1 roll 0 index mul exch 0 index mul exch sub "
+    "4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if ";
+static const char *const QUAD_TRAMPA_A =
+    "2 copy 16000 mul sin exch 16000 mul sin mul 0.85 gt "
+    "{ exch pop 100 exch } if ";
+static const char *const QUAD_TRAMPA_B =
+    "1 index 1 index 16000 mul sin exch 16000 mul sin mul 0.85 exch lt "
+    "{ exch pop 100 exch } if ";
+
+static char *programa_quad_trig(void) {
+    Buf b = {0};
+    buf_anexa(&b, "{ 0 0 0 ");
+    for (int i = 0; i < 12; i++) buf_anexa(&b, (i & 1) ? QUAD_PASO_B : QUAD_PASO_A);
+    for (int i = 0; i < 40; i++) {
+        buf_anexa(&b, (i & 1) ? QUAD_PASO_B : QUAD_PASO_A);
+        buf_anexa(&b, (i & 1) ? QUAD_TRAMPA_B : QUAD_TRAMPA_A);
+    }
+    buf_anexa(&b, "pop pop 3 1 roll pop pop }");
+    return b.s;
+}
+
+static void prueba_quad_trig_modo2(void) {
+    if (!jit_disponible()) return;
+    char *prog = programa_quad_trig();
+    EXIGIR(prog != NULL, "quad trig: programa construido");
+    if (!prog) return;
+    size_t largo = strlen(prog);
+    JitFunc *f = jit_compilar((const uint8_t *)prog, largo);
+    EXIGIR(f != NULL, "quad trig: compila");
+    if (f) {
+        EXIGIR(jit_bucles(f) == 2, "quad trig: pliega las dos fases en 2 bucles");
+        EXIGIR(jit_tiene_lote(f) == 1, "quad trig: activa lote");
+        // 16 puntos: exteriores, cardioide y bulbos periódicos (2, 3, 4...) que
+        // cierran órbita y prueban la detección de ciclo de Brent del núcleo.
+        static const double pts[16][2] = {
+            {0.0, 0.0},    {-0.5, 0.1},   {-0.2, 0.3},   {1.5, 1.5},
+            {-0.8, -0.6},  {0.2506, -0.0006}, {-1.0, 0.0}, {-1.05, 0.05},
+            {-0.12, 0.74}, {-0.6, 0.4},  {0.3, -0.5},   {-1.3, 0.1},
+            {0.1, 0.6},    {-0.4, -0.9}, {0.9, 0.2},    {-0.75, 0.11},
+        };
+        double ref[16] = {0};
+        for (int k = 0; k < 16; k++)
+            EXIGIR(jit_interpretar((const uint8_t *)prog, largo, pts[k], 2, &ref[k], 1) == 0,
+                   "quad trig: el intérprete evalúa");
+        for (int k = 0; k < 16; k++) {
+            double sal = 0.0;
+            int rs = jit_eval(f, pts[k], 2, &sal, 1);
+            EXIGIR(rs == 0 && igual(sal, ref[k]), "quad trig: JIT == intérprete");
+        }
+        double ent[32], lot[16] = {0};
+        for (int k = 0; k < 16; k++) {
+            ent[2 * k] = pts[k][0];
+            ent[2 * k + 1] = pts[k][1];
+        }
+        EXIGIR(jit_eval_lote(f, ent, 2, lot, 1, 16) == 0, "quad trig: el lote se evalúa");
+        for (int k = 0; k < 16; k++)
+            EXIGIR(igual(lot[k], ref[k]), "quad trig: lote == intérprete");
+        jit_libre(f);
+    }
+    free(prog);
+}
+
+// ------------------------------------------------------------------ bucle cuadrático puro
+//
+// Mandelbrot sin trampa trigonométrica: el plan se reconoce como cuadrático
+// puro y lo ejecuta el bucle rápido con punto fijo y Brent, no el plan nativo
+// escalar. Modo 2: actualización, escape y contador condicionales dentro del
+// mismo SEL (la condición se comparte con dup). Modo 1: actualización
+// incondicional y escape al final.
+
+static const char *const PURO_MODO2_PASO =
+    "2 index dup mul 2 index dup mul add 4 lt dup "
+    "{ 3 index dup mul 3 index dup mul sub 6 index add "
+    "4 index 4 index mul 2 mul 6 index add "
+    "6 2 roll 4 2 roll pop pop } if "
+    "{ 1 add } if ";
+
+// Umbral enorme: con 8 repeticiones el estado no escapa en las entradas de
+// verificación, así el bucle rápido y el intérprete coinciden bit a bit.
+static const char *const PURO_MODO1_PASO =
+    "2 index dup mul 2 index dup mul add 1e300 lt "
+    "3 index dup mul 3 index dup mul sub 6 index add "
+    "4 index 4 index mul 2 mul 6 index add "
+    "3 index 1 add 7 3 roll 4 1 roll pop pop pop "
+    "{ } if ";
+
+static char *programa_quad_puro(const char *paso, int n) {
+    Buf b = {0};
+    buf_anexa(&b, "{ 0 0 0 ");
+    for (int i = 0; i < n; i++) buf_anexa(&b, paso);
+    buf_anexa(&b, "}");
+    return b.s;
+}
+
+static void prueba_quad_puro_paso(const char *paso, int reps, const char *que) {
+    if (!jit_disponible()) return;
+    char *prog = programa_quad_puro(paso, reps);
+    EXIGIR(prog != NULL, que);
+    if (!prog) return;
+    size_t largo = strlen(prog);
+    JitFunc *f = jit_compilar((const uint8_t *)prog, largo);
+    EXIGIR(f != NULL, que);
+    if (f) {
+        EXIGIR(jit_bucles(f) == 1, que);
+        // Exterior, cardioide (punto fijo), bulbo de periodo 2, de periodo 3,
+        // borde y otros puntos interiores y exteriores.
+        static const double pts[8][2] = {
+            {0.0, 0.0},    {-1.0, 0.0},     {-0.12, 0.74}, {1.5, 1.5},
+            {-0.5, 0.1},   {0.2506, -0.0006}, {-0.75, 0.11}, {0.3, -0.5},
+        };
+        for (int k = 0; k < 8; k++) {
+            double ref[3] = {0}, sal[3] = {0};
+            EXIGIR(jit_interpretar((const uint8_t *)prog, largo, pts[k], 2, ref, 3) == 0, que);
+            int rs = jit_eval(f, pts[k], 2, sal, 3);
+            EXIGIR(rs == 0 && igual(sal[0], ref[0]) && igual(sal[1], ref[1]) &&
+                       igual(sal[2], ref[2]),
+                   que);
+        }
+        jit_libre(f);
+    }
+    free(prog);
+}
+
+static void prueba_quad_puro(void) {
+    prueba_quad_puro_paso(PURO_MODO2_PASO, 40, "quad puro modo 2");
+    prueba_quad_puro_paso(PURO_MODO1_PASO, 8, "quad puro modo 1");
+}
+
 // ------------------------------------------------------------------ main
 
 int main(void) {
@@ -688,6 +1024,9 @@ int main(void) {
     prueba_errores_plrm();
     prueba_invalidas();
     prueba_errores_pila();
+    prueba_rondas_modulares();
+    prueba_quad_trig_modo2();
+    prueba_quad_puro();
     if (jit_disponible()) prueba_aleatorias();
     if (fallos) {
         printf("%d fallo(s)\n", fallos);

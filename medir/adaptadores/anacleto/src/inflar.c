@@ -11,16 +11,29 @@
 // Todo es propio: tablas de Huffman canónicas con subtablas, copias LZ77,
 // adler32 y el reparto en hilos. Sin dependencias externas.
 
+// clock_gettime y pthread: en glibc con -std=c11 estricto hace falta pedirlo.
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "inflar.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // NEON en ARM (obligatorio en aarch64); fuera de ARM no se compila nada de esto.
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #define ANACLETO_NEON 1
+#endif
+
+// SSSE3 en x86-64 con GCC/Clang; solo se usa si la CPU lo anuncia.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define ANACLETO_X86 1
 #endif
 
 // ------------------------------------------------------------------ adler32
@@ -33,6 +46,55 @@
 static inline uint32_t suma_u32x4(uint32x4_t v) {
     return vgetq_lane_u32(v, 0) + vgetq_lane_u32(v, 1) + vgetq_lane_u32(v, 2) +
            vgetq_lane_u32(v, 3);
+}
+#endif
+
+#ifdef ANACLETO_X86
+// Actualiza Adler con 'm' bytes (múltiplo de 16) usando SSSE3. Da exactamente
+// el mismo resultado que el bucle escalar: las sumas son exactas y solo se
+// reducen módulo ADLER_BASE por lotes de <= 256 vueltas (4 KB), donde ninguna
+// acumulación de 32 bits se desborda.
+__attribute__((target("ssse3")))
+static uint32_t adler32_ssse3(uint32_t adler, const uint8_t *p, size_t m) {
+    uint32_t a = adler & 0xffffu;
+    uint32_t b = adler >> 16;
+    const __m128i vpesos = _mm_setr_epi8(16, 15, 14, 13, 12, 11, 10, 9,
+                                        8, 7, 6, 5, 4, 3, 2, 1);
+    const __m128i cero = _mm_setzero_si128();
+    const __m128i unos = _mm_set1_epi16(1);
+    size_t vueltas = m >> 4;
+    size_t k = 0;
+    while (k < vueltas) {
+        size_t lote = vueltas - k;
+        __m128i s1 = _mm_setzero_si128();  // dos sumas de bytes en 64 bits
+        __m128i s2 = _mm_setzero_si128();  // suma acumulada de s1, en 64 bits
+        __m128i w = _mm_setzero_si128();   // cuatro sumas ponderadas de 32 bits
+        size_t j;
+        if (lote > 256u) lote = 256u;
+        for (j = 0; j < lote; j++) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(p + 16 * j));
+            s2 = _mm_add_epi64(s2, s1);
+            w = _mm_add_epi32(w, _mm_madd_epi16(_mm_maddubs_epi16(v, vpesos), unos));
+            s1 = _mm_add_epi64(s1, _mm_sad_epu8(v, cero));
+        }
+        {
+            uint64_t s1_total = (uint64_t)_mm_cvtsi128_si64(s1) +
+                                (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(s1, 8));
+            uint64_t s2_total = (uint64_t)_mm_cvtsi128_si64(s2) +
+                                (uint64_t)_mm_cvtsi128_si64(_mm_srli_si128(s2, 8));
+            uint64_t w_total = (uint64_t)(uint32_t)_mm_cvtsi128_si32(w) +
+                               (uint64_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(w, 4)) +
+                               (uint64_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(w, 8)) +
+                               (uint64_t)(uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(w, 12));
+            uint64_t bb = (uint64_t)b + 16u * (uint64_t)lote * a + 16u * s2_total + w_total;
+            a += (uint32_t)s1_total;
+            b = (uint32_t)(bb % ADLER_BASE);
+            a %= ADLER_BASE;
+        }
+        p += lote * 16;
+        k += lote;
+    }
+    return (b << 16) | a;
 }
 #endif
 
@@ -74,6 +136,18 @@ static uint32_t adler32_bloque(uint32_t adler, const uint8_t *p, size_t n) {
                 a %= ADLER_BASE;
                 p += vueltas * 16;
                 m &= 15;
+            }
+        }
+#endif
+#ifdef ANACLETO_X86
+        if (__builtin_cpu_supports("ssse3")) {
+            size_t usados = m & ~(size_t)15;
+            if (usados) {
+                uint32_t r = adler32_ssse3(((uint32_t)b << 16) | a, p, usados);
+                a = r & 0xffffu;
+                b = r >> 16;
+                p += usados;
+                m -= usados;
             }
         }
 #endif
@@ -199,8 +273,8 @@ static void lector_en(Lector *l, const uint8_t *src, size_t n, uint64_t bitpos) 
 
 // ------------------------------------------------------------------ huffman
 
-#define HUFF_RAPIDO 10
-#define HUFF_ENTRADAS 16384u
+#define HUFF_RAPIDO 12
+#define HUFF_ENTRADAS 8192u
 
 typedef struct {
     uint16_t valor;  // símbolo, o índice de la subtabla
@@ -591,6 +665,10 @@ static inline uint8_t *emisor_reserva(Emisor *e, size_t n) {
     if (s->anillo) {
         if (n > s->anillo_cap || n > s->limite - e->pos) return NULL;
         if (n > (size_t)(e->fin - e->out)) {
+            size_t usado = (size_t)(e->out - (s->anillo + 32768));
+            if (s->consumir && usado)
+                s->consumir(s->consumir_ctx, s->anillo + 32768, usado,
+                            s->base + e->pos - usado);
             // conservar los últimos 32 KB delante del área de trabajo
             memmove(s->anillo, e->out - 32768, 32768);
             e->out = s->anillo + 32768;
@@ -614,6 +692,149 @@ static int bloque_datos(Decod *d, Lector *l) {
     emisor_inicia(&e, s);
     for (;;) {
         int sim;
+        // Camino rápido: varios símbolos sin comprobaciones ni memoria por
+        // cada uno. Solo entra con hueco de sobra en la salida y bytes de
+        // sobra en la entrada; ante cualquier caso dudoso (subtabla, bits de
+        // menos, límite) restaura el estado y lo deja al camino exacto.
+        if (!d->marcas && (size_t)(e.fin - e.out) >= 276 &&
+            (size_t)(l->fin - l->p) >= 8) {
+            const uint32_t mascara = (1u << HUFF_RAPIDO) - 1u;
+            uint64_t bits = l->bits;
+            int nbits = l->nbits;
+            const uint8_t *p = l->p;
+            const uint8_t *pfin = l->fin - 8;
+            uint8_t *out = e.out;
+            // Margen de 276: 258 de un match máximo + 16 de una escritura de
+            // 8 bytes desbordada + holgura.
+            uint8_t *ofin = e.fin - 276;
+            uint64_t pos = e.pos;
+            int fin = 0;
+            while (out <= ofin && p <= pfin && pos < s->limite) {
+                // Estado antes del símbolo: restaurarlo deshace la recarga y
+                // todo lo consumido en esta vuelta, y el camino exacto lo
+                // rehace igual (p nunca se pasó de l->fin al recargar).
+                uint64_t bits0 = bits;
+                int nbits0 = nbits;
+                const uint8_t *p0 = p;
+                EntradaHuff el, ed;
+                unsigned largo, dist;
+                int ex, dex;
+                if (nbits < 44) {
+                    // Tras esto nbits >= 56: caben de sobra los 12+5+12+13
+                    // bits (42) de un símbolo de longitud máximo.
+                    unsigned k = (unsigned)(64 - nbits) >> 3;
+                    bits |= cargar64_le(p) << nbits;
+                    p += k;
+                    nbits += (int)(k * 8);
+                }
+                el = d->lit.tabla[bits & mascara];
+                if (el.bits == 0 || el.extra != 0 || nbits < (int)el.bits) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                bits >>= el.bits;
+                nbits -= el.bits;
+                if (el.valor < 256) {
+                    int rep;
+                    *out++ = (uint8_t)el.valor;
+                    pos++;
+                    // Hasta 4 literales más sin recargar 'bits' ni comprobar
+                    // 'p': solo se gasta lo que ya hay en el lookahead.
+                    for (rep = 0; rep < 4 && out <= ofin && pos < s->limite && nbits >= HUFF_RAPIDO; rep++) {
+                        EntradaHuff ex_lit = d->lit.tabla[bits & mascara];
+                        if (ex_lit.bits == 0 || ex_lit.extra != 0 || ex_lit.valor >= 256) break;
+                        *out++ = (uint8_t)ex_lit.valor;
+                        pos++;
+                        bits >>= ex_lit.bits;
+                        nbits -= ex_lit.bits;
+                    }
+                    continue;
+                }
+                if (el.valor == 256) {
+                    fin = 1;
+                    break;
+                }
+                if (el.valor > 285) {
+                    r = -1;
+                    break;
+                }
+                largo = LARGO_BASE[el.valor - 257];
+                ex = LARGO_EXTRA[el.valor - 257];
+                if (nbits < ex) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                largo += (unsigned)(bits & ((((uint64_t)1) << ex) - 1u));
+                bits >>= ex;
+                nbits -= ex;
+                ed = d->dist.tabla[bits & mascara];
+                if (ed.bits == 0 || ed.extra != 0 || nbits < (int)ed.bits || ed.valor > 29) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                bits >>= ed.bits;
+                nbits -= ed.bits;
+                dist = DIST_BASE[ed.valor];
+                dex = DIST_EXTRA[ed.valor];
+                if (nbits < dex) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                dist += (unsigned)(bits & ((((uint64_t)1) << dex) - 1u));
+                bits >>= dex;
+                nbits -= dex;
+                // En el anillo, out - dist sigue dentro de la reserva: la
+                // ventana de 32 KB ocupa justo lo que hay delante del área de
+                // trabajo y dist <= 32768, así que nunca baja de anillo.
+                if ((uint64_t)dist > pos + (s->ventana ? 32768u : 0u) ||
+                    (!s->anillo && (uint64_t)dist > pos) || (uint64_t)largo > s->limite - pos) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                if (s->anillo && dist >= 8) {
+                    // Wild-copy de 8 en 8: dist >= 8 garantiza que la fuente
+                    // de cada bloque de 8 bytes queda antes del destino, así
+                    // que el solapamiento se expande bien. Solo en el anillo:
+                    // ahí el margen de ofin cubre el desbordamiento de la
+                    // última escritura. Sin anillo (fase 2) los tramos
+                    // comparten 'dst' y escribir de más pisaría el tramo
+                    // siguiente, así que se copia exacto.
+                    size_t off = 0;
+                    do {
+                        uint64_t w;
+                        memcpy(&w, out - dist + off, 8);
+                        memcpy(out + off, &w, 8);
+                        off += 8;
+                    } while (off < largo);
+                } else if (dist >= largo) {
+                    // Copia exacta sin escribir ni un byte más allá de
+                    // out + largo (obligatorio en fase 2).
+                    memcpy(out, out - dist, largo);
+                } else if (dist == 1) {
+                    memset(out, out[-1], largo);
+                } else {
+                    copiar_match(s, out, dist, largo, pos);
+                }
+                out += largo;
+                pos += largo;
+            }
+            l->bits = bits;
+            l->nbits = nbits;
+            l->p = p;
+            e.out = out;
+            e.pos = pos;
+            if (fin || r != 0) break;
+        }
         if (huff_simbolo(&d->lit, l, &sim)) { r = -1; break; }
         if (sim < 256) {
             uint8_t *p = emisor_reserva(&e, 1);
@@ -660,6 +881,334 @@ static int bloque_datos(Decod *d, Lector *l) {
     return r;
 }
 
+// -------------------------------------------------- anillo simbólico uint16_t
+
+// Salida del pase 1 interior en un anillo de uint16_t: la ventana inicial lleva
+// índices simbólicos (0x8000 | i) que después se resuelven en serie contra la
+// cola exacta del tramo anterior. Los bytes producidos van con el bit alto a 0,
+// así que un valor simbólico nunca se confunde con uno real.
+typedef struct {
+    uint16_t *anillo;  // [ventana 32768][trabajo]
+    size_t cap;
+    uint16_t *out;     // siguiente elemento libre del área de trabajo
+    uint16_t *fin;     // fin del hueco contiguo
+    uint64_t pos;      // elementos producidos en el tramo
+    uint64_t limite;
+} EmisorU16;
+
+static inline void emisor_u16_inicia(EmisorU16 *e, uint16_t *anillo, size_t cap, uint64_t limite) {
+    e->anillo = anillo;
+    e->cap = cap;
+    e->out = anillo + 32768;
+    e->fin = anillo + 32768 + cap;
+    e->pos = 0;
+    e->limite = limite;
+}
+
+static inline uint16_t *emisor_u16_reserva(EmisorU16 *e, size_t n) {
+    if (n > e->cap || n > e->limite - e->pos) return NULL;
+    if (n > (size_t)(e->fin - e->out)) {
+        // conservar los últimos 32 KB delante del área de trabajo
+        memmove(e->anillo, e->out - 32768, 32768u * sizeof *e->anillo);
+        e->out = e->anillo + 32768;
+    }
+    return e->out;
+}
+
+// Copia 'largo' elementos uint16_t tomados de 'dist' posiciones atrás.
+static void copiar_match_u16(uint16_t *d, unsigned dist, unsigned largo) {
+    unsigned i;
+    if (dist == 1) {
+        uint16_t v = d[-1];
+        for (i = 0; i < largo; i++) d[i] = v;
+        return;
+    }
+    if (dist >= 4) {
+        // bloques de 4 uint16 (8 bytes): la fuente de cada bloque queda antes
+        // del destino, así que el solapamiento se expande bien.
+        unsigned off = 0;
+        while (off + 4 <= largo) {
+            uint64_t w;
+            memcpy(&w, d - dist + off, sizeof w);
+            memcpy(d + off, &w, sizeof w);
+            off += 4;
+        }
+        for (; off < largo; off++) d[off] = d[(ptrdiff_t)off - (ptrdiff_t)dist];
+        return;
+    }
+    // dist 2 y 3: el índice fuente puede ser negativo (ventana anterior), así
+    // que la resta va en con signo para no desbordar.
+    for (i = 0; i < largo; i++) d[i] = d[(ptrdiff_t)i - (ptrdiff_t)dist];
+}
+
+static int emitir_u16(Lector *l, EmisorU16 *e, size_t n) {
+    while (n) {
+        size_t m = n;
+        size_t hecho = 0;
+        uint16_t *d;
+        if (m > ((size_t)1 << 16)) m = (size_t)1 << 16;
+        d = emisor_u16_reserva(e, m);
+        if (!d) return -1;
+        while (hecho < m && l->nbits >= 8) {
+            d[hecho++] = (uint16_t)(uint8_t)l->bits;
+            l->bits >>= 8;
+            l->nbits -= 8;
+        }
+        if (hecho < m) {
+            size_t disp = (size_t)(l->fin - l->p);
+            size_t k = m - hecho;
+            size_t j;
+            if (k > disp) k = disp;
+            if (k) {
+                for (j = 0; j < k; j++) d[hecho + j] = (uint16_t)l->p[j];
+                l->p += k;
+                hecho += k;
+                l->bits &= (((uint64_t)1) << l->nbits) - 1;
+            }
+        }
+        if (hecho < m) return -1;
+        e->out += m;
+        e->pos += m;
+        n -= m;
+    }
+    return 0;
+}
+
+static int bloque_almacenado_u16(Lector *l, EmisorU16 *e) {
+    int resto = l->nbits & 7;
+    int len, nlen;
+    l->bits >>= resto;
+    l->nbits -= resto;
+    len = leer_bits(l, 16);
+    nlen = leer_bits(l, 16);
+    if (len < 0 || nlen < 0) return -1;
+    if (((len ^ 0xffff) & 0xffff) != nlen) return -1;
+    return emitir_u16(l, e, (size_t)len);
+}
+
+static int bloque_datos_u16(Decod *d, Lector *l, EmisorU16 *e) {
+    int r = 0;
+    for (;;) {
+        int sim;
+        // Mismo bucle rápido con lookahead que bloque_datos(), pero emitiendo
+        // uint16_t. Ante cualquier caso dudoso restaura el estado y deja el
+        // símbolo al camino exacto.
+        if ((size_t)(e->fin - e->out) >= 276 && (size_t)(l->fin - l->p) >= 8) {
+            const uint32_t mascara = (1u << HUFF_RAPIDO) - 1u;
+            uint64_t bits = l->bits;
+            int nbits = l->nbits;
+            const uint8_t *p = l->p;
+            const uint8_t *pfin = l->fin - 8;
+            uint16_t *out = e->out;
+            uint16_t *ofin = e->fin - 276;
+            uint64_t pos = e->pos;
+            int fin = 0;
+            while (out <= ofin && p <= pfin && pos < e->limite) {
+                uint64_t bits0 = bits;
+                int nbits0 = nbits;
+                const uint8_t *p0 = p;
+                EntradaHuff el, ed;
+                unsigned largo, dist;
+                int ex, dex;
+                if (nbits < 44) {
+                    unsigned k = (unsigned)(64 - nbits) >> 3;
+                    bits |= cargar64_le(p) << nbits;
+                    p += k;
+                    nbits += (int)(k * 8);
+                }
+                el = d->lit.tabla[bits & mascara];
+                if (el.bits == 0 || el.extra != 0 || nbits < (int)el.bits) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                bits >>= el.bits;
+                nbits -= el.bits;
+                if (el.valor < 256) {
+                    int rep;
+                    *out++ = (uint16_t)el.valor;
+                    pos++;
+                    // Hasta 4 literales más solo con el lookahead ya cargado.
+                    for (rep = 0; rep < 4 && out <= ofin && pos < e->limite && nbits >= HUFF_RAPIDO; rep++) {
+                        EntradaHuff ex_lit = d->lit.tabla[bits & mascara];
+                        if (ex_lit.bits == 0 || ex_lit.extra != 0 || ex_lit.valor >= 256) break;
+                        *out++ = (uint16_t)ex_lit.valor;
+                        pos++;
+                        bits >>= ex_lit.bits;
+                        nbits -= ex_lit.bits;
+                    }
+                    continue;
+                }
+                if (el.valor == 256) {
+                    fin = 1;
+                    break;
+                }
+                if (el.valor > 285) {
+                    r = -1;
+                    break;
+                }
+                largo = LARGO_BASE[el.valor - 257];
+                ex = LARGO_EXTRA[el.valor - 257];
+                if (nbits < ex) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                largo += (unsigned)(bits & ((((uint64_t)1) << ex) - 1u));
+                bits >>= ex;
+                nbits -= ex;
+                ed = d->dist.tabla[bits & mascara];
+                if (ed.bits == 0 || ed.extra != 0 || nbits < (int)ed.bits || ed.valor > 29) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                bits >>= ed.bits;
+                nbits -= ed.bits;
+                dist = DIST_BASE[ed.valor];
+                dex = DIST_EXTRA[ed.valor];
+                if (nbits < dex) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                dist += (unsigned)(bits & ((((uint64_t)1) << dex) - 1u));
+                bits >>= dex;
+                nbits -= dex;
+                // La ventana simbólica ocupa siempre 32768 elementos delante.
+                if ((uint64_t)dist > pos + 32768u || (uint64_t)largo > e->limite - pos) {
+                    bits = bits0;
+                    nbits = nbits0;
+                    p = p0;
+                    break;
+                }
+                if (dist >= 4) {
+                    // Wild-copy de 4 uint16 (8 bytes): dist >= 4 garantiza que
+                    // la fuente de cada bloque queda antes del destino.
+                    size_t off = 0;
+                    do {
+                        uint64_t w;
+                        memcpy(&w, out - dist + off, 8);
+                        memcpy(out + off, &w, 8);
+                        off += 4;
+                    } while (off < largo);
+                } else if (dist == 1) {
+                    uint16_t v = out[-1];
+                    unsigned j;
+                    for (j = 0; j < largo; j++) out[j] = v;
+                } else {
+                    copiar_match_u16(out, dist, largo);
+                }
+                out += largo;
+                pos += largo;
+            }
+            l->bits = bits;
+            l->nbits = nbits;
+            l->p = p;
+            e->out = out;
+            e->pos = pos;
+            if (fin || r != 0) break;
+        }
+        if (huff_simbolo(&d->lit, l, &sim)) {
+            r = -1;
+            break;
+        }
+        if (sim < 256) {
+            uint16_t *p = emisor_u16_reserva(e, 1);
+            if (!p) {
+                r = -1;
+                break;
+            }
+            *p = (uint16_t)sim;
+            e->out++;
+            e->pos++;
+        } else if (sim == 256) {
+            break;
+        } else {
+            unsigned largo, dist;
+            int ex, ds, v;
+            uint16_t *p;
+            if (sim > 285) {
+                r = -1;
+                break;
+            }
+            largo = LARGO_BASE[sim - 257];
+            ex = LARGO_EXTRA[sim - 257];
+            if (ex) {
+                v = leer_bits(l, ex);
+                if (v < 0) {
+                    r = -1;
+                    break;
+                }
+                largo += (unsigned)v;
+            }
+            if (huff_simbolo(&d->dist, l, &ds)) {
+                r = -1;
+                break;
+            }
+            if (ds > 29) {
+                r = -1;
+                break;
+            }
+            dist = DIST_BASE[ds];
+            ex = DIST_EXTRA[ds];
+            if (ex) {
+                v = leer_bits(l, ex);
+                if (v < 0) {
+                    r = -1;
+                    break;
+                }
+                dist += (unsigned)v;
+            }
+            // La ventana simbólica ocupa siempre 32768 elementos delante.
+            if ((uint64_t)dist > e->pos + 32768u) {
+                r = -1;
+                break;
+            }
+            p = emisor_u16_reserva(e, largo);
+            if (!p) {
+                r = -1;
+                break;
+            }
+            copiar_match_u16(p, dist, largo);
+            e->out += largo;
+            e->pos += largo;
+        }
+    }
+    return r;
+}
+
+static int decodificar_u16(Decod *d, Lector *l, EmisorU16 *e, uint64_t fin_bits, int hasta_final,
+                           int *final_visto) {
+    for (;;) {
+        uint64_t bp = lector_bitpos(l);
+        int bfinal, btype;
+        if (fin_bits && bp >= fin_bits) return bp == fin_bits ? 0 : -1;
+        bfinal = leer_bits(l, 1);
+        btype = leer_bits(l, 2);
+        if (bfinal < 0 || btype < 0) return -1;
+        if (btype == 0) {
+            if (bloque_almacenado_u16(l, e)) return -1;
+        } else if (btype == 1) {
+            huff_fijos(d);
+            if (bloque_datos_u16(d, l, e)) return -1;
+        } else if (btype == 2) {
+            if (bloque_dinamico(d, l)) return -1;
+            if (bloque_datos_u16(d, l, e)) return -1;
+        } else {
+            return -1;
+        }
+        if (bfinal) {
+            if (final_visto) *final_visto = 1;
+            if (hasta_final) return 0;
+        }
+    }
+}
+
 // Decodifica bloques desde la posición actual.
 // 'fin_bits' != 0: parar al empezar un bloque justo en ese bit.
 // 'hasta_final': parar tras el bloque con BFINAL.
@@ -696,7 +1245,18 @@ static ptrdiff_t serie(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, u
     Lector l;
     Decod d;
     int final = 0;
-    memset(&d, 0, sizeof d);
+    // Solo hace falta la cabecera: las tablas se construyen por completo en
+    // huff_construir() (que limpia su raíz) y huff_fijos() se llama cuando
+    // !d.fijos.
+    memset(&d.s, 0, sizeof d.s);
+    d.lit = (Huff){0};
+    d.dist = (Huff){0};
+    d.cl = (Huff){0};
+    d.fijos = 0;
+    d.marcas = NULL;
+    d.nmarcas = 0;
+    d.capmarcas = 0;
+    d.marcas_llenas = 0;
     d.s.dst = dst;
     d.s.limite = cap;
     lector_init(&l, src, n);
@@ -724,7 +1284,9 @@ ptrdiff_t inflar(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int cru
     size_t m = n;
     uint64_t fin_bits = 0;
     ptrdiff_t r;
-    if (!crudo && cabecera_zlib(&p, &m)) return -1;
+    if (!crudo && cabecera_zlib(&p, &m)) {
+        return -1;
+    }
     r = serie(p, m, dst, cap, &fin_bits);
     if (r < 0) return -1;
     if (!crudo) {
@@ -745,7 +1307,6 @@ ptrdiff_t inflar(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int cru
 #define MARGEN_BITS (((uint64_t)1) << 19)       // 64 KB alrededor del objetivo
 #define SEPARACION_MIN (((uint64_t)8) * 4096)   // 4 KB entre fronteras
 #define MAX_TRAMOS 64
-#define MAX_MARCAS 32768
 
 typedef struct {
     const uint8_t *src;
@@ -762,6 +1323,7 @@ typedef struct {
     uint64_t largo1;
     uint64_t base;
     uint8_t cola[32768];
+    uint16_t *cola16;  // pase 1 interior: cola simbólica pendiente de resolver
     const uint8_t *ventana;
     Marcador *marcas;
     size_t nmarcas;
@@ -772,13 +1334,55 @@ typedef struct {
     void *consumir_ctx;
 } Tramo;
 
+// Pase 1 interior: decodifica en un anillo uint16_t con la ventana simbólica y
+// deja los últimos 32 KB en t->cola16 para resolverlos en serie después.
+static int decodificar_tramo_u16(Tramo *t) {
+    Decod *d = calloc(1, sizeof *d);
+    uint16_t *anillo16 = NULL;
+    EmisorU16 e;
+    Lector l;
+    int final = 0;
+    int r;
+    size_t i;
+    if (!d) return -1;
+    anillo16 = malloc((32768u + ANILLO_CAP) * sizeof *anillo16);
+    if (!anillo16) {
+        free(d);
+        return -1;
+    }
+    for (i = 0; i < 32768u; i++) anillo16[i] = (uint16_t)(0x8000u | i);
+    lector_en(&l, t->src, t->n, t->inicio_bits);
+    emisor_u16_inicia(&e, anillo16, ANILLO_CAP, t->cap);
+    r = decodificar_u16(d, &l, &e, t->fin_bits, t->ultimo, &final);
+    if (r == 0 && t->ultimo && !final) r = -1;
+    if (r == 0) {
+        t->largo = e.pos;
+        if (t->largo >= 32768) {
+            t->cola16 = malloc(32768u * sizeof *t->cola16);
+            if (!t->cola16) {
+                r = -1;
+            } else {
+                memcpy(t->cola16, e.out - 32768, 32768u * sizeof *t->cola16);
+            }
+        }
+    }
+    free(anillo16);
+    free(d);
+    return r;
+}
+
 // Decodifica un tramo completo; 0 si va bien.
 static int decodificar_tramo(Tramo *t) {
-    Decod *d = calloc(1, sizeof *d);
+    Decod *d;
     uint8_t *anillo = NULL;
     Lector l;
     int final = 0;
     int r;
+    // Los tramos interiores del pase 1 resuelven la ventana simbólicamente.
+    // El primero (inicio_bits == 0) y el último (nadie lee su cola) siguen en
+    // el anillo uint8_t rápido.
+    if (t->fase == 1 && t->inicio_bits != 0 && !t->ultimo) return decodificar_tramo_u16(t);
+    d = calloc(1, sizeof *d);
     if (!d) return -1;
     lector_en(&l, t->src, t->n, t->inicio_bits);
     d->s.limite = t->cap;
@@ -803,8 +1407,6 @@ static int decodificar_tramo(Tramo *t) {
         d->s.base = t->base;
         d->s.previa = t->ventana;
         d->s.ventana = t->base ? 1 : 0;
-        d->marcas = t->marcas;
-        d->capmarcas = t->marcas ? MAX_MARCAS : 0;
     }
     r = decodificar(d, &l, t->fin_bits, t->ultimo, &final);
     if (r == 0 && t->ultimo && !final) r = -1;
@@ -814,28 +1416,31 @@ static int decodificar_tramo(Tramo *t) {
             d->s.consumir(d->s.consumir_ctx, anillo + 32768, d->s.anillo_usado,
                           d->s.base + d->s.pos - d->s.anillo_usado);
         }
-        if (t->fase == 1 || t->fase == 3) {
+        // La cola solo se escribe en el pase 1: en el pase 2 queda de solo
+        // lectura (cero carreras TSan).
+        if (t->fase == 1) {
             if (t->largo >= 32768) {
                 memcpy(t->cola, anillo + d->s.anillo_usado, 32768);
             } else if (!t->ultimo) {
                 r = -1;  // sin material para la ventana del tramo siguiente
             }
-            if (r == 0 && t->ultimo) {
-                uint64_t fb = lector_bitpos(&l);
-                size_t by = (size_t)((fb + 7) / 8);
-                if (t->crudo) {
-                    if (by != t->n) r = -1;
-                } else if (by + 4 > t->n) {
-                    r = -1;
-                } else {
-                    t->adler_esperado = ((uint32_t)t->src[by] << 24) | ((uint32_t)t->src[by + 1] << 16) |
-                                        ((uint32_t)t->src[by + 2] << 8) | t->src[by + 3];
-                }
+        }
+        // El adler esperado lo escribe solo el tramo último. En el pase 2 ya lo
+        // dejó exacto el pase 1, pero el respaldo secuencial directo (fase 3,
+        // un solo tramo) también lo necesita.
+        if (r == 0 && (t->fase == 1 || t->fase == 3) && t->ultimo) {
+            uint64_t fb = lector_bitpos(&l);
+            size_t by = (size_t)((fb + 7) / 8);
+            if (t->crudo) {
+                if (by != t->n) r = -1;
+            } else if (by + 4 > t->n) {
+                r = -1;
+            } else {
+                t->adler_esperado = ((uint32_t)t->src[by] << 24) | ((uint32_t)t->src[by + 1] << 16) |
+                                    ((uint32_t)t->src[by + 2] << 8) | t->src[by + 3];
             }
-        } else {
+        } else if (t->fase == 2) {
             t->adler = adler32_bloque(1, t->dst + t->base, (size_t)t->largo);
-            t->nmarcas = d->nmarcas;
-            t->marcas_llenas = d->marcas_llenas;
         }
     }
     free(anillo);
@@ -860,27 +1465,118 @@ static int lanzar_y_esperar(Tramo *tramos, pthread_t *ids, size_t nt) {
     return lanzados == nt ? 0 : -1;
 }
 
-// Redecodifica un tramo en serie con la ventana verdadera, sin marcadores.
-static int redecodificar_tramo(Tramo *t) {
-    Marcador *m = t->marcas;
-    int r;
-    t->marcas = NULL;
-    r = decodificar_tramo(t);
-    t->marcas = m;
-    return r;
+// Filtro barato de una cabecera de bloque dinámico: tamaños en rango y tabla
+// de longitudes del alfabeto de códigos completa (Kraft exacto).
+static int cabecera_dinamica_valida(Lector lc) {
+    int hlit = leer_bits(&lc, 5), hdist = leer_bits(&lc, 5), hclen = leer_bits(&lc, 4);
+    long resto = 1;
+    int i;
+    if (hlit < 0 || hdist < 0 || hclen < 0) return 0;
+    if (hlit + 257 > 286 || hdist + 1 > 30) return 0;
+    hclen += 4;
+    {
+        int cuenta[16] = {0};
+        for (i = 0; i < hclen; i++) {
+            int x = leer_bits(&lc, 3);
+            if (x < 0) return 0;
+            cuenta[x]++;
+        }
+        for (i = 1; i <= 7; i++) {
+            resto <<= 1;
+            resto -= cuenta[i];
+            if (resto < 0) return 0;
+        }
+    }
+    return resto == 0;
+}
+
+// Valida a profundidad 1 que en 'bitpos' empiece un bloque DEFLATE: cabecera
+// coherente y, si es dinámico, tablas completas. Sirve para confirmar que un
+// EOB es de verdad el final de un bloque y no un falso positivo.
+static int validar_bloque_siguiente(const uint8_t *src, size_t n, uint64_t bitpos,
+                                    Decod *rascunho) {
+    uint64_t tope = (uint64_t)n * 8;
+    Lector l;
+    int bfinal, tipo;
+    if (bitpos >= tope) return 0;
+    lector_en(&l, src, n, bitpos);
+    bfinal = leer_bits(&l, 1);
+    tipo = leer_bits(&l, 2);
+    if (bfinal < 0 || tipo < 0) return 0;
+    if (tipo == 0) {
+        int resto = l.nbits & 7;
+        int len, nlen;
+        uint64_t fin2;
+        l.bits >>= resto;
+        l.nbits -= resto;
+        len = leer_bits(&l, 16);
+        nlen = leer_bits(&l, 16);
+        if (len < 0 || nlen < 0 || ((len ^ 0xffff) & 0xffff) != nlen) return 0;
+        fin2 = lector_bitpos(&l) + (uint64_t)len * 8;
+        return fin2 <= tope;
+    }
+    if (tipo == 1) return 1;  // tras el EOB limpio de un dinámico válido
+    if (tipo == 2) {
+        Lector lc = l;
+        if (!cabecera_dinamica_valida(lc)) return 0;
+        return bloque_dinamico(rascunho, &l) == 0;
+    }
+    return 0;
+}
+
+// Filtro rápido de un bloque fijo: con las tablas fijas ya construidas en
+// 'rascunho', decodifica hasta 64 símbolos sobre una copia del lector sin tocar
+// la salida (solo lleva la posición). Un bloque fijo legítimo corto acaba en
+// EOB y se acepta al momento; unos bits aleatorios fallan en pocos símbolos,
+// así que se evita decodificar 128 KB de basura por cada candidato falso.
+static int validar_fijo_prefijo(Decod *rascunho, Lector l) {
+    uint64_t pos = 0;
+    int k;
+    for (k = 0; k < 64; k++) {
+        int sim, ds;
+        unsigned largo, dist;
+        int ex;
+        if (huff_simbolo(&rascunho->lit, &l, &sim)) return 0;
+        if (sim < 256) {
+            pos++;
+            continue;
+        }
+        if (sim == 256) return 1;
+        if (sim > 285) return 0;
+        largo = LARGO_BASE[sim - 257];
+        ex = LARGO_EXTRA[sim - 257];
+        if (ex) {
+            int v = leer_bits(&l, ex);
+            if (v < 0) return 0;
+            largo += (unsigned)v;
+        }
+        if (huff_simbolo(&rascunho->dist, &l, &ds)) return 0;
+        if (ds > 29) return 0;
+        dist = DIST_BASE[ds];
+        ex = DIST_EXTRA[ds];
+        if (ex) {
+            int v = leer_bits(&l, ex);
+            if (v < 0) return 0;
+            dist += (unsigned)v;
+        }
+        if ((uint64_t)dist > pos + 32768u) return 0;
+        pos += largo;
+    }
+    return 1;
 }
 
 // Comprueba si en el bit 'bitpos' empieza un bloque. Los almacenados y los
 // dinámicos se validan por su cabecera; los fijos, solo con 'profundo'
 // (decodificando el bloque entero). Tras un almacenado se comprueba también
 // el bloque siguiente.
-static int validar_en(const uint8_t *src, size_t n, uint64_t bitpos, int profundo, Decod *rascunho) {
+static int validar_en(const uint8_t *src, size_t n, uint64_t bitpos, int profundo, Decod *rascunho,
+                      uint8_t *anillo_val) {
     int vueltas = 0;
     for (;;) {
         size_t by = (size_t)(bitpos >> 3);
         int r = (int)(bitpos & 7);
         uint32_t v;
-        int tipo;
+        int tipo, bfinal;
         Lector l;
         if (by + 4 > n) return 0;
         v = (uint32_t)src[by] | ((uint32_t)src[by + 1] << 8) |
@@ -889,7 +1585,8 @@ static int validar_en(const uint8_t *src, size_t n, uint64_t bitpos, int profund
         if (tipo == 3) return 0;
         if (tipo == 1 && !profundo) return 0;
         lector_en(&l, src, n, bitpos);
-        if (leer_bits(&l, 1) < 0 || leer_bits(&l, 2) < 0) return 0;
+        bfinal = leer_bits(&l, 1);
+        if (bfinal < 0 || leer_bits(&l, 2) < 0) return 0;
         if (tipo == 0) {
             int resto = l.nbits & 7;
             int len, nlen;
@@ -906,50 +1603,59 @@ static int validar_en(const uint8_t *src, size_t n, uint64_t bitpos, int profund
             continue;
         }
         if (tipo == 2) {
-            // Filtro barato: tamaños en rango y tabla de longitudes completa.
             Lector lc = l;
-            int hlit = leer_bits(&lc, 5), hdist = leer_bits(&lc, 5), hclen = leer_bits(&lc, 4);
-            long resto = 1;
-            int i;
-            if (hlit < 0 || hdist < 0 || hclen < 0) return 0;
-            if (hlit + 257 > 286 || hdist + 1 > 30) return 0;
-            hclen += 4;
-            {
-                int cuenta[16] = {0};
-                for (i = 0; i < hclen; i++) {
-                    int x = leer_bits(&lc, 3);
-                    if (x < 0) return 0;
-                    cuenta[x]++;
-                }
-                for (i = 1; i <= 7; i++) {
-                    resto <<= 1;
-                    resto -= cuenta[i];
-                    if (resto < 0) return 0;
-                }
-            }
-            if (resto != 0) return 0;
+            if (!cabecera_dinamica_valida(lc)) return 0;
             if (bloque_dinamico(rascunho, &l)) return 0;
+            if (!profundo) {
+                // Decodifica el bloque dinámico entero hasta su EOB: así un
+                // EOB falso dentro del payload no se toma por frontera. El
+                // anillo es reutilizable (no 96 KB de pila por hilo).
+                int br;
+                uint64_t fin;
+                rascunho->s.anillo = anillo_val;
+                rascunho->s.anillo_cap = 65536;
+                rascunho->s.anillo_usado = 0;
+                rascunho->s.pos = 0;
+                rascunho->s.limite = ((uint64_t)512) << 10;
+                rascunho->s.ventana = 1;
+                br = bloque_datos(rascunho, &l);
+                fin = lector_bitpos(&l);
+                rascunho->s.anillo = NULL;
+                // Tras un wrap la ventana [0..32767] ya no son ceros: se
+                // vuelve a limpiar (si pos == anillo_usado, no hubo wrap).
+                if (rascunho->s.pos > rascunho->s.anillo_usado) memset(anillo_val, 0, 32768u);
+                if (br != 0) return 0;  // no llegó al EOB sin error de símbolo
+                if (bfinal) {
+                    // Fin del stream DEFLATE: solo queda padding y el adler32.
+                    uint64_t tope = (uint64_t)n * 8;
+                    if (fin > tope || tope - fin > 40) return 0;
+                    return 1;
+                }
+                return validar_bloque_siguiente(src, n, fin, rascunho);
+            }
         } else {
             huff_fijos(rascunho);
+            // Antes de decodificar 128 KB, descarta con 64 símbolos los
+            // candidatos falsos (fijo con bits aleatorios).
+            if (profundo && !validar_fijo_prefijo(rascunho, l)) return 0;
         }
         if (!profundo) return 1;
         {
-            uint8_t anillo[32768 + 65536];
             uint64_t fin;
             int ok;
-            memset(anillo, 0, 32768);
-            rascunho->s.anillo = anillo;
+            rascunho->s.anillo = anillo_val;
             rascunho->s.anillo_cap = 65536;
             rascunho->s.anillo_usado = 0;
             rascunho->s.pos = 0;
-            rascunho->s.limite = ((uint64_t)1) << 20;
+            rascunho->s.limite = 131072u;  // 128 KB bastan para validar una cabecera
             rascunho->s.ventana = 1;
             ok = bloque_datos(rascunho, &l) == 0;
             rascunho->s.anillo = NULL;
+            if (rascunho->s.pos > rascunho->s.anillo_usado) memset(anillo_val, 0, 32768u);
             if (!ok) return 0;
             fin = lector_bitpos(&l);
             if (fin == (uint64_t)n * 8) return 1;
-            return validar_en(src, n, fin, 0, rascunho);
+            return validar_en(src, n, fin, 0, rascunho, anillo_val);
         }
     }
 }
@@ -957,33 +1663,147 @@ static int validar_en(const uint8_t *src, size_t n, uint64_t bitpos, int profund
 // Busca una frontera de bloque en bits cerca de 'objetivo', sin bajar de
 // 'minimo'. Prefiere almacenados y dinámicos; los fijos, solo si no hay otros.
 static int buscar_frontera(const uint8_t *src, size_t n, uint64_t minimo, uint64_t objetivo,
-                           uint64_t *hallada, Decod *rascunho) {
+                           uint64_t *hallada, Decod *rascunho, uint8_t *anillo_val) {
     uint64_t tope = (uint64_t)n * 8;
     uint64_t fin, b;
     if (objetivo > tope) objetivo = tope;
     fin = objetivo + MARGEN_BITS;
     if (fin > tope) fin = tope;
     for (b = objetivo; b < fin; b++)
-        if (validar_en(src, n, b, 0, rascunho)) {
+        if (validar_en(src, n, b, 0, rascunho, anillo_val)) {
             *hallada = b;
             return 1;
         }
     for (b = objetivo; b-- > minimo;)
-        if (validar_en(src, n, b, 0, rascunho)) {
+        if (validar_en(src, n, b, 0, rascunho, anillo_val)) {
             *hallada = b;
             return 1;
         }
-    for (b = objetivo; b < fin; b++)
-        if (validar_en(src, n, b, 1, rascunho)) {
-            *hallada = b;
-            return 1;
+    {
+        int intentos_fijo = 0;
+        for (b = objetivo; b < fin; b++) {
+            size_t by = (size_t)(b >> 3);
+            if (by + 4 <= n) {
+                int r = (int)(b & 7);
+                uint32_t v = (uint32_t)src[by] | ((uint32_t)src[by + 1] << 8) |
+                             ((uint32_t)src[by + 2] << 16) | ((uint32_t)src[by + 3] << 24);
+                int tipo = (int)((v >> (r + 1)) & 3u);
+                if (tipo == 3) continue;
+                if (tipo == 1 && ++intentos_fijo > 64) break;
+            }
+            if (validar_en(src, n, b, 1, rascunho, anillo_val)) {
+                *hallada = b;
+                return 1;
+            }
         }
-    for (b = objetivo; b-- > minimo;)
-        if (validar_en(src, n, b, 1, rascunho)) {
-            *hallada = b;
-            return 1;
+        if (intentos_fijo > 64) return 0;
+        for (b = objetivo; b-- > minimo;) {
+            size_t by = (size_t)(b >> 3);
+            if (by + 4 <= n) {
+                int r = (int)(b & 7);
+                uint32_t v = (uint32_t)src[by] | ((uint32_t)src[by + 1] << 8) |
+                             ((uint32_t)src[by + 2] << 16) | ((uint32_t)src[by + 3] << 24);
+                int tipo = (int)((v >> (r + 1)) & 3u);
+                if (tipo == 3) continue;
+                if (tipo == 1 && ++intentos_fijo > 64) break;
+            }
+            if (validar_en(src, n, b, 1, rascunho, anillo_val)) {
+                *hallada = b;
+                return 1;
+            }
         }
+    }
     return 0;
+}
+
+// Un punto de corte a buscar en su hilo.
+typedef struct {
+    const uint8_t *src;
+    size_t n;
+    uint64_t minimo;
+    uint64_t objetivo;
+    uint64_t hallada;
+    int ok;
+} Busqueda;
+
+// Cada hilo lleva su propio Decod: no comparte estado con los demás.
+static void *trabajo_busqueda(void *arg) {
+    Busqueda *b = arg;
+    Decod *rascunho = calloc(1, sizeof *rascunho);
+    uint8_t *anillo_val = malloc(32768u + 65536u);
+    if (!rascunho || !anillo_val) {
+        free(rascunho);
+        free(anillo_val);
+        b->ok = 0;
+        return NULL;
+    }
+    memset(anillo_val, 0, 32768u);
+    b->ok = buscar_frontera(b->src, b->n, b->minimo, b->objetivo, &b->hallada, rascunho, anillo_val);
+    free(anillo_val);
+    free(rascunho);
+    return NULL;
+}
+
+// Calcula las fronteras de corte con un hilo por punto de corte y las filtra
+// en orden: cada una debe separarse de la aceptada anterior. Devuelve el
+// número de tramos resultante (>= 1) o 0 si conviene hacerlo en serie.
+static size_t fronteras_en_paralelo(const uint8_t *src, size_t n, size_t nt, size_t hilos,
+                                    uint64_t *fronteras) {
+    pthread_t *ids;
+    Busqueda *bq;
+    size_t k, lanzados = 0, ac;
+    uint64_t prev;
+    int fallo = 0;
+    if (nt < 3 || hilos < 2) return 0;
+    ids = calloc(nt, sizeof *ids);
+    bq = calloc(nt, sizeof *bq);
+    if (!ids || !bq) {
+        free(ids);
+        free(bq);
+        return 0;
+    }
+    for (k = 1; k < nt; k++) {
+        uint64_t obj = ((uint64_t)n * 8) * k / nt;
+        uint64_t min = obj > MARGEN_BITS ? obj - MARGEN_BITS : SEPARACION_MIN;
+        if (k >= 2) {
+            uint64_t prev_obj = ((uint64_t)n * 8) * (k - 1) / nt;
+            if (prev_obj + SEPARACION_MIN > min) min = prev_obj + SEPARACION_MIN;
+        }
+        bq[k].src = src;
+        bq[k].n = n;
+        bq[k].minimo = min;
+        bq[k].objetivo = obj;
+        if (pthread_create(&ids[k], NULL, trabajo_busqueda, &bq[k])) {
+            fallo = 1;
+            break;
+        }
+        lanzados++;
+    }
+    for (k = 1; k <= lanzados; k++) pthread_join(ids[k], NULL);
+    free(ids);
+    if (fallo) {
+        free(bq);
+        return 0;
+    }
+    prev = 0;
+    ac = 1;
+    for (k = 1; k < nt; k++) {
+        uint64_t h = bq[k].hallada;
+        if (bq[k].ok && h >= prev + SEPARACION_MIN) {
+            fronteras[ac] = h;
+            prev = h;
+            ac++;
+        }
+    }
+    free(bq);
+    return ac;
+}
+
+// Segundos del reloj monótono, solo para la traza de diagnóstico.
+static double ahora_seg(void) {
+    struct timespec ts = {0, 0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int crudo, int hilos) {
@@ -997,9 +1817,18 @@ ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap
     uint32_t adler = 1;
     uint64_t total = 0;
     ptrdiff_t r = -1;
+    int traza = 0;
+    const char *fb_razon = "ok";
+    size_t redec = 0;
+    double t0 = 0.0, t_front = 0.0, t_p1 = 0.0, t_p2 = 0.0;
 
-    if (!crudo && cabecera_zlib(&p, &m)) return -1;
+    if (!crudo && cabecera_zlib(&p, &m)) {
+        return -1;
+    }
     if (hilos <= 1 || m < (((size_t)4) << 20) || cap == 0) return inflar(src, n, dst, cap, crudo);
+
+    traza = m >= (((size_t)4) << 20) && getenv("ANACLETO_TRAZA") != NULL;
+    if (traza) t0 = ahora_seg();
 
     hilos_ef = (size_t)hilos;
     objetivo = m / (hilos_ef * 2);
@@ -1012,19 +1841,45 @@ ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap
     tramos = calloc(nt, sizeof *tramos);
     ids = calloc(nt, sizeof *ids);
     rascunho = calloc(1, sizeof *rascunho);
-    if (!fronteras || !tramos || !ids || !rascunho) goto salir;
-
-    for (k = 1; k < nt; k++) {
-        uint64_t objetivo_bits = ((uint64_t)m * 8) * k / nt;
-        uint64_t minimo = fronteras[k - 1] + SEPARACION_MIN;
-        uint64_t hallada = 0;
-        if (minimo >= (uint64_t)m * 8) break;
-        if (objetivo_bits < minimo) objetivo_bits = minimo;
-        if (!buscar_frontera(p, m, minimo, objetivo_bits, &hallada, rascunho)) break;
-        fronteras[k] = hallada;
+    if (!fronteras || !tramos || !ids || !rascunho) {
+        fb_razon = "alloc";
+        goto salir;
     }
-    nt = k;
-    if (nt < 2) goto salir;
+
+    {
+        size_t ntp = fronteras_en_paralelo(p, m, nt, hilos_ef, fronteras);
+        if (ntp >= 2) {
+            nt = ntp;
+        } else {
+            // En serie: cada frontera depende de la anterior aceptada.
+            uint8_t *anillo_val = malloc(32768u + 65536u);
+            if (!anillo_val) {
+                k = 1;
+            } else {
+                memset(anillo_val, 0, 32768u);
+                for (k = 1; k < nt; k++) {
+                    uint64_t objetivo_bits = ((uint64_t)m * 8) * k / nt;
+                    uint64_t minimo = fronteras[k - 1] + SEPARACION_MIN;
+                    uint64_t hallada = 0;
+                    if (minimo >= (uint64_t)m * 8) break;
+                    if (objetivo_bits < minimo) objetivo_bits = minimo;
+                    if (!buscar_frontera(p, m, minimo, objetivo_bits, &hallada, rascunho, anillo_val))
+                        break;
+                    fronteras[k] = hallada;
+                }
+                free(anillo_val);
+            }
+            nt = k;
+        }
+    }
+    if (traza) {
+        t_front = ahora_seg() - t0;
+        t0 = ahora_seg();
+    }
+    if (nt < 2) {
+        fb_razon = "front";
+        goto salir;
+    }
 
     for (k = 0; k < nt; k++) {
         Tramo *t = &tramos[k];
@@ -1038,83 +1893,101 @@ ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap
         t->crudo = crudo;
         t->fase = 1;
     }
-    if (lanzar_y_esperar(tramos, ids, nt)) goto salir;
+    if (lanzar_y_esperar(tramos, ids, nt)) {
+        fb_razon = "p1_launch";
+        goto salir;
+    }
     for (k = 0; k < nt; k++)
-        if (tramos[k].fallo) goto salir;
+        if (tramos[k].fallo) {
+            fb_razon = "p1_fallo";
+            goto salir;
+        }
     for (k = 0; k + 1 < nt; k++)
-        if (tramos[k].largo < 32768) goto salir;
+        if (tramos[k].largo < 32768) {
+            fb_razon = "p1_corto";
+            goto salir;
+        }
 
     {
         uint64_t base = 0;
         for (k = 0; k < nt; k++) {
             tramos[k].base = base;
             tramos[k].largo1 = tramos[k].largo;
-            if (base > cap || tramos[k].largo > cap - base) goto salir;
+            if (base > cap || tramos[k].largo > cap - base) {
+                fb_razon = "p1_tam";
+                goto salir;
+            }
             base += tramos[k].largo;
         }
         total = base;
+    }
+
+    // Las colas interiores del pase 1 vienen con índices simbólicos: se
+    // resuelven en serie contra la cola exacta del tramo anterior (k-1 ya
+    // resuelto). La cola 0 es exacta y la del último no la lee nadie.
+    for (k = 1; k + 1 < nt; k++) {
+        const uint8_t *prev = tramos[k - 1].cola;
+        const uint16_t *c16 = tramos[k].cola16;
+        uint8_t *dst_cola = tramos[k].cola;
+        size_t i;
+        if (!c16) {
+            fb_razon = "p1_cola";
+            goto salir;
+        }
+        for (i = 0; i < 32768u; i++) {
+            uint16_t v = c16[i];
+            dst_cola[i] = (v & 0x8000u) ? prev[v & 0x7FFFu] : (uint8_t)v;
+        }
+        free(tramos[k].cola16);
+        tramos[k].cola16 = NULL;
+    }
+    if (traza) {
+        t_p1 = ahora_seg() - t0;
+        t0 = ahora_seg();
     }
 
     for (k = 0; k < nt; k++) {
         Tramo *t = &tramos[k];
         t->fase = 2;
         t->fallo = 0;
-        t->nmarcas = 0;
-        t->marcas_llenas = 0;
-        // ventana especulativa: la cola que dio el primer pase del tramo anterior
+        // ventana exacta: la cola ya resuelta del tramo anterior, solo lectura
         t->ventana = k ? tramos[k - 1].cola : NULL;
-        if (k) {
-            t->marcas = malloc(MAX_MARCAS * sizeof *t->marcas);
-            if (!t->marcas) goto salir;
-        }
     }
-    if (lanzar_y_esperar(tramos, ids, nt)) goto salir;
+    if (lanzar_y_esperar(tramos, ids, nt)) {
+        fb_razon = "p2_launch";
+        goto salir;
+    }
     for (k = 0; k < nt; k++)
-        if (tramos[k].fallo || tramos[k].largo != tramos[k].largo1) goto salir;
-
-    // Coser: cada tramo solo es fiable si su ventana especulativa coincidía
-    // con la verdadera en todos los bytes que leyeron sus copias externas.
-    for (k = 1; k < nt; k++) {
-        Tramo *t = &tramos[k];
-        const uint8_t *verdadera = dst + t->base - 32768;
-        int igual = 1;
-        if (t->marcas_llenas) {
-            igual = memcmp(t->ventana, verdadera, 32768) == 0;
-        } else {
-            size_t j;
-            for (j = 0; j < t->nmarcas && igual; j++) {
-                Marcador mm = t->marcas[j];
-                unsigned i;
-                for (i = 0; i < (unsigned)mm.largo; i++) {
-                    int64_t f = (int64_t)mm.pos + (int64_t)i - (int64_t)mm.dist;
-                    if (f < 0 && t->ventana[32768 + f] != verdadera[32768 + f]) {
-                        igual = 0;
-                        break;
-                    }
-                }
-            }
+        if (tramos[k].fallo || tramos[k].largo != tramos[k].largo1) {
+            fb_razon = "p2_tramo";
+            goto salir;
         }
-        if (!igual) {
-            t->ventana = verdadera;
-            if (redecodificar_tramo(t) || t->largo != t->largo1) goto salir;
-        }
-    }
+    if (traza) t_p2 = ahora_seg() - t0;
 
     for (k = 0; k < nt; k++) {
         adler = adler32_combinar(adler, tramos[k].adler, tramos[k].largo);
     }
-    if (!crudo && adler != tramos[nt - 1].adler_esperado) goto salir;
+    if (!crudo && adler != tramos[nt - 1].adler_esperado) {
+        fb_razon = "adler";
+        goto salir;
+    }
     r = (ptrdiff_t)total;
 
 salir:
     if (tramos) {
         size_t j;
-        for (j = 0; j < nt; j++) free(tramos[j].marcas);
+        for (j = 0; j < nt; j++) {
+            free(tramos[j].marcas);
+            free(tramos[j].cola16);
+        }
     }
     free(tramos);
     free(fronteras);
     free(ids);
     free(rascunho);
+    if (traza)
+        fprintf(stderr, "inflar_par: nt=%zu front=%.3fs p1=%.3fs p2=%.3fs redec=%zu fb=%d(%s)\n",
+                nt, t_front, t_p1, t_p2, redec, r < 0 ? 1 : 0, fb_razon);
     if (r < 0) return inflar(src, n, dst, cap, crudo);
     return r;
 }
@@ -1127,6 +2000,7 @@ typedef struct {
     int dy0, dy1;          // rango de filas destino asignado a este tramo
     uint32_t *acc;         // (dy1 - dy0 + 1) * dst_w * 3
     const uint16_t *dx_lut;
+    const int64_t *dx_end;  // fin exclusivo (en x origen) de cada caja dx
     const uint16_t *dy_lut;
     uint32_t adler;
     int error;
@@ -1146,6 +2020,7 @@ static void rgb8_consumir(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_
     int64_t sx = (int64_t)(rem / 3u);
     int ch = (int)(rem % 3u);
     const uint16_t *dx_lut = rt->dx_lut;
+    const int64_t *dx_end = rt->dx_end;
     const uint16_t *dy_lut = rt->dy_lut;
     int dy0 = rt->dy0, dst_w = rt->dst_w;
     size_t i = 0;
@@ -1161,18 +2036,44 @@ static void rgb8_consumir(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_
         }
     }
 
-    // Bucle rápido por píxeles completos RGB.
+    // Bucle rápido por píxeles completos RGB. Fusiona rachas de píxeles que
+    // caen en la misma caja destino (~46 seguidos en el gigapixel): acumula en
+    // registros y hace un solo read-modify-write por racha. La suma es la
+    // misma, en otro orden, así que el resultado es idéntico bit a bit.
+    // dx_end[dx] da el fin de la caja en x origen, así que dentro de una racha
+    // no hay ramas ni búsquedas en la LUT.
     while (i + 3 <= n && sy < rt->src_h) {
         int dy = dy_lut[sy] - dy0;
         uint32_t *fila_acc = rt->acc + (size_t)dy * (size_t)dst_w * 3u;
         size_t px_fila = (size_t)(rt->src_w - sx);
         size_t px_buf = (n - i) / 3u;
         size_t m = px_fila < px_buf ? px_fila : px_buf;
-        for (size_t k = 0; k < m; k++, sx++, i += 3) {
-            uint32_t *p = fila_acc + (size_t)dx_lut[sx] * 3u;
-            p[0] += buf[i];
-            p[1] += buf[i + 1];
-            p[2] += buf[i + 2];
+        while (m > 0) {
+            int dx = dx_lut[sx];
+            int64_t fin_sx = dx_end[dx];
+            size_t run = (fin_sx > sx) ? (size_t)(fin_sx - sx) : 1u;
+            uint32_t ar = 0, ag = 0, ab = 0;
+            uint32_t *p;
+            if (run > m) run = m;
+            {
+                size_t k = 0;
+                for (; k + 4 <= run; k += 4, i += 12) {
+                    ar += (uint32_t)buf[i] + buf[i + 3] + buf[i + 6] + buf[i + 9];
+                    ag += (uint32_t)buf[i + 1] + buf[i + 4] + buf[i + 7] + buf[i + 10];
+                    ab += (uint32_t)buf[i + 2] + buf[i + 5] + buf[i + 8] + buf[i + 11];
+                }
+                for (; k < run; k++, i += 3) {
+                    ar += buf[i];
+                    ag += buf[i + 1];
+                    ab += buf[i + 2];
+                }
+            }
+            p = fila_acc + (size_t)dx * 3u;
+            p[0] += ar;
+            p[1] += ag;
+            p[2] += ab;
+            sx += (int64_t)run;
+            m -= run;
         }
         if (sx == rt->src_w) { sx = 0; sy++; }
     }
@@ -1205,10 +2106,11 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
 
     const uint8_t *p = src;
     size_t m = n;
-    if (!crudo && cabecera_zlib(&p, &m)) return -1;
-    if (hilos <= 1 || m < (((size_t)4) << 20)) return -1;
+    if (!crudo && cabecera_zlib(&p, &m)) {
+        return -1;
+    }
 
-    size_t hilos_ef = (size_t)hilos;
+    size_t hilos_ef = hilos > 1 ? (size_t)hilos : 1u;
     size_t objetivo = m / (hilos_ef * 2);
     if (objetivo < (((size_t)1) << 20)) objetivo = ((size_t)1) << 20;
     size_t nt = (m + objetivo - 1) / objetivo;
@@ -1224,12 +2126,20 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
     uint16_t *dy_lut = malloc((size_t)src_h * sizeof *dy_lut);
     uint32_t *cnt_x = calloc((size_t)dst_w, sizeof *cnt_x);
     uint32_t *cnt_y = calloc((size_t)dst_h, sizeof *cnt_y);
+    int64_t *dx_end = malloc((size_t)dst_w * sizeof *dx_end);
     int res = -1;
     size_t k;
+    int traza = getenv("ANACLETO_TRAZA") != NULL;
+    int respaldo = 0;
+    const char *fb_razon = "ok";
+    size_t redec = 0;
+    double t0 = 0.0, t_front = 0.0, t_p1 = 0.0, t_p2 = 0.0;
 
     if (!fronteras || !tramos || !reductores || !ids || !rascunho ||
-        !dx_lut || !dy_lut || !cnt_x || !cnt_y)
+        !dx_lut || !dy_lut || !cnt_x || !cnt_y || !dx_end) {
+        fb_razon = "alloc";
         goto fin;
+    }
 
     for (int64_t x = 0; x < src_w; x++) {
         uint16_t dx = (uint16_t)((uint64_t)x * (uint64_t)dst_w / (uint64_t)src_w);
@@ -1243,18 +2153,52 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
         dy_lut[y] = dy;
         cnt_y[dy]++;
     }
-
-    for (k = 1; k < nt; k++) {
-        uint64_t objetivo_bits = ((uint64_t)m * 8) * k / nt;
-        uint64_t minimo = fronteras[k - 1] + SEPARACION_MIN;
-        uint64_t hallada = 0;
-        if (minimo >= (uint64_t)m * 8) break;
-        if (objetivo_bits < minimo) objetivo_bits = minimo;
-        if (!buscar_frontera(p, m, minimo, objetivo_bits, &hallada, rascunho)) break;
-        fronteras[k] = hallada;
+    {
+        int64_t acum = 0;
+        for (int dx = 0; dx < dst_w; dx++) {
+            acum += cnt_x[dx];
+            dx_end[dx] = acum;
+        }
     }
-    nt = k;
-    if (nt < 2) goto fin;
+
+    if (hilos <= 1 || m < (((size_t)4) << 20)) {
+        fb_razon = "small";
+        goto secuencial;
+    }
+    if (traza) t0 = ahora_seg();
+    {
+        size_t ntp = fronteras_en_paralelo(p, m, nt, hilos_ef, fronteras);
+        if (ntp >= 2) {
+            nt = ntp;
+        } else {
+            uint8_t *anillo_val = malloc(32768u + 65536u);
+            if (!anillo_val) {
+                k = 1;
+            } else {
+                memset(anillo_val, 0, 32768u);
+                for (k = 1; k < nt; k++) {
+                    uint64_t objetivo_bits = ((uint64_t)m * 8) * k / nt;
+                    uint64_t minimo = fronteras[k - 1] + SEPARACION_MIN;
+                    uint64_t hallada = 0;
+                    if (minimo >= (uint64_t)m * 8) break;
+                    if (objetivo_bits < minimo) objetivo_bits = minimo;
+                    if (!buscar_frontera(p, m, minimo, objetivo_bits, &hallada, rascunho, anillo_val))
+                        break;
+                    fronteras[k] = hallada;
+                }
+                free(anillo_val);
+            }
+            nt = k;
+        }
+    }
+    if (traza) {
+        t_front = ahora_seg() - t0;
+        t0 = ahora_seg();
+    }
+    if (nt < 2) {
+        fb_razon = "front";
+        goto secuencial;
+    }
 
     // Pase 1: longitudes exactas y colas de 32 KB (en paralelo, sin escribir imagen).
     for (k = 0; k < nt; k++) {
@@ -1268,17 +2212,56 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
         t->crudo = crudo;
         t->fase = 1;
     }
-    if (lanzar_y_esperar(tramos, ids, nt)) goto fin;
+    if (lanzar_y_esperar(tramos, ids, nt)) {
+        fb_razon = "p1_launch";
+        goto secuencial;
+    }
     uint64_t base = 0;
     for (k = 0; k < nt; k++) {
-        if (tramos[k].fallo) goto fin;
-        if (k + 1 < nt && tramos[k].largo < 32768) goto fin;
+        if (tramos[k].fallo) {
+            fb_razon = "p1_fallo";
+            goto secuencial;
+        }
+        if (k + 1 < nt && tramos[k].largo < 32768) {
+            fb_razon = "p1_corto";
+            goto secuencial;
+        }
         tramos[k].base = base;
         tramos[k].largo1 = tramos[k].largo;
-        if (base > total_esperado || tramos[k].largo > total_esperado - base) goto fin;
+        if (base > total_esperado || tramos[k].largo > total_esperado - base) {
+            fb_razon = "p1_tam";
+            goto secuencial;
+        }
         base += tramos[k].largo;
     }
-    if (base != total_esperado) goto fin;
+    if (base != total_esperado) {
+        fb_razon = "p1_tam";
+        goto secuencial;
+    }
+
+    // Resolución simbólica en serie de las colas interiores: cada una se
+    // resuelve contra la ya exacta del tramo anterior (la 0 es exacta y la
+    // del último no la lee nadie).
+    for (k = 1; k + 1 < nt; k++) {
+        const uint8_t *prev = tramos[k - 1].cola;
+        const uint16_t *c16 = tramos[k].cola16;
+        uint8_t *dst_cola = tramos[k].cola;
+        size_t i;
+        if (!c16) {
+            fb_razon = "p1_cola";
+            goto secuencial;
+        }
+        for (i = 0; i < 32768u; i++) {
+            uint16_t v = c16[i];
+            dst_cola[i] = (v & 0x8000u) ? prev[v & 0x7FFFu] : (uint8_t)v;
+        }
+        free(tramos[k].cola16);
+        tramos[k].cola16 = NULL;
+    }
+    if (traza) {
+        t_p1 = ahora_seg() - t0;
+        t0 = ahora_seg();
+    }
 
     // Pase 2: inflado en anillo en paralelo + acumulación directa en cajas.
     for (k = 0; k < nt; k++) {
@@ -1297,31 +2280,51 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
         rt->dy0 = dy_lut[sy0];
         rt->dy1 = dy_lut[sy1];
         rt->dx_lut = dx_lut;
+        rt->dx_end = dx_end;
         rt->dy_lut = dy_lut;
         rt->adler = 1;
         int nrows = rt->dy1 - rt->dy0 + 1;
         rt->acc = calloc((size_t)nrows * (size_t)dst_w * 3u, sizeof *rt->acc);
-        if (!rt->acc) goto fin;
+        if (!rt->acc) {
+            fb_razon = "alloc";
+            goto fin;
+        }
         t->fase = 3;
         t->fallo = 0;
+        // ventana exacta y de solo lectura: nadie escribe colas en el pase 2
         t->ventana = k ? tramos[k - 1].cola : NULL;
         t->consumir = rgb8_consumir;
         t->consumir_ctx = rt;
     }
-    if (lanzar_y_esperar(tramos, ids, nt)) goto fin;
-    uint32_t adler = 1;
-    for (k = 0; k < nt; k++) {
-        if (tramos[k].fallo || tramos[k].largo != tramos[k].largo1 || reductores[k].error)
-            goto fin;
-        adler = adler32_combinar(adler, reductores[k].adler, tramos[k].largo);
+    if (lanzar_y_esperar(tramos, ids, nt)) {
+        fb_razon = "p2_launch";
+        goto secuencial;
     }
-    // Verifica la suma de Adler32 completa: si algún tramo leyó una ventana
-    // especulativa distinta de la real, la suma falla y caemos al camino exacto.
-    if (!crudo && adler != tramos[nt - 1].adler_esperado) goto fin;
+    for (k = 0; k < nt; k++) {
+        if (tramos[k].fallo || tramos[k].largo != tramos[k].largo1 || reductores[k].error) {
+            fb_razon = "p2_tramo";
+            goto secuencial;
+        }
+    }
+    {
+        uint32_t adler = 1;
+        for (k = 0; k < nt; k++)
+            adler = adler32_combinar(adler, reductores[k].adler, tramos[k].largo);
+        // Verifica la suma de Adler32 completa: si algún tramo leyó una ventana
+        // especulativa distinta de la real, la suma falla y caemos al camino exacto.
+        if (!crudo && adler != tramos[nt - 1].adler_esperado) {
+            fb_razon = "adler";
+            goto secuencial;
+        }
+    }
+    if (traza) t_p2 = ahora_seg() - t0;
 
     // Combina los acumuladores por fila destino y divide por la cuenta exacta.
     uint64_t *fila_sum = malloc((size_t)dst_w * 3u * sizeof *fila_sum);
-    if (!fila_sum) goto fin;
+    if (!fila_sum) {
+        fb_razon = "alloc";
+        goto fin;
+    }
     for (int dy = 0; dy < dst_h; dy++) {
         memset(fila_sum, 0, (size_t)dst_w * 3u * sizeof *fila_sum);
         for (k = 0; k < nt; k++) {
@@ -1347,10 +2350,74 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
     free(fila_sum);
     res = 0;
 
+secuencial:
+    if (res != 0) respaldo = 1;
+    // Respaldo de un solo hilo con búfer en anillo de 64 KB: garantiza nunca
+    // reservar la imagen descomprimida completa aunque falle el corte paralelo.
+    if (res != 0 && total_esperado > 0 && dst_w > 0 && dst_h > 0 &&
+        dx_lut && dy_lut && cnt_x && cnt_y && dx_end) {
+        Tramo t_seq;
+        ReductorTramo rt_seq;
+        memset(&t_seq, 0, sizeof t_seq);
+        memset(&rt_seq, 0, sizeof rt_seq);
+        rt_seq.src_w = src_w;
+        rt_seq.src_h = src_h;
+        rt_seq.dst_w = dst_w;
+        rt_seq.dst_h = dst_h;
+        rt_seq.dy0 = 0;
+        rt_seq.dy1 = dst_h - 1;
+        rt_seq.dx_lut = dx_lut;
+        rt_seq.dx_end = dx_end;
+        rt_seq.dy_lut = dy_lut;
+        rt_seq.adler = 1;
+        rt_seq.acc = calloc((size_t)dst_h * (size_t)dst_w * 3u, sizeof *rt_seq.acc);
+        if (rt_seq.acc) {
+            t_seq.src = p;
+            t_seq.n = m;
+            t_seq.cap = total_esperado;
+            t_seq.inicio_bits = 0;
+            t_seq.fin_bits = 0;
+            t_seq.ultimo = 1;
+            t_seq.crudo = crudo;
+            t_seq.fase = 3;
+            t_seq.consumir = rgb8_consumir;
+            t_seq.consumir_ctx = &rt_seq;
+            if (decodificar_tramo(&t_seq) == 0 && t_seq.largo == total_esperado &&
+                !rt_seq.error && (crudo || rt_seq.adler == t_seq.adler_esperado)) {
+                for (int dy = 0; dy < dst_h; dy++) {
+                    uint64_t cy = cnt_y[dy];
+                    const uint32_t *src_f = rt_seq.acc + (size_t)dy * (size_t)dst_w * 3u;
+                    uint8_t *dst_f = out_rgb + (size_t)dy * (size_t)dst_w * 3u;
+                    for (int dx = 0; dx < dst_w; dx++) {
+                        uint64_t cnt = cy * (uint64_t)cnt_x[dx];
+                        if (cnt == 0) {
+                            dst_f[dx * 3] = dst_f[dx * 3 + 1] = dst_f[dx * 3 + 2] = 0;
+                        } else {
+                            uint64_t half = cnt / 2u;
+                            dst_f[dx * 3] = (uint8_t)(((uint64_t)src_f[dx * 3] + half) / cnt);
+                            dst_f[dx * 3 + 1] = (uint8_t)(((uint64_t)src_f[dx * 3 + 1] + half) / cnt);
+                            dst_f[dx * 3 + 2] = (uint8_t)(((uint64_t)src_f[dx * 3 + 2] + half) / cnt);
+                        }
+                    }
+                }
+                res = 0;
+            }
+            free(rt_seq.acc);
+        }
+    }
+
 fin:
+    if (traza)
+        fprintf(stderr, "inflar_rgb8: nt=%zu front=%.3fs p1=%.3fs p2=%.3fs redec=%zu fb=%d(%s)\n",
+                nt, t_front, t_p1, t_p2, redec, respaldo, fb_razon);
+    if (tramos) {
+        size_t j;
+        for (j = 0; j < nt; j++) free(tramos[j].cola16);
+    }
     if (reductores) {
         for (k = 0; k < nt; k++) free(reductores[k].acc);
     }
+    free(dx_end);
     free(cnt_x);
     free(cnt_y);
     free(dx_lut);

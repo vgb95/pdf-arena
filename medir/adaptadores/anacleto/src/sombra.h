@@ -26,6 +26,9 @@ typedef struct {
 // tipos 2 y 3) y `out` recibe `def->ncomp` componentes en 0..1.
 typedef void (*FuncEval)(void *ctx, const double *in, double *out);
 
+// Opcional: evalúa `n` puntos de tipo 1 en lote (in[i*2..], out[i*ncomp..]).
+typedef void (*FuncEvalLote)(void *ctx, const double *in, double *out, int n);
+
 // ------------------------------------------------------------------ definición
 
 typedef enum {
@@ -69,6 +72,7 @@ typedef struct {
     int columnas;        // tipo 5: VerticesPerRow
     int vertices_parche; // tipos 6 y 7: VerticesPerPatch (12 o 16)
     int alinear_filas;   // tipo 5: cada fila empieza en un byte (por defecto 1)
+    FuncEvalLote fn_lote; // opcional: evaluador por lotes para el tipo 1
 } SombraDef;
 
 // Sombreado preparado: copia validada de una definición para dibujarla varias

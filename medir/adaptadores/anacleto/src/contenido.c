@@ -6,12 +6,13 @@
 // una pila explícita, sin recursión: el fractal llega a doce niveles y abre
 // grupos de transparencia en cada uno.
 //
-// La memoria se reparte en cuatro arenas de bloques: una persistente (valores,
-// nombres, cadenas y la pila de recortes), otra para el camino en curso que se
-// rebobina en cada pintado (un abismo con millones de caminos no crece), otra
-// de recortes que se rebobina en cada Q y otra temporal para el contorno de los
-// recortes de texto. Así un fractal que encadena millones de recortes idénticos
-// no crece: el recorte de un Form se libera al salir de él.
+// La memoria se reparte en tres arenas de bloques: una persistente (valores,
+// nombres, cadenas y la pila de recortes), otra de recortes que se rebobina en
+// cada Q y otra temporal para el contorno de los recortes de texto. El camino en
+// curso usa un búfer reutilizable que crece con a_realloc y se conserva entre
+// pintados (un abismo con millones de caminos no crece). Así un fractal que
+// encadena millones de recortes idénticos no crece: el recorte de un Form se
+// libera al salir de él.
 // Los nombres cortos se interman para que repetirlos no gaste memoria, y los
 // flujos de Form ya decodificados se cachean por objeto.
 
@@ -253,10 +254,18 @@ typedef struct {
     size_t n, pos;
     Arena *arena;
     TablaNombres *nombres;
+    // El marco libera su flujo al cerrarse (Form no cacheado): las cadenas no
+    // pueden apuntar dentro de él y se copian a la arena.
+    int datos_libres;
 } Lexico;
 
+// Blancos del PDF (ISO 32000 7.2.2): NUL, TAB, LF, FF, CR y espacio.
+static const uint8_t ES_ESPACIO[256] = {
+    [0] = 1, [9] = 1, [10] = 1, [12] = 1, [13] = 1, [32] = 1,
+};
+
 static int es_espacio(unsigned char c) {
-    return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32;
+    return ES_ESPACIO[c];
 }
 
 static int es_delimitador(unsigned char c) {
@@ -265,19 +274,21 @@ static int es_delimitador(unsigned char c) {
 }
 
 static void salta_blancos(Lexico *l) {
-    while (l->pos < l->n) {
-        unsigned char c = l->datos[l->pos];
-        if (es_espacio(c)) {
-            l->pos++;
+    const unsigned char *datos = l->datos;
+    size_t n = l->n, pos = l->pos;
+    while (pos < n) {
+        unsigned char c = datos[pos];
+        if (ES_ESPACIO[c]) {
+            pos++;
             continue;
         }
         if (c == '%') {
-            while (l->pos < l->n && l->datos[l->pos] != '\n' && l->datos[l->pos] != '\r')
-                l->pos++;
+            while (pos < n && datos[pos] != '\n' && datos[pos] != '\r') pos++;
             continue;
         }
         break;
     }
+    l->pos = pos;
 }
 
 static int hex_valor(unsigned char c) {
@@ -351,6 +362,27 @@ static const unsigned char *interna_nombre(TablaNombres *t, const unsigned char 
 }
 
 static int lee_cadena_literal(Lexico *l, Token *t) {
+    // Caso común sin copia: sin escapes, paréntesis anidados ni CR, la cadena
+    // es un tramo del propio flujo. Los consumidores de T_CADENA/V_CADENA solo
+    // la leen (con su longitud, nunca como cadena terminada en cero) y el
+    // flujo vive más que su uso, salvo en un marco que lo libera al cerrarse:
+    // ahí se copia a la arena como siempre.
+    if (!l->datos_libres) {
+        size_t inicio = l->pos + 1;  // tras '('
+        size_t p = inicio;
+        while (p < l->n) {
+            unsigned char c = l->datos[p];
+            if (c == ')' || c == '(' || c == '\\' || c == '\r') break;
+            p++;
+        }
+        if (p < l->n && l->datos[p] == ')') {
+            t->tipo = T_CADENA;
+            t->texto = l->datos + inicio;
+            t->n = p - inicio;
+            l->pos = p + 1;
+            return 1;
+        }
+    }
     Buf b = {NULL, 0, 0, l->arena};
     int nivel = 1;
     l->pos++;  // '('
@@ -447,6 +479,11 @@ static int lee_nombre(Lexico *l, Token *t) {
     return 1;
 }
 
+// Potencias de diez de la fase rápida decimal del léxico. bucle_rapido las
+// reutiliza para dar exactamente el mismo valor que lee_numero().
+static const double POT10[10] = {1.0, 1e1, 1e2, 1e3, 1e4,
+                                 1e5, 1e6, 1e7, 1e8, 1e9};
+
 static int lee_numero(Lexico *l, Token *t) {
     static const double POW10[16] = {
         1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
@@ -461,6 +498,38 @@ static int lee_numero(Lexico *l, Token *t) {
     }
     uint64_t mant = 0;
     int digitos = 0, frac = 0, en_frac = 0, exacto = 1;
+    // Fase rápida: enteros de hasta 15 dígitos, la forma común de los operandos.
+    while (pos < len && digitos < 15) {
+        unsigned d = datos[pos] - '0';
+        if (d > 9) break;
+        mant = mant * 10u + d;
+        digitos++;
+        pos++;
+    }
+    // Fase rápida decimal: [-]ddd.dddd sin exponente ni segundo punto, la forma
+    // de los operandos fraccionarios (0.265, 14400.5). Solo si el número acaba
+    // justo ahí (blanco, delimitador o fin del flujo) y caben sus dígitos en
+    // uint64_t. Evita el bucle general y strtod.
+    if (pos < len && datos[pos] == '.' && digitos < 15) {
+        size_t p = pos + 1;
+        uint64_t m = mant;
+        int frac_f = 0;
+        while (p < len && frac_f < 9 && digitos + frac_f < 18) {
+            unsigned d = datos[p] - '0';
+            if (d > 9) break;
+            m = m * 10u + d;
+            frac_f++;
+            p++;
+        }
+        if (frac_f > 0 &&
+            (p >= len || ES_ESPACIO[datos[p]] || es_delimitador(datos[p]))) {
+            l->pos = p;
+            t->tipo = T_NUM;
+            double v = (double)m / POT10[frac_f];
+            t->num = neg ? -v : v;
+            return 1;
+        }
+    }
     while (pos < len) {
         unsigned char c = datos[pos];
         if (c >= '0' && c <= '9') {
@@ -721,6 +790,9 @@ typedef struct {
     double opacidad_r, opacidad_t;
     const PdfObj *smask;
     int smask_lum;
+    // CTM congelada al instalar la /SMask (ISO 32000-1 11.6.5.2): q/Q la
+    // guardan y restauran con el resto de Estado.
+    Matriz smask_ctm;
     // /BM vigente (NULL si nunca se fijó). Apunta a los bytes del nombre en el
     // documento, válidos hasta pdf_cerrar.
     const char *fusion;
@@ -754,7 +826,6 @@ typedef struct {
     const Dispositivo *disp;
     void *ctx;
     Arena arena;
-    Arena arena_camino;
     Arena arena_clip;
     CacheFlujos cache;
     TablaNombres nombres;
@@ -762,6 +833,27 @@ typedef struct {
     FuenteTexto *fuentes;
     int n_fuentes, cap_fuentes;
     Arena arena_texto;
+    // Caché de anchos de la última fuente simple: 256 códigos ya resueltos.
+    const PdfObj *cache_ancho_obj;
+    double cache_ancho[256];
+    int cache_ancho_valido;
+    // Caché de 1 entrada de la fuente fijada con Tf: el mismo /F1 se repite en
+    // millones de rótulos, y resolverlo recorre los recursos cada vez.
+    // `cache_tf_rec` acota la entrada a un marco (sus recursos no cambian).
+    const PdfObj *cache_tf_rec;
+    // El nombre llega internado: comparar el puntero basta para acertar y
+    // `cache_tf_len` evita el strlen al copiarlo en cada hit.
+    const unsigned char *cache_tf_ptr;
+    size_t cache_tf_len;
+    char cache_tf_nombre[64];
+    const PdfObj *cache_tf_obj;
+    int cache_tf_type0;
+    // Caché directa de 8 entradas de XObjects ya resueltos: el fractal repite
+    // los mismos /Do millones de veces y recurso() recorre /Resources cada vez.
+    // La clave es (recursos del marco, nombre internado): ambos estables.
+    const PdfObj *cache_xo_rec[8];
+    const unsigned char *cache_xo_ptr[8];
+    const PdfObj *cache_xo_obj[8];
 
     Estado estado;
     Estado *pila_estado;
@@ -772,6 +864,10 @@ typedef struct {
 
     RutaContenido camino;
     Punto actual, inicio;
+    // Búfer reutilizable del camino en curso: crece con a_realloc y se conserva
+    // entre pintados para no reservar de nuevo en cada path.
+    Segmento *camino_buf;
+    size_t camino_cap;
 
     Recorte *recortes;
     size_t n_recortes, cap_recortes;
@@ -900,7 +996,14 @@ static double num_op(Interprete *it, int k) {
     return v && v->tipo == V_NUM ? v->u.num : 0;
 }
 
-static void empuja_num(Interprete *it, double v) {
+// Operando numérico k desde el tope cuando quien llama ya comprobó que hay al
+// menos k valores: el caso común V_NUM se lee sin pasar por valor_op.
+static inline double num_operando(Interprete *it, int k) {
+    const Valor *v = &it->pila[it->n_pila - k];
+    return v->tipo == V_NUM ? v->u.num : num_op(it, k);
+}
+
+static inline void empuja_num(Interprete *it, double v) {
     Valor *x = pila_reserva(it);
     if (!x) return;
     x->tipo = V_NUM;
@@ -1270,21 +1373,54 @@ static Clip clip_actual(const Interprete *it) {
 
 // ------------------------------------------------------------------ camino
 
-static Segmento *camino_reserva(Interprete *it) {
-    if (it->camino.n == it->camino.cap) {
-        size_t ncap = it->camino.cap ? it->camino.cap * 2 : 32;
-        // Arena propia del camino: se rebobina en cada pintado.
-        Segmento *nuevo = (Segmento *)arena_toma(&it->arena_camino, ncap * sizeof(Segmento));
+// Reserva sitio para `extra` segmentos más y devuelve el primero libre.
+// El búfer es único y se conserva entre pintados: crece con a_realloc en vez
+// de acumular bloques en una arena (un path enorme duplicaba la memoria en
+// cada crecimiento).
+static Segmento *camino_reservar_n(Interprete *it, size_t extra) {
+    if (extra > SIZE_MAX - it->camino.n) {
+        it->error = A_ERR_MEMORIA;
+        return NULL;
+    }
+    size_t necesita = it->camino.n + extra;
+    if (necesita > it->camino_cap) {
+        size_t ncap = it->camino_cap ? it->camino_cap : 64;
+        // Un camino gigante crece 1.5× en vez de 2×: el búfer retenido queda
+        // como mucho a 1.5× de lo usado. Con cuidado del overflow.
+        while (ncap < necesita) {
+            size_t crece;
+            if (ncap >= 65536) {
+                if (ncap > SIZE_MAX - ncap / 2) break;
+                crece = ncap + ncap / 2;
+            } else {
+                if (ncap > SIZE_MAX / 2) break;
+                crece = ncap * 2;
+            }
+            if (crece > SIZE_MAX / sizeof(Segmento)) break;
+            ncap = crece;
+        }
+        if (ncap < necesita) {
+            if (necesita > SIZE_MAX / sizeof(Segmento)) {
+                it->error = A_ERR_MEMORIA;
+                return NULL;
+            }
+            ncap = necesita;
+        }
+        Segmento *nuevo = (Segmento *)a_realloc(it->camino_buf, ncap * sizeof(Segmento));
         if (!nuevo) {
             it->error = A_ERR_MEMORIA;
             return NULL;
         }
-        if (it->camino.n)
-            memcpy(nuevo, it->camino.seg, it->camino.n * sizeof(Segmento));
+        it->camino_buf = nuevo;
+        it->camino_cap = ncap;
         it->camino.seg = nuevo;
         it->camino.cap = ncap;
     }
-    return &it->camino.seg[it->camino.n];
+    return it->camino.seg + it->camino.n;
+}
+
+static Segmento *camino_reserva(Interprete *it) {
+    return camino_reservar_n(it, 1);
 }
 
 static void camino_extiende(Interprete *it, Punto p) {
@@ -1329,9 +1465,17 @@ static void camino_curva(Interprete *it, double x1, double y1, double x2, double
     Segmento *s = camino_reserva(it);
     if (!s) return;
     s->tipo = SEG_CURVA;
-    s->p0 = matriz_aplica(it->estado.ctm, c1);
-    s->p1 = matriz_aplica(it->estado.ctm, c2);
-    s->p2 = matriz_aplica(it->estado.ctm, fin);
+    Matriz ctm = it->estado.ctm;
+    if (ctm.b == 0.0 && ctm.c == 0.0) {
+        // Sin giro ni sesgo: cada punto sale de dos productos.
+        s->p0 = (Punto){c1.x * ctm.a + ctm.e, c1.y * ctm.d + ctm.f};
+        s->p1 = (Punto){c2.x * ctm.a + ctm.e, c2.y * ctm.d + ctm.f};
+        s->p2 = (Punto){fin.x * ctm.a + ctm.e, fin.y * ctm.d + ctm.f};
+    } else {
+        s->p0 = matriz_aplica(ctm, c1);
+        s->p1 = matriz_aplica(ctm, c2);
+        s->p2 = matriz_aplica(ctm, fin);
+    }
     camino_extiende(it, s->p0);
     camino_extiende(it, s->p1);
     camino_extiende(it, s->p2);
@@ -1358,11 +1502,45 @@ static void camino_cerrar(Interprete *it) {
 }
 
 static void camino_rect(Interprete *it, double x, double y, double w, double h) {
-    camino_mover(it, x, y);
-    camino_linea(it, x + w, y);
-    camino_linea(it, x + w, y + h);
-    camino_linea(it, x, y + h);
-    camino_cerrar(it);
+    it->actual = it->inicio = (Punto){x, y};
+    Segmento *s = camino_reservar_n(it, 5);
+    if (!s) return;
+    Matriz ctm = it->estado.ctm;
+    Punto p0 = matriz_aplica(ctm, (Punto){x, y});
+    Punto p1, p2, p3;
+    int diagonal = ctm.b == 0.0 && ctm.c == 0.0;
+    if (diagonal) {
+        // Sin giro ni sesgo: las cuatro esquinas salen de dos productos.
+        double ax = ctm.a * w, ey = ctm.d * h;
+        p1 = (Punto){p0.x + ax, p0.y};
+        p2 = (Punto){p0.x + ax, p0.y + ey};
+        p3 = (Punto){p0.x, p0.y + ey};
+    } else {
+        double dx = ctm.a * w, dy = ctm.b * w;
+        double ex = ctm.c * h, ey = ctm.d * h;
+        p1 = (Punto){p0.x + dx, p0.y + dy};
+        p2 = (Punto){p0.x + dx + ex, p0.y + dy + ey};
+        p3 = (Punto){p0.x + ex, p0.y + ey};
+    }
+    s[0] = (Segmento){SEG_MOVER, p0, p0, p0};
+    s[1] = (Segmento){SEG_LINEA, p1, p1, p1};
+    s[2] = (Segmento){SEG_LINEA, p2, p2, p2};
+    s[3] = (Segmento){SEG_LINEA, p3, p3, p3};
+    s[4] = (Segmento){SEG_CERRAR, p0, p0, p0};
+    Rect caja;
+    if (diagonal) {
+        caja = (Rect){fmin(p0.x, p2.x), fmin(p0.y, p2.y),
+                      fmax(p0.x, p2.x), fmax(p0.y, p2.y)};
+    } else {
+        caja = (Rect){
+            fmin(fmin(p0.x, p1.x), fmin(p2.x, p3.x)),
+            fmin(fmin(p0.y, p1.y), fmin(p2.y, p3.y)),
+            fmax(fmax(p0.x, p1.x), fmax(p2.x, p3.x)),
+            fmax(fmax(p0.y, p1.y), fmax(p2.y, p3.y)),
+        };
+    }
+    it->camino.caja = rect_union(it->camino.caja, caja);
+    it->camino.n += 5;
 }
 
 // ------------------------------------------------------------------ pintado
@@ -1400,14 +1578,23 @@ static void pinta(Interprete *it, int rellena, int traza, int cierra, int regla)
         }
     }
     it->camino.n = 0;
-    it->camino.seg = NULL;
-    it->camino.cap = 0;
+    // Un camino gigante ya pintado (y, si hubo clip, copiado a su arena) no
+    // debe retener cientos de MB: se devuelve el búfer al sistema. Los caminos
+    // normales lo conservan para el siguiente pintado.
+    if (it->camino_cap > 262144) {
+        free(it->camino_buf);
+        it->camino_buf = NULL;
+        it->camino_cap = 0;
+        it->camino.seg = NULL;
+        it->camino.cap = 0;
+    } else {
+        it->camino.seg = it->camino_buf;
+        it->camino.cap = it->camino_cap;
+    }
     it->camino.caja = rect_vacio();
     it->actual = it->inicio = (Punto){0, 0};
-    // El camino ya no se necesita: se sueltan sus bloques. El clip, si lo hubo,
-    // guardó su propia copia en la arena de recortes.
-    MarcaArena vacia = {NULL, 0};
-    arena_rebobina(&it->arena_camino, vacia);
+    // El camino ya no se necesita, pero su búfer se reutiliza en el siguiente:
+    // el clip, si lo hubo, guardó su propia copia en la arena de recortes.
 }
 
 // ------------------------------------------------------------------ texto
@@ -1426,20 +1613,34 @@ static int fuente_type0(const PdfObj *f) {
 }
 
 static double ancho_simple(Interprete *it, const PdfObj *f, unsigned code) {
-    double w = 0;
-    const PdfObj *first = dget(it, f, "FirstChar");
-    const PdfObj *widths = dget(it, f, "Widths");
-    if (widths && pdf_tipo(widths) == PDF_ARRAY && first && pdf_tipo(first) == PDF_NUM) {
-        // FirstChar es un código de 8 bits; fuera de [0,255] no hay anchura.
-        int idx = (int)code - entero_acotado(pdf_num(first, 0), 0, 255);
-        if (idx >= 0 && idx < pdf_array_len(widths)) {
-            const PdfObj *o = resuelve(it, pdf_array_get(widths, idx));
-            if (o && pdf_tipo(o) == PDF_NUM) w = pdf_num(o, 0);
+    // Los 256 anchos de una fuente simple se resuelven una sola vez: mostrar un
+    // rótulo consulta /Widths por cada carácter y el mismo objeto se repite.
+    if (!it->cache_ancho_valido || it->cache_ancho_obj != f) {
+        const PdfObj *first = dget(it, f, "FirstChar");
+        const PdfObj *widths = dget(it, f, "Widths");
+        const PdfObj *miss = dget(it, f, "MissingWidth");
+        double falta = num_de(miss, 0);
+        int primero = 0, nw = 0;
+        if (widths && pdf_tipo(widths) == PDF_ARRAY && first && pdf_tipo(first) == PDF_NUM) {
+            // FirstChar es un código de 8 bits; fuera de [0,255] no hay anchura.
+            primero = entero_acotado(pdf_num(first, 0), 0, 255);
+            nw = pdf_array_len(widths);
         }
+        for (int i = 0; i < 256; i++) {
+            double w = 0;
+            int idx = i - primero;
+            if (nw > 0 && idx >= 0 && idx < nw) {
+                const PdfObj *o = resuelve(it, pdf_array_get(widths, idx));
+                if (o && pdf_tipo(o) == PDF_NUM) w = pdf_num(o, 0);
+            }
+            if (w == 0) w = falta;
+            if (w == 0) w = 500;
+            it->cache_ancho[i] = w;
+        }
+        it->cache_ancho_obj = f;
+        it->cache_ancho_valido = 1;
     }
-    if (w == 0) w = num_de(dget(it, f, "MissingWidth"), 0);
-    if (w == 0) w = 500;
-    return w;
+    return it->cache_ancho[code & 255];
 }
 
 static double ancho_type0(Interprete *it, const PdfObj *f, unsigned code) {
@@ -1672,7 +1873,8 @@ static void mostrar(Interprete *it, const unsigned char *s, size_t n) {
     // (matriz_mul compone como el producto de filas: el primer operando se
     // aplica antes que el segundo.)
     Matriz matriz = matriz_mul(matriz_mul(esc, e->tm), e->ctm);
-    int compuesta = fuente_type0(e->fuente_obj);
+    int compuesta = e->fuente_obj == it->cache_tf_obj ? it->cache_tf_type0
+                                                      : fuente_type0(e->fuente_obj);
     if (it->disp->texto) {
         Texto t;
         memset(&t, 0, sizeof t);
@@ -1791,6 +1993,8 @@ static void reconciliar_mascara(Interprete *it) {
         // estriado (/CA) sigue viajando en cada operación de trazo.
         g.alfa = it->estado.opacidad_r;
         g.caja = it->caja_clip;
+        g.ctm_local = it->estado.smask_ctm;
+        g.hay_bbox_local = 1;
         it->disp->grupo_inicio(it->ctx, &g);
     }
 }
@@ -1847,6 +2051,7 @@ static void aplica_extgstate(Interprete *it, const PdfObj *eg) {
         // La máscara abre y cierra un grupo propio (ver reconciliar_mascara).
         // El /BM y el /ca del ExtGState llegan al dispositivo en grupo_inicio.
         e->smask = o;
+        e->smask_ctm = e->ctm;
         const char *s = nombre_de(dget(it, o, "S"));
         e->smask_lum = !s || strcmp(s, "Alpha") != 0;
     } else if (o && pdf_tipo(o) == PDF_NOMBRE) {
@@ -1965,6 +2170,7 @@ static int empuja_marco(Interprete *it, const uint8_t *datos, size_t n,
     m->lex.pos = 0;
     m->lex.arena = &it->arena;
     m->lex.nombres = &it->nombres;
+    m->lex.datos_libres = datos_libres;
     m->recursos = recursos;
     m->cierra_q = cierra_q;
     m->cierra_grupo = cierra_grupo;
@@ -2002,7 +2208,26 @@ static void cierra_marco(Interprete *it) {
 
 static void hacer_xobject(Interprete *it, const char *nombre) {
     if (it->disp->saltando && it->disp->saltando(it->ctx)) return;
-    const PdfObj *xo = recurso(it, "XObject", nombre);
+    // Caché directa de 8 entradas: los diccionarios /Resources no cambian
+    // durante la vida de Interprete y `nombre` viene internado, así que
+    // (recursos del marco, puntero del nombre) identifica el recurso.
+    const PdfObj *rec_marco =
+        it->n_marcos > 0 ? it->marcos[it->n_marcos - 1].recursos : NULL;
+    unsigned h =
+        (unsigned)((((uintptr_t)nombre >> 3) ^ ((uintptr_t)rec_marco >> 4)) & 7u);
+    const PdfObj *xo;
+    if (it->cache_xo_rec[h] == rec_marco && it->cache_xo_ptr[h] != NULL &&
+        it->cache_xo_ptr[h] == (const unsigned char *)nombre &&
+        it->cache_xo_obj[h] != NULL) {
+        xo = it->cache_xo_obj[h];
+    } else {
+        xo = recurso(it, "XObject", nombre);
+        if (xo) {
+            it->cache_xo_rec[h] = rec_marco;
+            it->cache_xo_ptr[h] = (const unsigned char *)nombre;
+            it->cache_xo_obj[h] = xo;
+        }
+    }
     if (!xo) return;
     const char *sub = nombre_de(dget(it, xo, "Subtype"));
     if (sub && !strcmp(sub, "Image")) {
@@ -2045,7 +2270,35 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
 
     Rect caja = {0, 0, 0, 0};
     int hay_caja = rect_de(dget(it, xo, "BBox"), &caja);
+    int form_recortado = 0;
     if (hay_caja) {
+        Rect caja_pag = rect_transforma(e->ctm, caja);
+        Rect inter = rect_interseca(it->caja_clip, caja_pag);
+        if (rect_vacio_p(inter) || inter.x1 <= inter.x0 || inter.y1 <= inter.y0) {
+            if (datos_libres) free((void *)datos);
+            it->estado = it->pila_estado[n_estado_base];
+            it->n_estado = n_estado_base;
+            it->n_pila = n_pila_base;
+            it->n_recortes = it->estado.n_recortes;
+            it->caja_clip = it->estado.caja_clip;
+            arena_rebobina(&it->arena_clip, it->estado.marca_clip);
+            return;
+        }
+        double aw = caja_pag.x1 - caja_pag.x0, ah = caja_pag.y1 - caja_pag.y0;
+        if (aw > 0 && ah > 0) {
+            double iw = inter.x1 - inter.x0, ih = inter.y1 - inter.y0;
+            if (iw < aw * 0.90 || ih < ah * 0.90) form_recortado = 1;
+        }
+        // Si es un Form aislado sin máscara, se dibuja contra su propio /BBox
+        // sin recortarlo a la ventana del padre: así una copia parcialmente
+        // visible en un borde puede guardarse completa en la caché de texturas,
+        // y el dispositivo recorta al componer.
+        const PdfObj *grp_pre = dget(it, xo, "Group");
+        if (form_recortado && grp_pre && pdf_tipo(grp_pre) == PDF_DICT &&
+            bool_de(dget(it, grp_pre, "I"), 0) && !it->estado.smask) {
+            it->caja_clip = caja_pag;
+            form_recortado = 0;
+        }
         RutaContenido ru;
         memset(&ru, 0, sizeof ru);
         ru.caja = rect_vacio();
@@ -2078,8 +2331,19 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             Grupo gr;
             memset(&gr, 0, sizeof gr);
             const char *bm = nombre_de(dget(it, g, "BM"));
-            gr.fusion = bm ? bm : "Normal";
-            gr.alfa = it->estado.opacidad_r;
+            if (!it->mascara_actual) {
+                // Sin grupo de máscara exterior: el /BM y el /ca vigentes son
+                // los del grupo (el del Form si no hay estado que los fije).
+                gr.fusion = (it->estado.fusion && it->estado.fusion[0])
+                                ? it->estado.fusion
+                                : (bm ? bm : "Normal");
+                gr.alfa = it->estado.opacidad_r;
+            } else {
+                // reconciliar_mascara() ya abrió un grupo exterior con la
+                // máscara que lleva /BM y /ca: no se aplican otra vez aquí.
+                gr.fusion = "Normal";
+                gr.alfa = 1.0;
+            }
             gr.aislado = bool_de(dget(it, g, "I"), 0);
             gr.knockout = bool_de(dget(it, g, "K"), 0);
             gr.mascara = NULL;  // la máscara suave se entrega como grupo propio
@@ -2088,6 +2352,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             gr.bbox_local = caja;
             gr.hay_bbox_local = hay_caja;
             gr.ctm_local = e->ctm;
+            gr.recortado = form_recortado;
             it->disp->grupo_inicio(it->ctx, &gr);
             grupo = 1;
             // ISO 32000 11.6.4.4: en un grupo de transparencia, /ca, /CA y /BM
@@ -2232,27 +2497,36 @@ static int imagen_inline(Interprete *it, Lexico *l) {
 
 // ------------------------------------------------------------------ operadores
 
+// q y Q también los usa bucle_rapido(): el estado es un struct por valor
+// dentro de Interprete, así que &it->estado no cambia al restaurarlo.
+static void op_q(Interprete *it) {
+    empuja_estado(it);
+}
+
+static void op_Q(Interprete *it) {
+    // Suelo: el estado que guardó el Form al entrar. Un Q de más no puede
+    // sacar del estado del Form que lo contiene.
+    int suelo = it->n_marcos > 0 ? it->marcos[it->n_marcos - 1].n_estado_base : 0;
+    if (it->n_estado > suelo) {
+        it->n_estado--;
+        it->estado = it->pila_estado[it->n_estado];
+        it->n_recortes = it->estado.n_recortes;
+        it->caja_clip = it->estado.caja_clip;
+        arena_rebobina(&it->arena_clip, it->estado.marca_clip);
+        reconciliar_mascara(it);
+    }
+}
+
 static void ejecuta(Interprete *it, const Token *t) {
     Estado *e = &it->estado;
     switch (t->clave) {
     // ------------------------------------------------------------ estado
     case CLAVE1('q'):
-        empuja_estado(it);
+        op_q(it);
         break;
-    case CLAVE1('Q'): {
-        // Suelo: el estado que guardó el Form al entrar. Un Q de más no puede
-        // sacar del estado del Form que lo contiene.
-        int suelo = it->n_marcos > 0 ? it->marcos[it->n_marcos - 1].n_estado_base : 0;
-        if (it->n_estado > suelo) {
-            it->n_estado--;
-            it->estado = it->pila_estado[it->n_estado];
-            it->n_recortes = it->estado.n_recortes;
-            it->caja_clip = it->estado.caja_clip;
-            arena_rebobina(&it->arena_clip, it->estado.marca_clip);
-            reconciliar_mascara(it);
-        }
+    case CLAVE1('Q'):
+        op_Q(it);
         break;
-    }
     case CLAVE2('c', 'm'):
         if (it->n_pila >= 6) {
             Matriz m = {num_op(it, 6), num_op(it, 5), num_op(it, 4),
@@ -2387,8 +2661,32 @@ static void ejecuta(Interprete *it, const Token *t) {
         if (it->n_pila >= 2) {
             const Valor *v = valor_op(it, 2);
             if (v && v->tipo == V_NOMBRE) {
-                copia_nombre(e->fuente, sizeof e->fuente, (const char *)v->u.texto.p);
-                e->fuente_obj = recurso(it, "Font", (const char *)v->u.texto.p);
+                const unsigned char *nombre = v->u.texto.p;
+                const PdfObj *rec = it->n_marcos > 0
+                                        ? it->marcos[it->n_marcos - 1].recursos
+                                        : NULL;
+                // /F1 se repite millones de veces con los mismos recursos y el
+                // nombre viene internado: comparar el puntero basta, sin
+                // strlen ni strcmp, y cache_tf_len evita el strlen al copiar.
+                if (it->cache_tf_rec == rec && it->cache_tf_ptr == nombre) {
+                    memcpy(e->fuente, it->cache_tf_nombre, it->cache_tf_len + 1);
+                    e->fuente_obj = it->cache_tf_obj;
+                } else {
+                    size_t nn = strlen((const char *)nombre);
+                    copia_nombre(e->fuente, sizeof e->fuente, (const char *)nombre);
+                    e->fuente_obj = recurso(it, "Font", (const char *)nombre);
+                    if (nn < sizeof it->cache_tf_nombre) {
+                        memcpy(it->cache_tf_nombre, nombre, nn + 1);
+                        it->cache_tf_rec = rec;
+                        it->cache_tf_ptr = nombre;
+                        it->cache_tf_len = nn;
+                        it->cache_tf_obj = e->fuente_obj;
+                        it->cache_tf_type0 = fuente_type0(e->fuente_obj);
+                    } else {
+                        it->cache_tf_rec = NULL;  // nombre largo: sin caché
+                        it->cache_tf_ptr = NULL;
+                    }
+                }
             }
             e->tam_fuente = num_op(it, 1);
             it->n_pila -= 2;
@@ -2489,13 +2787,13 @@ static void ejecuta(Interprete *it, const Token *t) {
     // ------------------------------------------------------------ camino
     case CLAVE1('m'):
         if (it->n_pila >= 2) {
-            camino_mover(it, num_op(it, 2), num_op(it, 1));
+            camino_mover(it, num_operando(it, 2), num_operando(it, 1));
             it->n_pila -= 2;
         }
         break;
     case CLAVE1('l'):
         if (it->n_pila >= 2) {
-            camino_linea(it, num_op(it, 2), num_op(it, 1));
+            camino_linea(it, num_operando(it, 2), num_operando(it, 1));
             it->n_pila -= 2;
         }
         break;
@@ -2525,7 +2823,8 @@ static void ejecuta(Interprete *it, const Token *t) {
         break;
     case CLAVE2('r', 'e'):
         if (it->n_pila >= 4) {
-            camino_rect(it, num_op(it, 4), num_op(it, 3), num_op(it, 2), num_op(it, 1));
+            camino_rect(it, num_operando(it, 4), num_operando(it, 3),
+                        num_operando(it, 2), num_operando(it, 1));
             it->n_pila -= 4;
         }
         break;
@@ -2627,11 +2926,567 @@ static void ejecuta(Interprete *it, const Token *t) {
     }
 }
 
+// ------------------------------------------------------------------ bucle rápido
+//
+// Los flujos de los monstruos son millones de sentencias "números operador" con
+// la pila vacía. bucle_rapido reconoce las más comunes sin tokenizar: lee los
+// operandos directamente del flujo y ejecuta el operador, sin empujar Valores
+// ni construir Tokens. Lo que no reconoce vuelve a bucle() tal cual: los
+// números ya leídos se empujan a la pila y l->pos queda al inicio del token no
+// manejado, así que el intérprete general sigue desde ahí con el mismo estado
+// y el mismo recuento de operaciones.
+
+static int inicio_numero(unsigned char c) {
+    return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.';
+}
+
+// Lee un número decimal simple en [*pp, len) y lo deja en *out. Es la misma
+// gramática y el mismo redondeo que la fase rápida de lee_numero(): signo
+// opcional, dígitos enteros (hasta 15), punto opcional con hasta 9 decimales
+// (dígitos totales < 18) y terminador blanco, delimitador o fin. Si algo no
+// encaja (exponente, segundo punto, demasiados dígitos...), no consume nada y
+// devuelve 0: bucle() lo leerá con lee_numero() y hará lo mismo de siempre.
+static int numero_rapido(const uint8_t *datos, size_t len, size_t *pp, double *out) {
+    size_t pos = *pp;
+    int neg = 0;
+    if (pos < len) {
+        if (datos[pos] == '-') { neg = 1; pos++; }
+        else if (datos[pos] == '+') { pos++; }
+    }
+    uint64_t mant = 0;
+    int digitos = 0;
+    while (pos < len && digitos < 15) {
+        unsigned d = datos[pos] - '0';
+        if (d > 9) break;
+        mant = mant * 10u + d;
+        digitos++;
+        pos++;
+    }
+    if (pos < len && datos[pos] == '.' && digitos < 15) {
+        size_t q = pos + 1;
+        uint64_t m = mant;
+        int frac_f = 0;
+        while (q < len && frac_f < 9 && digitos + frac_f < 18) {
+            unsigned d = datos[q] - '0';
+            if (d > 9) break;
+            m = m * 10u + d;
+            frac_f++;
+            q++;
+        }
+        if (frac_f > 0 &&
+            (q >= len || ES_ESPACIO[datos[q]] || es_delimitador(datos[q]))) {
+            double v = (double)m / POT10[frac_f];
+            *out = neg ? -v : v;
+            *pp = q;
+            return 1;
+        }
+        return 0;
+    }
+    if (digitos > 0 &&
+        (pos >= len || ES_ESPACIO[datos[pos]] || es_delimitador(datos[pos]))) {
+        double v = (double)mant;
+        *out = neg ? -v : v;
+        *pp = pos;
+        return 1;
+    }
+    return 0;
+}
+
+// Decodifica un <hex> simple en out: solo dígitos hexadecimales y blancos,
+// cerrado con '>' antes del fin del flujo y de longitud <= max_out. Sigue la
+// regla de lee_cadena_hex(): los blancos se saltan y un número impar de dígitos
+// se completa con un cero final (nibble bajo). Si algo no encaja (otro
+// carácter, fin sin '>', demasiado largo) devuelve 0 sin consumir nada: quien
+// llama vuelve a bucle() con el flujo intacto.
+static int decodificar_hex_rapido(const uint8_t *p, const uint8_t *fin, uint8_t *out,
+                                  size_t max_out, size_t *out_len,
+                                  const uint8_t **fin_hex) {
+    const uint8_t *q = p + 1;  // tras '<'
+    int alto = -1;
+    size_t n = 0;
+    while (q < fin && *q != '>') {
+        if (ES_ESPACIO[*q]) {
+            q++;
+            continue;
+        }
+        int v = hex_valor(*q);
+        if (v < 0) return 0;
+        q++;
+        if (alto < 0) {
+            alto = v;
+        } else {
+            if (n >= max_out) return 0;
+            out[n++] = (uint8_t)((alto << 4) | v);
+            alto = -1;
+        }
+    }
+    if (q >= fin) return 0;  // sin '>' de cierre
+    if (alto >= 0) {
+        if (n >= max_out) return 0;
+        out[n++] = (uint8_t)(alto << 4);
+    }
+    *out_len = n;
+    *fin_hex = q + 1;
+    return 1;
+}
+
+// Devuelve los `nn` operandos ya leídos a la pila y deja l->pos en `salir`, el
+// token que bucle() debe interpretar (o volver a leer) a continuación.
+static void vuelca_y_sale(Interprete *it, Lexico *l, const double *nums, int nn,
+                          const uint8_t *salir) {
+    for (int k = 0; k < nn; k++) empuja_num(it, nums[k]);
+    it->operaciones += (int64_t)nn;
+    if (it->limite_operaciones > 0 && it->operaciones > it->limite_operaciones)
+        it->error = A_ERR_LIMITE;
+    l->pos = (size_t)(salir - l->datos);
+}
+
+static void bucle_rapido(Interprete *it, Marco *m) {
+    Lexico *l = &m->lex;
+    Estado *e = &it->estado;
+    const uint8_t *datos = l->datos;
+    const uint8_t *fin = datos + l->n;
+    const uint8_t *p = datos + l->pos;
+    double nums[6];
+    for (;;) {
+        while (p < fin && ES_ESPACIO[*p]) p++;
+        if (p >= fin || *p == '%') {
+            l->pos = (size_t)(p - datos);
+            return;
+        }
+        int nn = 0;
+        for (;;) {
+            const uint8_t *tok_ini = p;
+            if (p >= fin || !inicio_numero(*p)) break;
+            if (nn == 6) {
+                vuelca_y_sale(it, l, nums, nn, tok_ini);
+                return;
+            }
+            size_t off = (size_t)(p - datos);
+            double v;
+            if (!numero_rapido(datos, l->n, &off, &v)) {
+                vuelca_y_sale(it, l, nums, nn, tok_ini);
+                return;
+            }
+            p = datos + off;
+            nums[nn++] = v;
+            while (p < fin && ES_ESPACIO[*p]) p++;
+        }
+        // Camino inline /Name num Tf: solo si la fuente ya está en la caché de
+        // Tf (el mismo /F1 repetido millones de veces). Si algo no encaja no se
+        // consume nada: bucle() lo procesa token a token y puebla la caché.
+        if (nn == 0 && p < fin && *p == '/') {
+            const uint8_t *stmt_ini = p;
+            const uint8_t *nom = p + 1;
+            const uint8_t *q = nom;
+            while (q < fin && !ES_ESPACIO[*q] && !es_delimitador(*q)) q++;
+            size_t nlen = (size_t)(q - nom);
+            const PdfObj *rec =
+                it->n_marcos > 0 ? it->marcos[it->n_marcos - 1].recursos : NULL;
+            // Camino inline /DeviceRGB cs|CS: el espacio de color más repetido
+            // se fija sin pasar por la pila. Deja el mismo estado que op_cs()
+            // tras analiza_espacio_valor() de /DeviceRGB: Espacio a cero con
+            // ESP_RGB y 3 componentes.
+            if (nlen == 9 && !memchr(nom, '#', nlen) && memcmp(nom, "DeviceRGB", 9) == 0) {
+                const uint8_t *r = q;
+                while (r < fin && ES_ESPACIO[*r]) r++;
+                const uint8_t *op2 = r;
+                while (r < fin && !ES_ESPACIO[*r] && !es_delimitador(*r)) r++;
+                size_t oplen2 = (size_t)(r - op2);
+                int trazo = -1;
+                if (oplen2 == 2 && op2[0] == 'c' && op2[1] == 's') trazo = 0;
+                else if (oplen2 == 2 && op2[0] == 'C' && op2[1] == 'S') trazo = 1;
+                if (trazo >= 0) {
+                    if (it->limite_operaciones > 0 &&
+                        (uint64_t)it->operaciones + 2u >
+                            (uint64_t)it->limite_operaciones) {
+                        l->pos = (size_t)(stmt_ini - datos);
+                        return;
+                    }
+                    Espacio esp;
+                    memset(&esp, 0, sizeof esp);
+                    esp.tipo = ESP_RGB;
+                    esp.componentes = 3;
+                    if (trazo) e->esp_trazo = esp;
+                    else e->esp_relleno = esp;
+                    it->operaciones += 2;
+                    p = r;
+                    continue;
+                }
+            }
+            if (memchr(nom, '#', nlen) || nlen == 0 ||
+                nlen >= sizeof it->cache_tf_nombre || it->cache_tf_rec != rec ||
+                it->cache_tf_ptr == NULL || nlen != it->cache_tf_len ||
+                memcmp(nom, it->cache_tf_nombre, nlen) != 0) {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            size_t off = (size_t)(q - datos);
+            double tam;
+            if (!numero_rapido(datos, l->n, &off, &tam)) {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            q = datos + off;
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            const uint8_t *op2 = q;
+            while (q < fin && !ES_ESPACIO[*q] && !es_delimitador(*q)) q++;
+            if ((size_t)(q - op2) != 2 || op2[0] != 'T' || op2[1] != 'f') {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            if (it->limite_operaciones > 0 &&
+                (uint64_t)it->operaciones + 3u > (uint64_t)it->limite_operaciones) {
+                l->pos = (size_t)(stmt_ini - datos);
+                return;
+            }
+            memcpy(e->fuente, it->cache_tf_nombre, it->cache_tf_len + 1);
+            e->fuente_obj = it->cache_tf_obj;
+            e->tam_fuente = tam;
+            it->operaciones += 3;
+            p = q;
+            if (it->error != A_OK) {
+                l->pos = (size_t)(p - datos);
+                return;
+            }
+            continue;
+        }
+        // Camino inline (literal simple) Tj: sin paréntesis anidados, escapes
+        // ni CR es un tramo del flujo, y mostrar() lo consume en el acto (no lo
+        // guarda), igual que la ruta sin copia de lee_cadena_literal().
+        if (nn == 0 && p < fin && *p == '(') {
+            const uint8_t *stmt_ini = p;
+            const uint8_t *q = p + 1;
+            while (q < fin && *q != ')' && *q != '(' && *q != '\\' && *q != '\r') q++;
+            if (q >= fin || *q != ')') {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            const uint8_t *str_ini = p + 1;
+            size_t str_len = (size_t)(q - str_ini);
+            q++;
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            const uint8_t *op2 = q;
+            while (q < fin && !ES_ESPACIO[*q] && !es_delimitador(*q)) q++;
+            if ((size_t)(q - op2) != 2 || op2[0] != 'T' || op2[1] != 'j') {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            if (it->limite_operaciones > 0 &&
+                (uint64_t)it->operaciones + 2u > (uint64_t)it->limite_operaciones) {
+                l->pos = (size_t)(stmt_ini - datos);
+                return;
+            }
+            mostrar(it, str_ini, str_len);
+            it->operaciones += 2;
+            p = q;
+            if (it->error != A_OK) {
+                l->pos = (size_t)(p - datos);
+                return;
+            }
+            continue;
+        }
+        // Camino inline <hex> Tj: hex simple que cabe en la pila; mostrar() lo
+        // consume en el acto, como la cadena literal de arriba.
+        if (nn == 0 && p < fin && *p == '<' && p + 1 < fin && p[1] != '<') {
+            const uint8_t *stmt_ini = p;
+            uint8_t hbuf[256];
+            size_t hlen = 0;
+            const uint8_t *q = p;
+            if (!decodificar_hex_rapido(p, fin, hbuf, sizeof hbuf, &hlen, &q)) {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            const uint8_t *op2 = q;
+            while (q < fin && !ES_ESPACIO[*q] && !es_delimitador(*q)) q++;
+            if ((size_t)(q - op2) != 2 || op2[0] != 'T' || op2[1] != 'j') {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            if (it->limite_operaciones > 0 &&
+                (uint64_t)it->operaciones + 2u > (uint64_t)it->limite_operaciones) {
+                l->pos = (size_t)(stmt_ini - datos);
+                return;
+            }
+            mostrar(it, hbuf, hlen);
+            it->operaciones += 2;
+            p = q;
+            if (it->error != A_OK) {
+                l->pos = (size_t)(p - datos);
+                return;
+            }
+            continue;
+        }
+        // Camino inline [ (cadena) ] TJ y [ <hex> ] TJ: un único elemento de
+        // cadena en el array, que mostrar_tj() dibujaría igual.
+        if (nn == 0 && p < fin && *p == '[') {
+            const uint8_t *stmt_ini = p;
+            const uint8_t *sptr;
+            size_t slen;
+            uint8_t hbuf[256];
+            const uint8_t *q = p + 1;
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            if (q < fin && *q == '(') {
+                const uint8_t *ini = q + 1;
+                const uint8_t *r = ini;
+                while (r < fin && *r != ')' && *r != '(' && *r != '\\' && *r != '\r') r++;
+                if (r >= fin || *r != ')') {
+                    vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                    return;
+                }
+                sptr = ini;
+                slen = (size_t)(r - ini);
+                q = r + 1;
+            } else if (q < fin && *q == '<' && q + 1 < fin && q[1] != '<') {
+                if (!decodificar_hex_rapido(q, fin, hbuf, sizeof hbuf, &slen, &q)) {
+                    vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                    return;
+                }
+                sptr = hbuf;
+            } else {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            if (q >= fin || *q != ']') {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            q++;
+            while (q < fin && ES_ESPACIO[*q]) q++;
+            const uint8_t *op2 = q;
+            while (q < fin && !ES_ESPACIO[*q] && !es_delimitador(*q)) q++;
+            if ((size_t)(q - op2) != 2 || op2[0] != 'T' || op2[1] != 'J') {
+                vuelca_y_sale(it, l, nums, nn, stmt_ini);
+                return;
+            }
+            if (it->limite_operaciones > 0 &&
+                (uint64_t)it->operaciones + 4u > (uint64_t)it->limite_operaciones) {
+                l->pos = (size_t)(stmt_ini - datos);
+                return;
+            }
+            mostrar(it, sptr, slen);
+            it->operaciones += 4;
+            p = q;
+            if (it->error != A_OK) {
+                l->pos = (size_t)(p - datos);
+                return;
+            }
+            continue;
+        }
+        if (p >= fin || *p == '%' || es_delimitador(*p)) {
+            vuelca_y_sale(it, l, nums, nn, p);
+            return;
+        }
+        const uint8_t *op = p;
+        while (p < fin && !ES_ESPACIO[*p] && !es_delimitador(*p)) p++;
+        size_t oplen = (size_t)(p - op);
+        // El límite se comprueba antes de ejecutar: si esta sentencia lo
+        // pasaría, se vuelca y bucle() lo aplica token a token como siempre.
+        if (it->limite_operaciones > 0 &&
+            (uint64_t)it->operaciones + (uint64_t)(nn + 1) >
+                (uint64_t)it->limite_operaciones) {
+            vuelca_y_sale(it, l, nums, nn, op);
+            return;
+        }
+        int hecho = 1;
+        if (oplen == 1) {
+            switch (op[0]) {
+            case 'm':
+                if (nn != 2) {
+                    hecho = 0;
+                } else if (e->ctm.b == 0.0 && e->ctm.c == 0.0) {
+                    it->actual = (Punto){nums[0], nums[1]};
+                    it->inicio = it->actual;
+                    Segmento *s = camino_reserva(it);
+                    if (s) {
+                        Punto q = {e->ctm.a * it->actual.x + e->ctm.e,
+                                   e->ctm.d * it->actual.y + e->ctm.f};
+                        s->tipo = SEG_MOVER;
+                        s->p0 = s->p1 = s->p2 = q;
+                        camino_extiende(it, q);
+                        it->camino.n++;
+                    }
+                } else {
+                    camino_mover(it, nums[0], nums[1]);
+                }
+                break;
+            case 'l':
+                if (nn != 2) {
+                    hecho = 0;
+                } else if (e->ctm.b == 0.0 && e->ctm.c == 0.0) {
+                    it->actual = (Punto){nums[0], nums[1]};
+                    Segmento *s = camino_reserva(it);
+                    if (s) {
+                        Punto q = {e->ctm.a * it->actual.x + e->ctm.e,
+                                   e->ctm.d * it->actual.y + e->ctm.f};
+                        s->tipo = SEG_LINEA;
+                        s->p0 = s->p1 = s->p2 = q;
+                        camino_extiende(it, q);
+                        it->camino.n++;
+                    }
+                } else {
+                    camino_linea(it, nums[0], nums[1]);
+                }
+                break;
+            case 'c':
+                if (nn == 6)
+                    camino_curva(it, nums[0], nums[1], nums[2], nums[3], nums[4],
+                                 nums[5], 0);
+                else
+                    hecho = 0;
+                break;
+            case 'h':
+                if (nn == 0) camino_cerrar(it);
+                else hecho = 0;
+                break;
+            case 'w':
+                if (nn == 1) e->grosor = nums[0];
+                else hecho = 0;
+                break;
+            case 'g':
+                if (nn == 1) {
+                    e->relleno = color_gris(nums[0]);
+                    e->hay_patron_r = 0;
+                } else {
+                    hecho = 0;
+                }
+                break;
+            case 'G':
+                if (nn == 1) e->trazo = color_gris(nums[0]);
+                else hecho = 0;
+                break;
+            case 'f':
+            case 'F':
+                if (nn == 0) pinta(it, 1, 0, 0, REGLA_NO_CERO);
+                else hecho = 0;
+                break;
+            case 'S':
+                if (nn == 0) pinta(it, 0, 1, 0, REGLA_NO_CERO);
+                else hecho = 0;
+                break;
+            case 's':
+                if (nn == 0) pinta(it, 0, 1, 1, REGLA_NO_CERO);
+                else hecho = 0;
+                break;
+            case 'n':
+                if (nn == 0) pinta(it, 0, 0, 0, REGLA_NO_CERO);
+                else hecho = 0;
+                break;
+            case 'q':
+                if (nn == 0) op_q(it);
+                else hecho = 0;
+                break;
+            case 'Q':
+                if (nn == 0) op_Q(it);
+                else hecho = 0;
+                break;
+            case 'W':
+                if (nn == 0) {
+                    e->hay_w = 1;
+                    e->regla_w = REGLA_NO_CERO;
+                } else {
+                    hecho = 0;
+                }
+                break;
+            default:
+                hecho = 0;
+                break;
+            }
+        } else if (oplen == 2) {
+            uint32_t clave = CLAVE2(op[0], op[1]);
+            if (clave == CLAVE2('f', '*')) {
+                if (nn == 0) pinta(it, 1, 0, 0, REGLA_PAR);
+                else hecho = 0;
+            } else if (clave == CLAVE2('r', 'e')) {
+                if (nn == 4) camino_rect(it, nums[0], nums[1], nums[2], nums[3]);
+                else hecho = 0;
+            } else if (clave == CLAVE2('r', 'g')) {
+                if (nn == 3) {
+                    e->relleno = color_rgb(nums[0], nums[1], nums[2]);
+                    e->hay_patron_r = 0;
+                } else {
+                    hecho = 0;
+                }
+            } else if (clave == CLAVE2('R', 'G')) {
+                if (nn == 3) e->trazo = color_rgb(nums[0], nums[1], nums[2]);
+                else hecho = 0;
+            } else if (clave == CLAVE2('T', 'm')) {
+                if (nn == 6)
+                    e->tm = e->tlm = (Matriz){nums[0], nums[1], nums[2],
+                                              nums[3], nums[4], nums[5]};
+                else
+                    hecho = 0;
+            } else if (clave == CLAVE2('T', 'd')) {
+                if (nn == 2) traslada_texto(e, nums[0], nums[1]);
+                else hecho = 0;
+            } else if (clave == CLAVE2('B', 'T')) {
+                if (nn == 0) e->tm = e->tlm = matriz_identidad();
+                else hecho = 0;
+            } else if (clave == CLAVE2('E', 'T')) {
+                if (nn != 0) hecho = 0;
+            } else if (clave == CLAVE2('s', 'c')) {
+                if (nn == 3 && !e->esp_relleno.patron &&
+                    e->esp_relleno.tipo == ESP_RGB && e->esp_relleno.componentes == 3) {
+                    e->relleno = color_rgb(nums[0], nums[1], nums[2]);
+                    e->hay_patron_r = 0;
+                } else {
+                    hecho = 0;
+                }
+            } else if (clave == CLAVE2('S', 'C')) {
+                if (nn == 3 && !e->esp_trazo.patron && e->esp_trazo.tipo == ESP_RGB &&
+                    e->esp_trazo.componentes == 3)
+                    e->trazo = color_rgb(nums[0], nums[1], nums[2]);
+                else
+                    hecho = 0;
+            } else {
+                hecho = 0;
+            }
+        } else if (oplen == 3) {
+            uint32_t clave = CLAVE3(op[0], op[1], op[2]);
+            if (clave == CLAVE3('s', 'c', 'n')) {
+                if (nn == 3 && !e->esp_relleno.patron &&
+                    e->esp_relleno.tipo == ESP_RGB && e->esp_relleno.componentes == 3) {
+                    e->relleno = color_rgb(nums[0], nums[1], nums[2]);
+                    e->hay_patron_r = 0;
+                } else {
+                    hecho = 0;
+                }
+            } else if (clave == CLAVE3('S', 'C', 'N')) {
+                if (nn == 3 && !e->esp_trazo.patron && e->esp_trazo.tipo == ESP_RGB &&
+                    e->esp_trazo.componentes == 3)
+                    e->trazo = color_rgb(nums[0], nums[1], nums[2]);
+                else
+                    hecho = 0;
+            } else {
+                hecho = 0;
+            }
+        } else {
+            hecho = 0;
+        }
+        if (!hecho) {
+            vuelca_y_sale(it, l, nums, nn, op);
+            return;
+        }
+        it->operaciones += (int64_t)(nn + 1);
+        if (it->error != A_OK) {
+            l->pos = (size_t)(p - datos);
+            return;
+        }
+    }
+}
+
 // ------------------------------------------------------------------ bucle
 
 static void bucle(Interprete *it) {
     while (it->n_marcos > 0 && it->error == A_OK) {
         Marco *m = &it->marcos[it->n_marcos - 1];
+        if (it->n_pila == 0 && m->lex.pos < m->lex.n) {
+            bucle_rapido(it, m);
+            if (it->error != A_OK) break;
+        }
         Token t;
         int r = lexico_siguiente(&m->lex, &t);
         if (r < 0) {
@@ -2731,9 +3586,13 @@ static void termina(Interprete *it) {
     free(it->nombres.tabla);
     it->nombres.tabla = NULL;
     suelta_fuentes_texto(it);
+    free(it->camino_buf);
+    it->camino_buf = NULL;
+    it->camino_cap = 0;
+    it->camino.seg = NULL;
+    it->camino.cap = 0;
     arena_suelta(&it->arena_texto);
     arena_suelta(&it->arena_clip);
-    arena_suelta(&it->arena_camino);
     arena_suelta(&it->arena);
     cache_suelta(&it->cache);
     free(it->marcos);
@@ -2759,10 +3618,12 @@ AEstado contenido_ejecutar(PdfDoc *documento, PdfPagina *pagina,
     if (contenido && n_contenido)
         empuja_marco(&it, contenido, n_contenido, recursos, 0, 0, 0, 0, 0, 0);
     bucle(&it);
-    // El contenido de página lo libera quien lo pidió, haya acabado bien o mal.
-    free(contenido);
     AEstado resultado = it.error;
     termina(&it);
+    // El contenido de página lo libera quien lo pidió, haya acabado bien o mal.
+    // Se suelta después de termina(): las cadenas del lexico pueden apuntar
+    // dentro de él (caso común sin copia) y el cierre de marcos aún las usa.
+    free(contenido);
     return resultado;
 }
 

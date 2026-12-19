@@ -254,6 +254,11 @@ static inline unsigned desmultiplica(unsigned c, unsigned a) {
 // Una fila de bytes RGBA premultiplicados: d = s + d*(255 - alfa(s))/255.
 static void normal_fila_escalar(uint8_t *d, const uint8_t *s, size_t bytes) {
     for (size_t i = 0; i < bytes; i += 4) {
+        if ((s[i + 0] | s[i + 1] | s[i + 2] | s[i + 3]) == 0) continue;
+        if (s[i + 3] == 255u) {
+            memcpy(d + i, s + i, 4);
+            continue;
+        }
         unsigned inv = 255u - s[i + 3];
         d[i + 0] = (uint8_t)(s[i + 0] + div255(d[i + 0] * inv));
         d[i + 1] = (uint8_t)(s[i + 1] + div255(d[i + 1] * inv));
@@ -397,7 +402,17 @@ static void mezcla_fila_8(uint8_t *d, const uint8_t *s, int ancho, unsigned k,
     int separable = modo < TRANS_TONO;
     const uint8_t *tabla = separable ? lut_fusion[modo] : NULL;
     for (int x = 0; x < ancho; x++) {
+        if ((s[0] | s[1] | s[2] | s[3]) == 0) {
+            d += 4;
+            s += 4;
+            continue;
+        }
         unsigned f = m ? div255(k * m[x]) : k;
+        if (f == 0u) {
+            d += 4;
+            s += 4;
+            continue;
+        }
         unsigned ss[4];
         if (f == 255) {
             ss[0] = s[0];
@@ -409,6 +424,20 @@ static void mezcla_fila_8(uint8_t *d, const uint8_t *s, int ancho, unsigned k,
         }
         unsigned ab = d[3];
         unsigned as = ss[3];
+        if ((ss[0] | ss[1] | ss[2] | as) == 0u) {
+            d += 4;
+            s += 4;
+            continue;
+        }
+        if ((d[0] | d[1] | d[2] | ab) == 0u) {
+            d[0] = (uint8_t)ss[0];
+            d[1] = (uint8_t)ss[1];
+            d[2] = (uint8_t)ss[2];
+            d[3] = (uint8_t)as;
+            d += 4;
+            s += 4;
+            continue;
+        }
         unsigned iab = 255u - ab;
         unsigned ias = 255u - as;
         unsigned cr[3];
@@ -706,13 +735,25 @@ MascaraSuave trans_mascara_de_lienzo(LienzoTrans *l, int ancho, int alto, int lu
     if (ancho > l->ancho) ancho = l->ancho;
     if (alto > l->alto) alto = l->alto;
     if (ancho <= 0 || alto <= 0) return m;
-    for (int y = 0; y < alto; y++) {
-        uint8_t *f = l->datos + (ptrdiff_t)y * l->zancada;
-        // El valor se escribe en el primer byte del píxel x, que ya se leyó:
-        // x <= 4x, así que nunca pisa un píxel que falte por leer.
-        for (int x = 0; x < ancho; x++) {
-            const uint8_t *p = f + (size_t)x * 4;
-            f[x] = luminancia ? trans_luminancia(p[0], p[1], p[2]) : p[3];
+    if (luminancia) {
+        for (int y = 0; y < alto; y++) {
+            uint8_t *f = l->datos + (ptrdiff_t)y * l->zancada;
+            // El valor se escribe en el primer byte del píxel x, que ya se leyó:
+            // x <= 4x, así que nunca pisa un píxel que falte por leer.
+            for (int x = 0; x < ancho; x++) {
+                const uint8_t *p = f + (size_t)x * 4;
+                f[x] = trans_luminancia(p[0], p[1], p[2]);
+            }
+        }
+    } else {
+        for (int y = 0; y < alto; y++) {
+            uint8_t *f = l->datos + (ptrdiff_t)y * l->zancada;
+            // El valor se escribe en el primer byte del píxel x, que ya se leyó:
+            // x <= 4x, así que nunca pisa un píxel que falte por leer.
+            for (int x = 0; x < ancho; x++) {
+                const uint8_t *p = f + (size_t)x * 4;
+                f[x] = p[3];
+            }
         }
     }
     m.ancho = ancho;
@@ -817,25 +858,42 @@ static void escala_fila_f(float *d, const float *s, int ancho, float k,
 static void mezcla_fila_f(float *d, const float *s, int ancho, float k,
                           const uint8_t *m, ModoFusion modo) {
     for (int x = 0; x < ancho; x++) {
+        if (s[0] == 0.f && s[1] == 0.f && s[2] == 0.f && s[3] == 0.f) {
+            d += 4;
+            s += 4;
+            continue;
+        }
         float f = m ? k * ((float)m[x] * (1.f / 255.f)) : k;
+        if (f == 0.f) {
+            d += 4;
+            s += 4;
+            continue;
+        }
         float ss[4];
         for (int c = 0; c < 4; c++) ss[c] = s[c] * f;
         float as = ss[3];
         float ab = d[3];
         if (as > 0.f) {
-            float cb[3], cs[3], b[3];
-            for (int c = 0; c < 3; c++) {
-                cb[c] = ab > 0.f ? d[c] / ab : 0.f;
-                cs[c] = ss[c] / as;
+            if (ab == 0.f && d[0] == 0.f && d[1] == 0.f && d[2] == 0.f) {
+                d[0] = ss[0];
+                d[1] = ss[1];
+                d[2] = ss[2];
+                d[3] = as;
+            } else {
+                float cb[3], cs[3], b[3];
+                for (int c = 0; c < 3; c++) {
+                    cb[c] = ab > 0.f ? d[c] / ab : 0.f;
+                    cs[c] = ss[c] / as;
+                }
+                fusion_color(modo, cb, cs, b);
+                for (int c = 0; c < 3; c++) {
+                    float v = b[c];
+                    if (v < 0.f) v = 0.f;
+                    else if (v > 1.f) v = 1.f;
+                    d[c] = ss[c] * (1.f - ab) + d[c] * (1.f - as) + as * ab * v;
+                }
+                d[3] = as + ab * (1.f - as);
             }
-            fusion_color(modo, cb, cs, b);
-            for (int c = 0; c < 3; c++) {
-                float v = b[c];
-                if (v < 0.f) v = 0.f;
-                else if (v > 1.f) v = 1.f;
-                d[c] = ss[c] * (1.f - ab) + d[c] * (1.f - as) + as * ab * v;
-            }
-            d[3] = as + ab * (1.f - as);
         }
         d += 4;
         s += 4;

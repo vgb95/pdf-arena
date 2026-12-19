@@ -30,6 +30,7 @@
 #include "pdf.h"
 
 #include <limits.h>
+#include <stdint.h>
 
 // contenido.h, fuente.h y raster.h tienen cada uno su tipo Ruta, y contenido.h
 // y raster.h su ReglaRelleno. Se incluyen con nombres distintos para que
@@ -64,8 +65,8 @@
 
 #define ESTADO_INICIAL 64
 #define GRUPOS_INICIAL 16
-#define LIENZOS_LIBRES_MAX 8
-#define FILAS_POR_BANDA 128
+#define LIENZOS_LIBRES_MAX 16
+#define FILAS_POR_BANDA 64
 #define BANDAS_MAX 16
 #define LADO_MAX 1000000  // tope de píxeles por lado al convertir una caja
 #define FUNCION_MAX_DIM 8
@@ -234,6 +235,7 @@ typedef struct {
     SombraPdf datos;
     FuncionPdf *funcion;
     int ncomp;
+    int es_malla5;
     Matriz matriz;
 } SombraGuardada;
 
@@ -289,6 +291,10 @@ struct DispositivoAnacleto {
     int n_patrones, cap_patrones;
     int solo_media;           // 1 mientras se calcula el color medio de una celda
     int profundidad_mascara;  // /SMask que se están pintando ahora mismo
+    Lienzo *media_lienzo;     // lienzo 32×32 reutilizado para el color medio
+    Pintor *media_pincel;     // pintor aparcado de media_lienzo
+    uint8_t *afin_buf;        // búfer reutilizado por textura_componer_afin
+    size_t afin_cap;
     // Caché de texturas de grupos repetidos.
     Textura *texturas;
     int n_texturas, cap_texturas;
@@ -304,6 +310,25 @@ struct DispositivoAnacleto {
 #ifdef ANACLETO_PRUEBAS
     unsigned long texturas_reutilizadas;  // para comprobar que la caché se usa
 #endif
+    // Acumulador incremental de recortes circulares consecutivos seguidos de
+    // rellenos opacos (coste O(W*H) total en vez de O(N*W*H)).
+    int ult_circ_valido;
+    double ult_circ_cx, ult_circ_cy, ult_circ_r;
+    int circ_activo;
+    int circ_w, circ_h;
+    int circ_y0, circ_y1;
+    uint32_t circ_color;
+    size_t circ_n_clips;
+    Lienzo *circ_destino;
+    float *circ_l, *circ_r;
+    // Pintores reutilizables por banda (evita miles de pintor_nuevo/libre en líneas).
+    Pintor *pintores_banda[BANDAS_MAX];
+    Lienzo *pintores_banda_lienzo[BANDAS_MAX];
+    // Caché de un solo elemento para mallas tipo 5 reutilizadas (p. ej. como /SMask).
+    const PdfObj *sombra_cache_obj;
+    Matriz sombra_cache_m;
+    int sombra_cache_w, sombra_cache_h;
+    uint8_t *sombra_cache_datos;
     AEstado ultimo_error;    // primer fallo de dibujo no fatal (la vtable no devuelve estado)
 };
 
@@ -323,6 +348,7 @@ typedef struct {
     double fase;
     int extremo, union_;
     double inglete;
+    DispositivoAnacleto *dev;
 } TareaBanda;
 
 // ------------------------------------------------------------------ geometría
@@ -373,6 +399,13 @@ static double matriz_escala(Matriz m) {
     double sx = hypot(m.a, m.b);
     double sy = hypot(m.c, m.d);
     return sx > sy ? sx : sy;
+}
+
+// Igualdad exacta de matrices comparando campo a campo: -0.0 == +0.0, así que
+// una cm partida en dos por Pluma no invalida la caché de sombras.
+static inline int matriz_igual(Matriz a, Matriz b) {
+    return a.a == b.a && a.b == b.b && a.c == b.c &&
+           a.d == b.d && a.e == b.e && a.f == b.f;
 }
 
 // Color premultiplicado por un alfa adicional en [0,1].
@@ -454,9 +487,13 @@ void dispositivo_guardar(Dispositivo *base) {
     estado_empujar(d);
 }
 
+static void circ_flush(DispositivoAnacleto *d);
+
 void dispositivo_restaurar(Dispositivo *base) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!d || d->n_estado <= 1) return;
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     d->n_estado--;
 }
 
@@ -527,6 +564,17 @@ static Lienzo *lienzo_tomar(DispositivoAnacleto *d, int ancho, int alto, Pintor 
     return lienzo_nuevo(ancho, alto);
 }
 
+static void pintores_banda_olvidar(DispositivoAnacleto *d, const Lienzo *l) {
+    if (!d || !l) return;
+    for (int i = 0; i < BANDAS_MAX; i++) {
+        if (d->pintores_banda_lienzo[i] == l) {
+            pintor_libre(d->pintores_banda[i]);
+            d->pintores_banda[i] = NULL;
+            d->pintores_banda_lienzo[i] = NULL;
+        }
+    }
+}
+
 // Aparca un lienzo de grupo con su zona sucia y su pintor. Si la reserva está
 // llena, se liberan los dos.
 static void lienzo_devolver(DispositivoAnacleto *d, Lienzo *l, Rect sucio, Pintor *pincel) {
@@ -535,6 +583,7 @@ static void lienzo_devolver(DispositivoAnacleto *d, Lienzo *l, Rect sucio, Pinto
         return;
     }
     if (d->n_libres >= LIENZOS_LIBRES_MAX) {
+        pintores_banda_olvidar(d, l);
         pintor_libre(pincel);
         lienzo_libre(l);
         return;
@@ -543,6 +592,7 @@ static void lienzo_devolver(DispositivoAnacleto *d, Lienzo *l, Rect sucio, Pinto
         int nc = d->cap_libres ? d->cap_libres * 2 : 4;
         LienzoLibre *p = a_realloc(d->libres, (size_t)nc * sizeof *p);
         if (!p) {
+            pintores_banda_olvidar(d, l);
             pintor_libre(pincel);
             lienzo_libre(l);
             return;
@@ -865,11 +915,26 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
     int dx0 = (int)floor(area.x0 - d->origen.x);
     int dy0 = (int)floor(area.y0 - d->origen.y);
     uint8_t tmp_pila[4096 * 4];
-    uint8_t *tmp = ((size_t)w * (size_t)h <= 4096)
-                       ? tmp_pila
-                       : a_calloc((size_t)w * (size_t)h, 4);
-    if (!tmp) return;
-    if (tmp == tmp_pila) memset(tmp_pila, 0, (size_t)w * (size_t)h * 4);
+    uint8_t *tmp;
+    int tmp_en_pila = (size_t)w * (size_t)h <= 4096;
+    if (tmp_en_pila) {
+        tmp = tmp_pila;
+        memset(tmp_pila, 0, (size_t)w * (size_t)h * 4);
+    } else {
+        size_t npix = (size_t)w * (size_t)h;
+        if (h > 0 && npix / (size_t)h != (size_t)w) return;
+        if (npix > SIZE_MAX / 4u) return;
+        size_t need = npix * 4u;
+        if (need > d->afin_cap) {
+            uint8_t *nbuf = a_realloc(d->afin_buf, need);
+            if (!nbuf) return;
+            d->afin_buf = nbuf;
+            d->afin_cap = need;
+        }
+        tmp = d->afin_buf;
+        if (!tmp) return;
+        memset(tmp, 0, need);
+    }
     double sx_f = (double)tw / bw;
     double sy_f = (double)th / bh;
     for (int fy = 0; fy < h; fy++) {
@@ -880,29 +945,83 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
         double dtx = inv.a * sx_f;
         double dty = inv.b * sy_f;
         uint8_t *out = tmp + (size_t)fy * (size_t)w * 4;
-        for (int fx = 0; fx < w; fx++, tx += dtx, ty += dty, out += 4) {
-            if (tx < -0.5 || tx >= (double)tw - 0.5 || ty < -0.5 || ty >= (double)th - 0.5)
-                continue;
-            int x0 = (int)floor(tx), y0 = (int)floor(ty);
-            float fxf = (float)(tx - x0), fyf = (float)(ty - y0);
-            int x1 = x0 + 1, y1 = y0 + 1;
-            if (x0 < 0) { x0 = 0; fxf = 0.0f; }
-            if (x0 >= tw) x0 = tw - 1;
-            if (x1 < 0) x1 = 0;
-            if (x1 >= tw) x1 = tw - 1;
-            if (y0 < 0) { y0 = 0; fyf = 0.0f; }
-            if (y0 >= th) y0 = th - 1;
-            if (y1 < 0) y1 = 0;
-            if (y1 >= th) y1 = th - 1;
-            const uint8_t *p00 = datos + (size_t)y0 * (size_t)tpaso + (size_t)x0 * 4;
-            const uint8_t *p10 = datos + (size_t)y0 * (size_t)tpaso + (size_t)x1 * 4;
-            const uint8_t *p01 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x0 * 4;
-            const uint8_t *p11 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x1 * 4;
-            for (int c = 0; c < 4; c++) {
-                float arriba = (float)p00[c] + (float)(p10[c] - p00[c]) * fxf;
-                float abajo = (float)p01[c] + (float)(p11[c] - p01[c]) * fxf;
-                float v = arriba + (abajo - arriba) * fyf;
-                out[c] = (uint8_t)(v + 0.5f);
+        int usar_fp = tw <= 16384 && th <= 16384 &&
+                      fabs(dtx) < 32768.0 && fabs(dty) < 32768.0 &&
+                      fabs(tx) < 1e9 && fabs(ty) < 1e9;
+        if (usar_fp) {
+            int64_t tx_fp = (int64_t)llround(tx * 65536.0);
+            int64_t ty_fp = (int64_t)llround(ty * 65536.0);
+            int64_t dtx_fp = (int64_t)llround(dtx * 65536.0);
+            int64_t dty_fp = (int64_t)llround(dty * 65536.0);
+            int64_t tw_max = ((int64_t)tw << 16) - 32768;
+            int64_t th_max = ((int64_t)th << 16) - 32768;
+            for (int fx = 0; fx < w; fx++, tx_fp += dtx_fp, ty_fp += dty_fp, out += 4) {
+                if (tx_fp < -32768 || tx_fp >= tw_max || ty_fp < -32768 || ty_fp >= th_max)
+                    continue;
+                int x0 = tx_fp < 0 ? -1 : (int)((uint64_t)tx_fp >> 16);
+                int y0 = ty_fp < 0 ? -1 : (int)((uint64_t)ty_fp >> 16);
+                unsigned fxf, fyf;
+                if (x0 < 0) {
+                    x0 = 0;
+                    fxf = 0;
+                } else {
+                    int64_t frac = tx_fp - ((int64_t)x0 << 16) + 128;
+                    fxf = frac < 0 ? 0u : (unsigned)((uint64_t)frac >> 8);
+                    if (fxf > 256u) fxf = 256u;
+                }
+                if (y0 < 0) {
+                    y0 = 0;
+                    fyf = 0;
+                } else {
+                    int64_t frac = ty_fp - ((int64_t)y0 << 16) + 128;
+                    fyf = frac < 0 ? 0u : (unsigned)((uint64_t)frac >> 8);
+                    if (fyf > 256u) fyf = 256u;
+                }
+                if (x0 >= tw) x0 = tw - 1;
+                if (y0 >= th) y0 = th - 1;
+                int x1 = x0 + 1, y1 = y0 + 1;
+                if (x1 < 0) x1 = 0;
+                if (x1 >= tw) x1 = tw - 1;
+                if (y1 < 0) y1 = 0;
+                if (y1 >= th) y1 = th - 1;
+                const uint8_t *p00 = datos + (size_t)y0 * (size_t)tpaso + (size_t)x0 * 4;
+                const uint8_t *p10 = datos + (size_t)y0 * (size_t)tpaso + (size_t)x1 * 4;
+                const uint8_t *p01 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x0 * 4;
+                const uint8_t *p11 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x1 * 4;
+                unsigned w00 = (256u - fxf) * (256u - fyf);
+                unsigned w10 = fxf * (256u - fyf);
+                unsigned w01 = (256u - fxf) * fyf;
+                unsigned w11 = fxf * fyf;
+                for (int c = 0; c < 4; c++) {
+                    out[c] = (uint8_t)((p00[c] * w00 + p10[c] * w10 + p01[c] * w01 +
+                                        p11[c] * w11 + 32768u) >> 16);
+                }
+            }
+        } else {
+            for (int fx = 0; fx < w; fx++, tx += dtx, ty += dty, out += 4) {
+                if (tx < -0.5 || tx >= (double)tw - 0.5 || ty < -0.5 || ty >= (double)th - 0.5)
+                    continue;
+                int x0 = (int)floor(tx), y0 = (int)floor(ty);
+                float fxf = (float)(tx - x0), fyf = (float)(ty - y0);
+                int x1 = x0 + 1, y1 = y0 + 1;
+                if (x0 < 0) { x0 = 0; fxf = 0.0f; }
+                if (x0 >= tw) x0 = tw - 1;
+                if (x1 < 0) x1 = 0;
+                if (x1 >= tw) x1 = tw - 1;
+                if (y0 < 0) { y0 = 0; fyf = 0.0f; }
+                if (y0 >= th) y0 = th - 1;
+                if (y1 < 0) y1 = 0;
+                if (y1 >= th) y1 = th - 1;
+                const uint8_t *p00 = datos + (size_t)y0 * (size_t)tpaso + (size_t)x0 * 4;
+                const uint8_t *p10 = datos + (size_t)y0 * (size_t)tpaso + (size_t)x1 * 4;
+                const uint8_t *p01 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x0 * 4;
+                const uint8_t *p11 = datos + (size_t)y1 * (size_t)tpaso + (size_t)x1 * 4;
+                for (int c = 0; c < 4; c++) {
+                    float arriba = (float)p00[c] + (float)(p10[c] - p00[c]) * fxf;
+                    float abajo = (float)p01[c] + (float)(p11[c] - p01[c]) * fxf;
+                    float v = arriba + (abajo - arriba) * fyf;
+                    out[c] = (uint8_t)(v + 0.5f);
+                }
             }
         }
     }
@@ -914,7 +1033,6 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
     paso.mascara = mascara;
     paso.aislado = 1;
     trans_componer(&destino, &paso, dx0, dy0);
-    if (tmp != tmp_pila) free(tmp);
 }
 
 // ------------------------------------------------------------------ pila de grupos
@@ -1000,24 +1118,46 @@ static Rect banda_de(const TareaBanda *t, int i) {
     return (Rect){t->recorte.x0, y0, t->recorte.x1, y1};
 }
 
+static Pintor *banda_pintor_de(const TareaBanda *t, int i, int *propio) {
+    if (t->dev && i >= 0 && i < BANDAS_MAX) {
+        if (t->dev->pintores_banda[i] && t->dev->pintores_banda_lienzo[i] == t->lienzo) {
+            *propio = 0;
+            return t->dev->pintores_banda[i];
+        }
+        if (t->dev->pintores_banda[i]) pintor_libre(t->dev->pintores_banda[i]);
+        Pintor *p = pintor_nuevo(t->lienzo);
+        t->dev->pintores_banda[i] = p;
+        t->dev->pintores_banda_lienzo[i] = p ? t->lienzo : NULL;
+        *propio = 0;
+        return p;
+    }
+    *propio = 1;
+    return pintor_nuevo(t->lienzo);
+}
+
 static void banda_rellenar(void *ctx, int i, int n) {
     (void)n;
     const TareaBanda *t = (const TareaBanda *)ctx;
-    Pintor *p = pintor_nuevo(t->lienzo);
+    int propio = 0;
+    Pintor *p = banda_pintor_de(t, i, &propio);
     if (!p) return;
+    Rect b = banda_de(t, i);
     pintor_matriz(p, t->m);
     pintor_color_relleno(p, t->color);
     pintor_color_trazo(p, t->color);
-    pintor_clip_rect(p, banda_de(t, i));
-    pintor_rellenar(p, t->ruta, (ReglaRelleno)t->regla);
-    pintor_libre(p);
+    pintor_clip_reiniciar(p);
+    pintor_clip_rect(p, b);
+    pintor_rellenar_rango(p, t->ruta, (ReglaRelleno)t->regla, (int)floor(b.y0), (int)ceil(b.y1));
+    if (propio) pintor_libre(p);
 }
 
 static void banda_trazar(void *ctx, int i, int n) {
     (void)n;
     const TareaBanda *t = (const TareaBanda *)ctx;
-    Pintor *p = pintor_nuevo(t->lienzo);
+    int propio = 0;
+    Pintor *p = banda_pintor_de(t, i, &propio);
     if (!p) return;
+    Rect b = banda_de(t, i);
     pintor_matriz(p, t->m);
     pintor_color_relleno(p, t->color);
     pintor_color_trazo(p, t->color);
@@ -1026,9 +1166,10 @@ static void banda_trazar(void *ctx, int i, int n) {
     pintor_extremo(p, (TipoExtremo)t->extremo);
     pintor_union(p, (TipoUnion)t->union_);
     pintor_limite_miter(p, t->inglete);
-    pintor_clip_rect(p, banda_de(t, i));
-    pintor_trazar(p, t->ruta);
-    pintor_libre(p);
+    pintor_clip_reiniciar(p);
+    pintor_clip_rect(p, b);
+    pintor_trazar_rango(p, t->ruta, (int)floor(b.y0), (int)ceil(b.y1));
+    if (propio) pintor_libre(p);
 }
 
 // Bandas en que se parte una forma: solo si cubre muchas filas y hay pool.
@@ -1061,6 +1202,269 @@ static Pintor *pincel_preparar(DispositivoAnacleto *d, Matriz m, Color color, do
     return p;
 }
 
+// ------------------------------------------------------------------ recortes circulares
+
+// Detecta si un camino transformado por `m` representa un círculo (4..16 arcos
+// Bézier cúbicos en cualquier sentido y con cualquier vértice inicial).
+static int ruta_es_circulo(const RutaContenido *r, Matriz m,
+                           double *ocx, double *ocy, double *orad) {
+    if (!r || r->n < 5 || r->n > 18) return 0;
+    if (r->seg[0].tipo != SEG_MOVER) return 0;
+    size_t k = r->n - 1;
+    if (r->seg[k].tipo == SEG_CERRAR) k--;
+    if (k < 4 || k > 16) return 0;
+    Punto pts[17];
+    pts[0] = matriz_aplica(m, r->seg[0].p0);
+    if (!isfinite(pts[0].x) || !isfinite(pts[0].y)) return 0;
+    double sx = 0.0, sy = 0.0;
+    for (size_t i = 1; i <= k; i++) {
+        if (r->seg[i].tipo != SEG_CURVA) return 0;
+        Punto p = matriz_aplica(m, r->seg[i].p2);
+        if (!isfinite(p.x) || !isfinite(p.y)) return 0;
+        pts[i] = p;
+        sx += p.x;
+        sy += p.y;
+    }
+    // El punto final debe cerrar sobre el inicial (distancia al cuadrado: sin hypot).
+    double dx0 = pts[k].x - pts[0].x, dy0 = pts[k].y - pts[0].y;
+    double cx = sx / (double)k, cy = sy / (double)k;
+    double r2 = (pts[0].x - cx) * (pts[0].x - cx) + (pts[0].y - cy) * (pts[0].y - cy);
+    if (!(r2 >= 0.25) || !isfinite(r2)) return 0;
+    double rad = sqrt(r2);
+    double tol = rad * 0.004;
+    if (tol < 0.25) tol = 0.25;
+    double rmin = rad - tol, rmax = rad + tol;
+    double rmin2 = rmin > 0.0 ? rmin * rmin : 0.0;
+    double rmax2 = rmax * rmax;
+    if (dx0 * dx0 + dy0 * dy0 > tol * tol) return 0;
+    for (size_t i = 0; i < k; i++) {
+        double ex = pts[i].x - cx, ey = pts[i].y - cy;
+        double d2 = ex * ex + ey * ey;
+        if (d2 < rmin2 || d2 > rmax2) return 0;
+        // Comprueba el punto medio t=0.5 de cada curva Bézier cúbica.
+        Punto c0 = matriz_aplica(m, r->seg[i + 1].p0);
+        Punto c1 = matriz_aplica(m, r->seg[i + 1].p1);
+        double mx = 0.125 * pts[i].x + 0.375 * c0.x + 0.375 * c1.x + 0.125 * pts[i + 1].x - cx;
+        double my = 0.125 * pts[i].y + 0.375 * c0.y + 0.375 * c1.y + 0.125 * pts[i + 1].y - cy;
+        double m2 = mx * mx + my * my;
+        if (m2 < rmin2 || m2 > rmax2) return 0;
+    }
+    *ocx = cx;
+    *ocy = cy;
+    *orad = rad;
+    return 1;
+}
+
+static inline uint32_t color_a_rgba8(Color c) {
+    float r = c.r < 0.0f ? 0.0f : (c.r > 1.0f ? 1.0f : c.r);
+    float g = c.g < 0.0f ? 0.0f : (c.g > 1.0f ? 1.0f : c.g);
+    float b = c.b < 0.0f ? 0.0f : (c.b > 1.0f ? 1.0f : c.b);
+    unsigned rb = (unsigned)(r * 255.0f + 0.5f);
+    unsigned gb = (unsigned)(g * 255.0f + 0.5f);
+    unsigned bb = (unsigned)(b * 255.0f + 0.5f);
+    return (UINT32_C(255) << 24) | (bb << 16) | (gb << 8) | rb;
+}
+
+static inline void mezclar_px_opaco(uint8_t *px, uint32_t rgba, float cov) {
+    if (cov <= 0.0f) return;
+    if (cov >= 0.999f) {
+        memcpy(px, &rgba, 4);
+        return;
+    }
+    float sr = (float)(rgba & 255u);
+    float sg = (float)((rgba >> 8) & 255u);
+    float sb = (float)((rgba >> 16) & 255u);
+    float ic = 1.0f - cov;
+    float r = cov * sr + ic * px[0] + 0.5f;
+    float g = cov * sg + ic * px[1] + 0.5f;
+    float b = cov * sb + ic * px[2] + 0.5f;
+    float a = cov * 255.0f + ic * px[3] + 0.5f;
+    px[0] = (uint8_t)(r > 255.0f ? 255.0f : r);
+    px[1] = (uint8_t)(g > 255.0f ? 255.0f : g);
+    px[2] = (uint8_t)(b > 255.0f ? 255.0f : b);
+    px[3] = (uint8_t)(a > 255.0f ? 255.0f : a);
+}
+
+static void circ_pintar_tramo(uint8_t *fila, int w, float x0, float x1, uint32_t rgba) {
+    if (x0 < 0.0f) x0 = 0.0f;
+    if (x1 > (float)w) x1 = (float)w;
+    if (!(x1 > x0)) return;
+    int i0 = (int)x0;
+    int i1 = (int)x1;
+    if (i0 == i1) {
+        if (i0 < w) mezclar_px_opaco(fila + i0 * 4, rgba, x1 - x0);
+        return;
+    }
+    int ini = i0;
+    if (x0 > (float)i0) {
+        mezclar_px_opaco(fila + i0 * 4, rgba, (float)(i0 + 1) - x0);
+        ini = i0 + 1;
+    }
+    int fin = i1 < w ? i1 : w;
+    for (int x = ini; x < fin; x++) memcpy(fila + x * 4, &rgba, 4);
+    if (i1 < w && x1 > (float)i1)
+        mezclar_px_opaco(fila + i1 * 4, rgba, x1 - (float)i1);
+}
+
+static void circ_flush(DispositivoAnacleto *d) {
+    if (!d || !d->circ_activo) return;
+    Lienzo *l = d->circ_destino;
+    if (l && lienzo_formato(l) == LIENZO_U8) {
+        uint8_t *base = lienzo_datos(l);
+        int paso = lienzo_paso(l);
+        int w = d->circ_w;
+        uint32_t rgba = d->circ_color;
+        for (int y = d->circ_y0; y <= d->circ_y1; y++) {
+            float wl = d->circ_l[y], wr = d->circ_r[y];
+            if (wr > wl) circ_pintar_tramo(base + (size_t)y * (size_t)paso, w, wl, wr, rgba);
+        }
+    }
+    d->circ_activo = 0;
+    d->circ_destino = NULL;
+    d->circ_n_clips = 0;
+}
+
+// ------------------------------------------------------------------ relleno subpíxel
+
+// Aplica ml a un punto: sin giro ni sesgo (transformación diagonal) basta un
+// producto por eje y la traslación.
+static inline Punto punto_lienzo(Matriz ml, Punto p) {
+    if (ml.b == 0.0 && ml.c == 0.0)
+        return (Punto){p.x * ml.a + ml.e, p.y * ml.d + ml.f};
+    return matriz_aplica(ml, p);
+}
+
+static int rellenar_pequeno(DispositivoAnacleto *d, Estado *e, const RutaContenido *r,
+                            int regla, Color c, Rect area) {
+    if (!d->destino || lienzo_formato(d->destino) != LIENZO_U8) return 0;
+    if (!r || r->n < 3 || r->n > 32) return 0;
+    double aw = area.x1 - area.x0, ah = area.y1 - area.y0;
+    if (!(aw <= 1.5 && ah <= 1.5)) return 0;
+    Matriz ml = matriz_lienzo(d, e);
+    Punto pts[33];
+    int np = 0;
+    for (size_t i = 0; i < r->n; i++) {
+        uint8_t t = r->seg[i].tipo;
+        if (t == SEG_CURVA) return 0;
+        if (t == SEG_CERRAR) break;
+        if (t == SEG_MOVER && i > 0) return 0;  // múltiples subcaminos -> ruta general
+        pts[np++] = punto_lienzo(ml, r->seg[i].p0);
+    }
+    if (np < 3) return 0;
+    // Área con signo (fórmula del cordón) en espacio del lienzo.
+    double area2 = 0.0;
+    for (int i = 0; i < np; i++) {
+        Punto a = pts[i], b = pts[(i + 1) % np];
+        area2 += a.x * b.y - b.x * a.y;
+    }
+    double a_abs = fabs(area2) * 0.5;
+    if (!(a_abs > 1e-6)) return 1;
+    Rect local = rect_trasladar(area, -d->origen.x, -d->origen.y);
+    int lw = lienzo_ancho(d->destino), lh = lienzo_alto(d->destino);
+    int ix0 = (int)floor(local.x0), iy0 = (int)floor(local.y0);
+    int ix1 = (int)floor(local.x1 - 1e-9), iy1 = (int)floor(local.y1 - 1e-9);
+    if (ix1 < ix0) ix1 = ix0;
+    if (iy1 < iy0) iy1 = iy0;
+    if (ix0 < 0) ix0 = 0;
+    if (iy0 < 0) iy0 = 0;
+    if (ix1 >= lw) ix1 = lw - 1;
+    if (iy1 >= lh) iy1 = lh - 1;
+    if (ix0 > ix1 || iy0 > iy1) return 1;
+    marcar_sucio(d, area);
+    uint8_t *datos = lienzo_datos(d->destino);
+    int paso = lienzo_paso(d->destino);
+    float cr = c.r < 0.0f ? 0.0f : (c.r > 1.0f ? 1.0f : c.r);
+    float cg = c.g < 0.0f ? 0.0f : (c.g > 1.0f ? 1.0f : c.g);
+    float cb = c.b < 0.0f ? 0.0f : (c.b > 1.0f ? 1.0f : c.b);
+    float ca = c.a < 0.0f ? 0.0f : (c.a > 1.0f ? 1.0f : c.a);
+    if (ca <= 0.0f) return 1;
+
+    if (ix0 == ix1 && iy0 == iy1) {
+        double cov = a_abs > 1.0 ? 1.0 : a_abs;
+        float a = (float)(cov * (double)ca);
+        uint8_t *px = datos + (size_t)iy0 * (size_t)paso + (size_t)ix0 * 4u;
+        float ic = 1.0f - a;
+        px[0] = (uint8_t)(a * cr * 255.0f + ic * px[0] + 0.5f);
+        px[1] = (uint8_t)(a * cg * 255.0f + ic * px[1] + 0.5f);
+        px[2] = (uint8_t)(a * cb * 255.0f + ic * px[2] + 0.5f);
+        px[3] = (uint8_t)(a * 255.0f + ic * px[3] + 0.5f);
+        return 1;
+    }
+    // Straddling 2..4 pixels: muestreo exacto 4x4 por píxel.
+    for (int y = iy0; y <= iy1; y++) {
+        for (int x = ix0; x <= ix1; x++) {
+            int hits = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                double py = (double)y + ((double)sy + 0.5) * 0.25;
+                for (int sx = 0; sx < 4; sx++) {
+                    double px_s = (double)x + ((double)sx + 0.5) * 0.25;
+                    int wind = 0;
+                    for (int i = 0; i < np; i++) {
+                        Punto p0 = pts[i], p1 = pts[(i + 1) % np];
+                        if (p0.y <= py) {
+                            if (p1.y > py &&
+                                (p1.x - p0.x) * (py - p0.y) - (px_s - p0.x) * (p1.y - p0.y) > 0.0)
+                                wind++;
+                        } else if (p1.y <= py &&
+                                   (p1.x - p0.x) * (py - p0.y) - (px_s - p0.x) * (p1.y - p0.y) < 0.0) {
+                            wind--;
+                        }
+                    }
+                    if (regla ? (wind & 1) : (wind != 0)) hits++;
+                }
+            }
+            if (!hits) continue;
+            float a = ((float)hits / 16.0f) * ca;
+            uint8_t *px = datos + (size_t)y * (size_t)paso + (size_t)x * 4u;
+            float ic = 1.0f - a;
+            px[0] = (uint8_t)(a * cr * 255.0f + ic * px[0] + 0.5f);
+            px[1] = (uint8_t)(a * cg * 255.0f + ic * px[1] + 0.5f);
+            px[2] = (uint8_t)(a * cb * 255.0f + ic * px[2] + 0.5f);
+            px[3] = (uint8_t)(a * 255.0f + ic * px[3] + 0.5f);
+        }
+    }
+    return 1;
+}
+
+// La ruta es exactamente un rectángulo alineado con los ejes (en cualquier
+// orden, sentido o esquina inicial): cubre tanto `re` como su expansión
+// `m l l l [h]` generada por Pluma.
+static int ruta_es_rectangulo(const RutaContenido *r) {
+    if (!r || !r->seg) return 0;
+    if (r->n != 4 && r->n != 5) return 0;
+    if (!rect_finito(r->caja)) return 0;
+    if (r->seg[0].tipo != SEG_MOVER || r->seg[1].tipo != SEG_LINEA ||
+        r->seg[2].tipo != SEG_LINEA || r->seg[3].tipo != SEG_LINEA)
+        return 0;
+    if (r->n == 5 && r->seg[4].tipo != SEG_CERRAR) return 0;
+    double x0 = r->caja.x0, y0 = r->caja.y0;
+    double x1 = r->caja.x1, y1 = r->caja.y1;
+    if (!(x1 > x0 && y1 > y0)) return 0;
+    const Punto esq[4] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+    unsigned mask = 0;
+    for (int i = 0; i < 4; i++) {
+        Punto p = r->seg[i].p0;
+        int hallado = -1;
+        for (int k = 0; k < 4 && hallado < 0; k++) {
+            if (fabs(p.x - esq[k].x) <= 1e-3 && fabs(p.y - esq[k].y) <= 1e-3)
+                hallado = k;
+        }
+        if (hallado < 0) return 0;
+        mask |= 1u << (unsigned)hallado;
+    }
+    return mask == 0xFu;
+}
+
+// Camino formado por miles de triángulos sueltos (como las agujas de ovillo):
+// raster.c ya paraleliza tanto la construcción como las franjas, así que no
+// conviene partirlo antes en bandas (evita hilos anidados y trabajo repetido).
+static inline int es_camino_agujas(const RutaContenido *r) {
+    return r && r->seg && r->n >= 49152 &&
+           r->seg[0].tipo == SEG_MOVER && r->seg[1].tipo == SEG_LINEA &&
+           r->seg[2].tipo == SEG_LINEA &&
+           (r->seg[3].tipo == SEG_MOVER || r->seg[3].tipo == SEG_CERRAR);
+}
+
 static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                      double opacidad, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
@@ -1070,11 +1474,141 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
     Rect area = rect_interseca(caja_transformada(r->caja, e->ctm),
                                recorte_operacion(d, e, clip));
     if (rect_vacio_p(area)) return;
+    Color c = color_con_alfa(color, opacidad);
+    // Ruta rápida incremental para recortes circulares seguidos de rellenos
+    // opacos que cubren el recorte activo.
+    if (c.a >= 0.999f && clip && clip->n > 0 && d->ult_circ_valido &&
+        lienzo_formato(d->destino) == LIENZO_U8 && d->origen.x == 0 && d->origen.y == 0) {
+        int lw = lienzo_ancho(d->destino), lh = lienzo_alto(d->destino);
+        Rect rbox = caja_transformada(r->caja, e->ctm);
+        int cubre = ruta_es_rectangulo(r) &&
+                    rbox.x0 <= area.x0 + 0.01 && rbox.y0 <= area.y0 + 0.01 &&
+                    rbox.x1 >= area.x1 - 0.01 && rbox.y1 >= area.y1 - 0.01;
+        if (cubre && lw > 0 && lh > 0 && lw <= 4096 && lh <= 4096) {
+            float cx = (float)d->ult_circ_cx, cy = (float)d->ult_circ_cy;
+            float rad = (float)d->ult_circ_r, r2 = rad * rad;
+            uint32_t rgba = color_a_rgba8(c);
+            if (d->circ_activo && d->circ_destino == d->destino &&
+                clip->n == d->circ_n_clips + 1 && d->circ_w == lw && d->circ_h == lh) {
+                uint8_t *dst_b = lienzo_datos(d->destino);
+                int dpaso = lienzo_paso(d->destino);
+                uint32_t prev_c = d->circ_color;
+                int ny0 = d->circ_y1 + 1, ny1 = -1;
+                int y_lo = (int)(cy - rad) - 1;
+                int y_hi = (int)(cy + rad) + 1;
+                if (y_lo < d->circ_y0) y_lo = d->circ_y0;
+                if (y_hi > d->circ_y1) y_hi = d->circ_y1;
+                for (int y = d->circ_y0; y < y_lo; y++) {
+                    float wl = d->circ_l[y], wr = d->circ_r[y];
+                    if (wr > wl) {
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, wl, wr, prev_c);
+                        d->circ_l[y] = d->circ_r[y] = 0.0f;
+                    }
+                }
+                for (int y = y_lo; y <= y_hi; y++) {
+                    float wl = d->circ_l[y], wr = d->circ_r[y];
+                    if (wr <= wl) continue;
+                    float dy = (float)y + 0.5f - cy;
+                    float dy2 = dy * dy;
+                    if (dy2 >= r2) {
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, wl, wr, prev_c);
+                        d->circ_l[y] = d->circ_r[y] = 0.0f;
+                        continue;
+                    }
+                    float dl = wl - cx, dr = wr - cx;
+                    if (dl * dl + dy2 <= r2 && dr * dr + dy2 <= r2) {
+                        if (y < ny0) ny0 = y;
+                        ny1 = y;
+                        continue;
+                    }
+                    float dx = sqrtf(r2 - dy2);
+                    float nl = cx - dx, nr = cx + dx;
+                    if (nl > wl) {
+                        float fin = nl < wr ? nl : wr;
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, wl, fin, prev_c);
+                        wl = fin;
+                    }
+                    if (nr < wr) {
+                        float ini = nr > wl ? nr : wl;
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, ini, wr, prev_c);
+                        wr = ini;
+                    }
+                    d->circ_l[y] = wl;
+                    d->circ_r[y] = wr;
+                    if (wr > wl) {
+                        if (y < ny0) ny0 = y;
+                        ny1 = y;
+                    }
+                }
+                for (int y = y_hi + 1; y <= d->circ_y1; y++) {
+                    float wl = d->circ_l[y], wr = d->circ_r[y];
+                    if (wr > wl) {
+                        circ_pintar_tramo(dst_b + (size_t)y * (size_t)dpaso, lw, wl, wr, prev_c);
+                        d->circ_l[y] = d->circ_r[y] = 0.0f;
+                    }
+                }
+                d->circ_y0 = ny0;
+                d->circ_y1 = ny1;
+                d->circ_color = rgba;
+                d->circ_n_clips = clip->n;
+                d->ult_circ_valido = 0;
+                return;
+            }
+            if (!d->circ_activo && clip->n == 1) {
+                if (d->circ_h < lh) {
+                    float *nl_p = a_realloc(d->circ_l, (size_t)lh * sizeof(float));
+                    if (nl_p) d->circ_l = nl_p;
+                    float *nr_p = a_realloc(d->circ_r, (size_t)lh * sizeof(float));
+                    if (nr_p) d->circ_r = nr_p;
+                    if (nl_p && nr_p) d->circ_h = lh;
+                    else d->circ_h = 0;
+                }
+                if (d->circ_l && d->circ_r) {
+                    int ny0 = lh, ny1 = -1;
+                    float ax0 = (float)fmax(0.0, area.x0);
+                    float ax1 = (float)fmin((double)lw, area.x1);
+                    for (int y = 0; y < lh; y++) {
+                        float dy = (float)y + 0.5f - cy;
+                        float dy2 = dy * dy;
+                        if (dy2 >= r2) {
+                            d->circ_l[y] = d->circ_r[y] = 0.0f;
+                            continue;
+                        }
+                        float dx = sqrtf(r2 - dy2);
+                        float wl = cx - dx, wr = cx + dx;
+                        if (wl < ax0) wl = ax0;
+                        if (wr > ax1) wr = ax1;
+                        if (wr > wl) {
+                            d->circ_l[y] = wl;
+                            d->circ_r[y] = wr;
+                            if (y < ny0) ny0 = y;
+                            ny1 = y;
+                        } else {
+                            d->circ_l[y] = d->circ_r[y] = 0.0f;
+                        }
+                    }
+                    d->circ_activo = 1;
+                    d->circ_w = lw;
+                    d->circ_h = lh;
+                    d->circ_y0 = ny0;
+                    d->circ_y1 = ny1;
+                    d->circ_color = rgba;
+                    d->circ_n_clips = clip->n;
+                    d->circ_destino = d->destino;
+                    d->ult_circ_valido = 0;
+                    marcar_sucio(d, area);
+                    return;
+                }
+            }
+        }
+    }
+    circ_flush(d);
+    d->ult_circ_valido = 0;
+    if (rellenar_pequeno(d, e, r, regla, c, area)) return;
     Ruta *ruta = ruta_raster_de(r);
     if (!ruta) return;
     marcar_sucio(d, area);
-    Color c = color_con_alfa(color, opacidad);
-    int n = bandas_para(d, area);
+    int n = (r->n <= 16 || es_camino_agujas(r)) ? 1 : bandas_para(d, area);
     double t0 = perfil_ahora();
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, e->grosor, e->guion,
@@ -1095,10 +1629,167 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
         t.guion = e->guion;
         t.nguion = e->nguion;
         t.fase = e->fase;
+        t.dev = d;
         pool_paralelo(d->pool, banda_rellenar, &t, n);
     }
     PERFIL(PERFIL_RASTERIZAR, perfil_ns_desde(t0));
     ruta_libre(ruta);
+}
+
+// Cobertura exacta de una banda (rectángulo de un segmento) sobre la rejilla de
+// píxeles [x0, x0+w) × [y0, y0+h), acumulada en `cov`.
+static void acumula_banda(float *cov, int w, int h, int x0, int y0,
+                          double rx0, double ry0, double rx1, double ry1) {
+    if (!(rx1 > rx0) || !(ry1 > ry0)) return;
+    double bx0 = (double)x0, by0 = (double)y0;
+    double bx1 = (double)x0 + (double)w, by1 = (double)y0 + (double)h;
+    if (rx0 < bx0) rx0 = bx0;
+    if (ry0 < by0) ry0 = by0;
+    if (rx1 > bx1) rx1 = bx1;
+    if (ry1 > by1) ry1 = by1;
+    if (!(rx1 > rx0) || !(ry1 > ry0)) return;
+    int px0 = (int)floor(rx0), px1 = (int)ceil(rx1);
+    int py0 = (int)floor(ry0), py1 = (int)ceil(ry1);
+    if (px0 < x0) px0 = x0;
+    if (py0 < y0) py0 = y0;
+    if (px1 > x0 + w) px1 = x0 + w;
+    if (py1 > y0 + h) py1 = y0 + h;
+    // Una sola fila (el caso normal de un trazo horizontal fino): la cobertura
+    // vertical es la misma en toda la fila y los píxeles interiores valen 1.
+    if (py1 - py0 == 1) {
+        double dy = fmin(ry1, (double)py0 + 1) - fmax(ry0, (double)py0);
+        if (!(dy > 0)) return;
+        float *fila = cov + (size_t)(py0 - y0) * (size_t)w;
+        float fdy = (float)dy;
+        for (int px = px0; px < px1; px++) {
+            if (px > px0 && px < px1 - 1) {
+                fila[px - x0] += fdy;
+                continue;
+            }
+            double dx = fmin(rx1, (double)px + 1) - fmax(rx0, (double)px);
+            if (dx > 0) fila[px - x0] += (float)(dx * dy);
+        }
+        return;
+    }
+    // Una sola columna (trazo vertical fino): igual, con dx fijo.
+    if (px1 - px0 == 1) {
+        int px = px0;
+        double dx = fmin(rx1, (double)px + 1) - fmax(rx0, (double)px);
+        if (!(dx > 0)) return;
+        float fdx = (float)dx;
+        for (int py = py0; py < py1; py++) {
+            float *celda = cov + (size_t)(py - y0) * (size_t)w + (size_t)(px - x0);
+            if (py > py0 && py < py1 - 1) {
+                *celda += fdx;
+                continue;
+            }
+            double dy = fmin(ry1, (double)py + 1) - fmax(ry0, (double)py);
+            if (dy > 0) *celda += (float)(dx * dy);
+        }
+        return;
+    }
+    for (int py = py0; py < py1; py++) {
+        double dy = fmin(ry1, (double)py + 1) - fmax(ry0, (double)py);
+        if (!(dy > 0)) continue;
+        float *fila = cov + (size_t)(py - y0) * (size_t)w;
+        for (int px = px0; px < px1; px++) {
+            double dx = fmin(rx1, (double)px + 1) - fmax(rx0, (double)px);
+            if (dx > 0) fila[px - x0] += (float)(dx * dy);
+        }
+    }
+}
+
+static int recorte_es_rect_simple(const RutaContenido *r);
+
+// Atajo para trazos finísimos de caminos rectilíneos alineados con los ejes:
+// acumula su cobertura a mano en vez de construir la Ruta del rasterizador.
+// Devuelve 1 si lo pintó (o si no había nada que pintar) y 0 para caer a la
+// ruta general. Cualquier curva u oblicua vuelve atrás sin tocar el destino.
+static int trazar_delgado_recto(DispositivoAnacleto *d, Estado *e,
+                               const RutaContenido *r, Color c, double grosor,
+                               Rect area, const Clip *clip) {
+    if (!d->destino || lienzo_formato(d->destino) != LIENZO_U8) return 0;
+    if (r->n < 64) return 0;
+    if (clip && clip->recortes) {
+        for (size_t i = 0; i < clip->n; i++) {
+            if (clip->recortes[i].ruta &&
+                !recorte_es_rect_simple(clip->recortes[i].ruta))
+                return 0;
+        }
+    }
+    double w_px = grosor * matriz_escala(e->ctm);
+    if (!(w_px > 0.0) || w_px > 0.5) return 0;
+    Matriz ml = matriz_lienzo(d, e);
+    // Primer pase: solo segmentos rectos y horizontales o verticales.
+    Punto prev = r->seg[0].p0;
+    for (size_t i = 0; i < r->n; i++) {
+        const Segmento *s = &r->seg[i];
+        if (s->tipo == SEG_CURVA) return 0;
+        if (s->tipo == SEG_MOVER) {
+            prev = s->p0;
+            continue;
+        }
+        Punto a = punto_lienzo(ml, prev);
+        Punto b = punto_lienzo(ml, s->p0);
+        if (fabs(a.y - b.y) > 1e-4 && fabs(a.x - b.x) > 1e-4) return 0;
+        prev = s->p0;
+    }
+    Rect dst_area = rect_pixeles(rect_interseca(
+        rect_trasladar(area, -d->origen.x, -d->origen.y), rect_lienzo(d->destino)));
+    if (rect_vacio_p(dst_area)) return 0;
+    int x0 = (int)dst_area.x0, y0 = (int)dst_area.y0;
+    int w = pixeles_de(dst_area.x1 - dst_area.x0);
+    int h = pixeles_de(dst_area.y1 - dst_area.y0);
+    if (w <= 0 || h <= 0 || (int64_t)w * h > 16777216) return 0;
+    float *cov = (float *)a_calloc((size_t)w * (size_t)h, sizeof *cov);
+    if (!cov) return 0;
+    // Segundo pase: cada segmento es una banda de grosor w_px centrada en él.
+    double mitad = w_px * 0.5;
+    prev = r->seg[0].p0;
+    for (size_t i = 0; i < r->n; i++) {
+        const Segmento *s = &r->seg[i];
+        if (s->tipo == SEG_MOVER) {
+            prev = s->p0;
+            continue;
+        }
+        Punto a = punto_lienzo(ml, prev);
+        Punto b = punto_lienzo(ml, s->p0);
+        if (fabs(a.y - b.y) <= 1e-4) {
+            acumula_banda(cov, w, h, x0, y0, fmin(a.x, b.x), a.y - mitad,
+                          fmax(a.x, b.x), a.y + mitad);
+        } else {
+            acumula_banda(cov, w, h, x0, y0, a.x - mitad, fmin(a.y, b.y),
+                          a.x + mitad, fmax(a.y, b.y));
+        }
+        prev = s->p0;
+    }
+    float cr = c.r < 0.0f ? 0.0f : (c.r > 1.0f ? 1.0f : c.r);
+    float cg = c.g < 0.0f ? 0.0f : (c.g > 1.0f ? 1.0f : c.g);
+    float cb = c.b < 0.0f ? 0.0f : (c.b > 1.0f ? 1.0f : c.b);
+    float ca = c.a < 0.0f ? 0.0f : (c.a > 1.0f ? 1.0f : c.a);
+    uint8_t *dest = lienzo_datos(d->destino);
+    int paso = lienzo_paso(d->destino);
+    if (ca > 0.0f) {
+        for (int py = 0; py < h; py++) {
+            const float *fila = cov + (size_t)py * (size_t)w;
+            uint8_t *df = dest + (size_t)(y0 + py) * (size_t)paso + (size_t)x0 * 4u;
+            for (int px = 0; px < w; px++) {
+                float cv = fila[px];
+                if (!(cv > 0.0f)) continue;
+                float a = (cv > 1.0f ? 1.0f : cv) * ca;
+                if (a > 1.0f) a = 1.0f;
+                float ic = 1.0f - a;
+                uint8_t *q = df + (size_t)px * 4u;
+                q[0] = (uint8_t)(a * cr * 255.0f + ic * q[0] + 0.5f);
+                q[1] = (uint8_t)(a * cg * 255.0f + ic * q[1] + 0.5f);
+                q[2] = (uint8_t)(a * cb * 255.0f + ic * q[2] + 0.5f);
+                q[3] = (uint8_t)(a * 255.0f + ic * q[3] + 0.5f);
+            }
+        }
+    }
+    free(cov);
+    marcar_sucio(d, area);
+    return 1;
 }
 
 static void trazar(void *base, const RutaContenido *r, Color color, double opacidad,
@@ -1106,6 +1797,8 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
                    const double *guion, int n_guion, double fase, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->saltar) return;  // contenido de una textura ya dibujada
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     Estado *e = estado_actual(d);
     if (!d->destino || !r) return;
     double margen = grosor * matriz_escala(e->ctm) * 0.5 + 1;
@@ -1114,11 +1807,18 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
     caja = (Rect){caja.x0 - margen, caja.y0 - margen, caja.x1 + margen, caja.y1 + margen};
     Rect area = rect_interseca(caja, recorte_operacion(d, e, clip));
     if (rect_vacio_p(area)) return;
+    Color c = color_con_alfa(color, opacidad);
+    double t0 = perfil_ahora();
+    if (n_guion == 0 && trazar_delgado_recto(d, e, r, c, grosor, area, clip)) {
+        PERFIL(PERFIL_RASTERIZAR, perfil_ns_desde(t0));
+        return;
+    }
     Ruta *ruta = ruta_raster_de(r);
     if (!ruta) return;
     marcar_sucio(d, area);
-    Color c = color_con_alfa(color, opacidad);
-    int n = bandas_para(d, area);
+    // Caminos pequeños (p. ej. una línea discontinua de 2 segmentos en guiones o
+    // un borde de 4 vértices en babel) no amortizan el despacho por bandas.
+    int n = r->n <= 16 ? 1 : bandas_para(d, area);
     if (n <= 1) {
         Pintor *p = pincel_preparar(d, matriz_lienzo(d, e), c, grosor, guion, n_guion,
                                    fase, rect_trasladar(area, -d->origen.x, -d->origen.y));
@@ -1144,8 +1844,10 @@ static void trazar(void *base, const RutaContenido *r, Color color, double opaci
         t.extremo = extremo;
         t.union_ = union_;
         t.inglete = inglete;
+        t.dev = d;
         pool_paralelo(d->pool, banda_trazar, &t, n);
     }
+    PERFIL(PERFIL_RASTERIZAR, perfil_ns_desde(t0));
     ruta_libre(ruta);
 }
 
@@ -1158,6 +1860,17 @@ static void recortar(void *base, const RutaContenido *r, int regla) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!d || d->saltar) return;
     d->hay_recorte_forma = 0;
+    d->ult_circ_valido = 0;
+    if (r) {
+        Estado *e = estado_actual(d);
+        double cx, cy, rad;
+        if (ruta_es_circulo(r, matriz_lienzo(d, e), &cx, &cy, &rad)) {
+            d->ult_circ_valido = 1;
+            d->ult_circ_cx = cx;
+            d->ult_circ_cy = cy;
+            d->ult_circ_r = rad;
+        }
+    }
     if (!r || r->n < 4) return;
     Punto p0 = r->seg[0].p0, p1 = r->seg[1].p0, p3 = r->seg[3].p0;
     double ux = p1.x - p0.x, uy = p1.y - p0.y;
@@ -1348,6 +2061,8 @@ static void glifo_tinta(DispositivoAnacleto *d, Fuente *f, int unicode, Rect caj
 static void texto(void *base, const Texto *t, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->saltar) return;  // contenido de una textura ya dibujada
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     Estado *e = estado_actual(d);
     if (!d->destino || !t || !t->cadena || t->n == 0) return;
     // ISO 32000-1 tabla 106: Tr=0 rellena, 1 traza, 2 ambos, 3 invisible,
@@ -1358,6 +2073,15 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     int recorta = (mr >= 4 && mr <= 7);
     if (!rellena && !traza && !recorta) return;  // modo 3: invisible
 
+    // Descarta texto subpíxel antes de consultar diccionarios o fuentes. Se
+    // compara al cuadrado (sin hypot): 0.04 es el umbral 0.2 al cuadrado.
+    Matriz base_texto = matriz_mul(t->matriz, e->ctm);
+    double s1 = base_texto.a * base_texto.a + base_texto.b * base_texto.b;
+    double s2 = base_texto.c * base_texto.c + base_texto.d * base_texto.d;
+    if (s1 < 0.04 && s2 < 0.04) return;
+    Rect recorte_op = recorte_operacion(d, e, clip);
+    if (rect_vacio_p(recorte_op)) return;
+
     Fuente *f = t->fuente_obj ? fuente_de_objeto(d, t->fuente_obj) : NULL;
     if (!f) f = e->fuente;
     if (!f) return;
@@ -1367,14 +2091,6 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     const char *nombre_sub = subtipo ? pdf_nombre(subtipo) : NULL;
     int compuesta = nombre_sub && strcmp(nombre_sub, "Type0") == 0;
 
-    // t->matriz ya va del espacio de texto al de usuario de la página (incluye
-    // la matriz de texto y la CTM del intérprete); la CTM del dispositivo lo
-    // lleva al de píxeles.
-    Matriz base_texto = matriz_mul(t->matriz, e->ctm);
-    double tam_px = fmax(hypot(base_texto.a, base_texto.b), hypot(base_texto.c, base_texto.d));
-    if (tam_px < 0.05) return;
-    Rect recorte_op = recorte_operacion(d, e, clip);
-    if (rect_vacio_p(recorte_op)) return;
     Color c_relleno = color_con_alfa(t->color, e->opacidad_relleno);
     Color c_trazo = color_con_alfa(t->color, e->opacidad_trazo);
 
@@ -1705,6 +2421,18 @@ static void evalua_sombra(void *ctx, const double *in, double *out) {
     for (int k = 0; k < ev->ncomp; k++) out[k] = k < n ? tmp[k] : 0;
 }
 
+static void evalua_sombra_lote(void *ctx, const double *in, double *out, int n) {
+    EvalSombra *ev = (EvalSombra *)ctx;
+    const FuncionPdf *f = ev->funcion;
+    if (f && f->tipo == 4 && f->jit && jit_tiene_lote(f->jit) &&
+        f->n_entrada == 2 && f->n_salida == ev->ncomp &&
+        jit_eval_lote(f->jit, in, 2, out, ev->ncomp, n) == 0) {
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        evalua_sombra(ctx, in + i * 2, out + i * ev->ncomp);
+}
+
 // Rellena una definición de sombreado desde el diccionario PDF. Devuelve 0 si
 // no se puede dibujar. La /Matrix del sombreado sale en *matriz.
 static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
@@ -1727,6 +2455,14 @@ static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
     if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return 0;
     def->a_rgb = color_sombra;
     def->ctx_color = sp->espacio;
+    if (def->ncomp == 3) {
+        const char *csn = NULL;
+        if (pdf_tipo(cs_obj) == PDF_ARRAY && pdf_array_len(cs_obj) == 1)
+            csn = pdf_nombre(pdf_array_get(cs_obj, 0));
+        else
+            csn = pdf_nombre(cs_obj);
+        if (csn && strcmp(csn, "DeviceRGB") == 0) def->a_rgb = NULL;
+    }
 
     if (tipo == 1) {
         double dominio[4] = {0, 1, 0, 1};
@@ -1734,6 +2470,8 @@ static int sombra_def_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
         memcpy(def->dominio, dominio, sizeof dominio);
         sp->funcion = funcion_pdf(doc, pdf_dict_get(obj, "Function"), sp, 0);
         if (!sp->funcion) return 0;
+        if (sp->funcion->tipo == 4 && sp->funcion->jit && jit_tiene_lote(sp->funcion->jit))
+            def->fn_lote = evalua_sombra_lote;
     } else if (tipo <= 3) {
         lee_nums(pdf_dict_get(obj, "Coords"), def->coords, tipo == 2 ? 4 : 6);
         const PdfObj *ext = pdf_dict_get(obj, "Extend");
@@ -1807,6 +2545,7 @@ static SombraGuardada *sombra_de_objeto(DispositivoAnacleto *d, const PdfObj *ob
     g->datos = sp;
     g->funcion = sp.funcion;
     g->ncomp = def.ncomp;
+    g->es_malla5 = def.tipo == SOMBRA_MALLA_RETICULA;
     g->matriz = matriz;
     return g;
 }
@@ -1829,6 +2568,8 @@ static int recorte_es_rect_simple(const RutaContenido *r) {
 static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->saltar) return;  // contenido de una textura ya dibujada
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     Estado *e = estado_actual(d);
     if (!d->destino || !d->doc || !s || !s->objeto) return;
     // LienzoSombra no lleva paso de fila: solo vale un lienzo compacto RGBA8.
@@ -1927,7 +2668,38 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
 
     LienzoSombra ls = {lienzo_ancho(d->destino), lienzo_alto(d->destino), 4,
                        lienzo_datos(d->destino)};
-    sombra_pintar_paralelo(&ls, g->sombra, m_base, rect_trasladar(area, -d->origen.x, -d->origen.y),
+    Rect srect = rect_trasladar(area, -d->origen.x, -d->origen.y);
+    int cubre_todo = srect.x0 <= 0.5 && srect.y0 <= 0.5 &&
+                     srect.x1 >= (double)ls.ancho - 0.5 &&
+                     srect.y1 >= (double)ls.alto - 0.5;
+    size_t nbytes = (size_t)ls.ancho * (size_t)ls.alto * 4u;
+    if (g->es_malla5 && cubre_todo && nbytes > 0 && nbytes <= (16u << 20)) {
+        if (d->sombra_cache_obj == s->objeto && d->sombra_cache_datos &&
+            d->sombra_cache_w == ls.ancho && d->sombra_cache_h == ls.alto &&
+            matriz_igual(d->sombra_cache_m, m_base)) {
+            memcpy(ls.datos, d->sombra_cache_datos, nbytes);
+            PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
+            return;
+        }
+        sombra_pintar_paralelo(&ls, g->sombra, m_base, srect,
+                               g->funcion ? evalua_sombra : NULL, &ev,
+                               d->pool ? pool_nucleos(d->pool) : 1);
+        if (!d->sombra_cache_datos ||
+            d->sombra_cache_w != ls.ancho || d->sombra_cache_h != ls.alto) {
+            free(d->sombra_cache_datos);
+            d->sombra_cache_datos = a_malloc(nbytes);
+            d->sombra_cache_w = d->sombra_cache_datos ? ls.ancho : 0;
+            d->sombra_cache_h = d->sombra_cache_datos ? ls.alto : 0;
+        }
+        if (d->sombra_cache_datos) {
+            memcpy(d->sombra_cache_datos, ls.datos, nbytes);
+            d->sombra_cache_obj = s->objeto;
+            d->sombra_cache_m = m_base;
+        }
+        PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
+        return;
+    }
+    sombra_pintar_paralelo(&ls, g->sombra, m_base, srect,
                            g->funcion ? evalua_sombra : NULL, &ev,
                            d->pool ? pool_nucleos(d->pool) : 1);
     PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
@@ -2012,7 +2784,7 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
                                        Matriz m, Rect area) {
     if (!d->doc || !d->destino || !d->pool) return 0;
     int hilos = pool_nucleos(d->pool);
-    if (hilos < 2) return 0;
+    if (hilos < 1) hilos = 1;
     obj = pdf_resolver(d->doc, obj);
     if (!obj || pdf_tipo(obj) != PDF_STREAM) return 0;
     if (pdf_bool(pdf_dict_get(obj, "ImageMask"), 0)) return 0;
@@ -2020,7 +2792,11 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
     const PdfObj *bo = pdf_dict_get(obj, "BitsPerComponent");
     if (bo && (int)pdf_num(bo, 0) != 8) return 0;
     const PdfObj *cs = pdf_dict_get(obj, "ColorSpace");
-    const char *csn = cs ? pdf_nombre(cs) : NULL;
+    const char *csn = NULL;
+    if (cs && pdf_tipo(cs) == PDF_ARRAY && pdf_array_len(cs) == 1)
+        csn = pdf_nombre(pdf_array_get(cs, 0));
+    else if (cs)
+        csn = pdf_nombre(cs);
     if (!csn || strcmp(csn, "DeviceRGB") != 0) return 0;
     const PdfObj *dec = pdf_dict_get(obj, "Decode");
     if (dec) {
@@ -2078,7 +2854,8 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
 
     uint8_t *rgb = a_malloc((size_t)ancho * (size_t)alto * 3u);
     if (!rgb) return 0;
-    if (inflar_paralelo_rgb8_reducir(raw, raw_n, 0, hilos, sw, sh, ancho, alto, rgb) != 0) {
+    int rc_inf = inflar_paralelo_rgb8_reducir(raw, raw_n, 0, hilos, sw, sh, ancho, alto, rgb);
+    if (rc_inf != 0) {
         free(rgb);
         return 0;
     }
@@ -2097,6 +2874,8 @@ static int intentar_flate_rgb8_directo(DispositivoAnacleto *d, const PdfObj *obj
 static void imagen(void *base, const ImagenPintada *im, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->saltar) return;  // contenido de una textura ya dibujada
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     Estado *e = estado_actual(d);
     if (!d->destino || !im) return;
     if (im->objeto) {
@@ -2232,9 +3011,17 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
                 }
             }
         }
-        // Renderizar la celda una vez sobre 64×64 con solo_media = 1.
-        const int L = 64;
-        Lienzo *tmp = lienzo_nuevo(L, L);
+        // Renderizar la celda una vez sobre 32×32 con solo_media = 1.
+        const int L = 32;
+        Lienzo *tmp = d->media_lienzo;
+        Pintor *mp = d->media_pincel;
+        d->media_lienzo = NULL;
+        d->media_pincel = NULL;
+        if (tmp == NULL) {
+            tmp = lienzo_nuevo(L, L);
+        } else {
+            lienzo_limpiar_zona(tmp, (Rect){0, 0, (double)L, (double)L});
+        }
         if (tmp) {
             Lienzo *dest_ant = d->destino;
             Punto orig_ant = d->origen;
@@ -2244,16 +3031,18 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
             int solo_ant = d->solo_media;
             int saltar_ant = d->saltar;
             size_t base_n = d->n_estado;
+            int pintado = 0;
 
             dispositivo_guardar(&d->base);
             if (d->n_estado > base_n) {
                 d->destino = tmp;
                 d->origen = (Punto){0, 0};
                 d->sucio = rect_vacio();
-                d->pincel = NULL;
-                d->pincel_lienzo = NULL;
+                d->pincel = mp;
+                d->pincel_lienzo = mp ? tmp : NULL;
                 d->solo_media = 1;
                 d->saltar = 0;
+                pintado = 1;
 
                 Estado *e = estado_actual(d);
                 e->ctm = (Matriz){(double)L / bw, 0, 0, (double)L / bh,
@@ -2267,7 +3056,10 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
 
                 while (d->n_estado > base_n) dispositivo_restaurar(&d->base);
             }
-            if (d->pincel) pintor_libre(d->pincel);
+            if (pintado) {
+                if (d->pincel_lienzo == tmp) mp = d->pincel;
+                else if (d->pincel) pintor_libre(d->pincel);
+            }
             d->destino = dest_ant;
             d->origen = orig_ant;
             d->sucio = sucio_ant;
@@ -2279,34 +3071,29 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
             double sr = 0, sg = 0, sb = 0, sa = 0;
             const uint8_t *px = lienzo_datos_const(tmp);
             int paso = lienzo_paso(tmp);
-            for (int y = 0; y < L; y++) {
-                const uint8_t *fila = px + (size_t)y * (size_t)paso;
-                for (int x = 0; x < L; x++) {
-                    sr += fila[x * 4];
-                    sg += fila[x * 4 + 1];
-                    sb += fila[x * 4 + 2];
-                    sa += fila[x * 4 + 3];
+            if (px && paso >= L * 4) {
+                for (int y = 0; y < L; y++) {
+                    const uint8_t *fila = px + (size_t)y * (size_t)paso;
+                    for (int x = 0; x < L; x++) {
+                        sr += fila[x * 4];
+                        sg += fila[x * 4 + 1];
+                        sb += fila[x * 4 + 2];
+                        sa += fila[x * 4 + 3];
+                    }
                 }
+                double inv = 1.0 / (255.0 * (double)L * (double)L);
+                media = (Color){(float)(sr * inv), (float)(sg * inv),
+                                (float)(sb * inv), (float)(sa * inv)};
             }
-            double inv = 1.0 / (255.0 * (double)L * (double)L);
-            media = (Color){(float)(sr * inv), (float)(sg * inv),
-                            (float)(sb * inv), (float)(sa * inv)};
-            uint8_t *tex = a_malloc((size_t)L * (size_t)L * 4u);
-            if (tex) {
-                for (int y = 0; y < L; y++)
-                    memcpy(tex + (size_t)y * (size_t)L * 4u,
-                           px + (size_t)y * (size_t)paso, (size_t)L * 4u);
-                int idx_t = patron_indice_de(d, obj, profundidad);
-                if (idx_t >= 0) {
-                    free(d->patrones[idx_t].tex);
-                    d->patrones[idx_t].tex = tex;
-                    d->patrones[idx_t].tex_w = L;
-                    d->patrones[idx_t].tex_h = L;
-                } else {
-                    free(tex);
-                }
+            if (d->media_lienzo == NULL) {
+                d->media_lienzo = tmp;
+                d->media_pincel = mp;
+            } else {
+                pintor_libre(mp);
+                lienzo_libre(tmp);
             }
-            lienzo_libre(tmp);
+        } else {
+            pintor_libre(mp);
         }
     }
     // Reindexar por si d->patrones creció durante la recursión.
@@ -2318,6 +3105,97 @@ static Color patron_color_medio_exacto(DispositivoAnacleto *d, const PdfObj *obj
         patron_fondo(d->patrones[idx].patron, media);
     }
     return media;
+}
+
+// Renderiza (una sola vez) la textura 64×64 de un patrón para el atajo
+// subpíxel. No se construye durante el cálculo del color medio.
+static void patron_asegurar_tex(DispositivoAnacleto *d, int idx) {
+    if (idx < 0 || idx >= d->n_patrones || d->patrones[idx].tex) return;
+    Patron *p = d->patrones[idx].patron;
+    if (!p) return;
+    size_t len = 0;
+    const uint8_t *datos = patron_contenido_de(p, &len);
+    const void *recursos = patron_recursos_de(p);
+    Rect caja = patron_bbox_de(p);
+    double bw = caja.x1 - caja.x0, bh = caja.y1 - caja.y0;
+    double sx = fabs(patron_xstep_de(p)), sy = fabs(patron_ystep_de(p));
+    if (sx > 1e-12 && bw > sx) bw = sx;
+    if (sy > 1e-12 && bh > sy) bh = sy;
+    if (!datos || len == 0 || !(bw > 0) || !(bh > 0) || !isfinite(bw) || !isfinite(bh))
+        return;
+
+    const int L = 64;
+    Pintor *pincel_tmp = NULL;
+    Lienzo *tmp = lienzo_tomar(d, L, L, &pincel_tmp);
+    if (!tmp) {
+        pintor_libre(pincel_tmp);
+        return;
+    }
+    lienzo_limpiar_zona(tmp, (Rect){0, 0, (double)L, (double)L});
+
+    Lienzo *dest_ant = d->destino;
+    Punto orig_ant = d->origen;
+    Rect sucio_ant = d->sucio;
+    Pintor *pincel_ant = d->pincel;
+    Lienzo *pl_ant = d->pincel_lienzo;
+    int solo_ant = d->solo_media;
+    int saltar_ant = d->saltar;
+    size_t base_n = d->n_estado;
+    int pintado = 0;
+
+    dispositivo_guardar(&d->base);
+    if (d->n_estado > base_n) {
+        d->destino = tmp;
+        d->origen = (Punto){0, 0};
+        d->sucio = rect_vacio();
+        d->pincel = pincel_tmp;
+        d->pincel_lienzo = pincel_tmp ? tmp : NULL;
+        d->solo_media = 1;
+        d->saltar = 0;
+        pintado = 1;
+
+        Estado *e = estado_actual(d);
+        e->ctm = (Matriz){(double)L / bw, 0, 0, (double)L / bh,
+                          -caja.x0 * (double)L / bw, -caja.y0 * (double)L / bh};
+        e->clip = (Rect){0, 0, (double)L, (double)L};
+        e->opacidad_relleno = 1.0;
+        e->opacidad_trazo = 1.0;
+
+        contenido_ejecutar_bytes(d->doc, datos, len, (PdfObj *)recursos,
+                                 &d->base, d, NULL);
+
+        while (d->n_estado > base_n) dispositivo_restaurar(&d->base);
+    }
+    if (pintado) {
+        if (d->pincel_lienzo == tmp) pincel_tmp = d->pincel;
+        else if (d->pincel) pintor_libre(d->pincel);
+    }
+    d->destino = dest_ant;
+    d->origen = orig_ant;
+    d->sucio = sucio_ant;
+    d->pincel = pincel_ant;
+    d->pincel_lienzo = pl_ant;
+    d->solo_media = solo_ant;
+    d->saltar = saltar_ant;
+
+    uint8_t *tex = a_malloc((size_t)L * (size_t)L * 4u);
+    if (tex) {
+        const uint8_t *px = lienzo_datos_const(tmp);
+        int paso = lienzo_paso(tmp);
+        if (px && paso >= L * 4) {
+            for (int y = 0; y < L; y++)
+                memcpy(tex + (size_t)y * (size_t)L * 4u,
+                       px + (size_t)y * (size_t)paso, (size_t)L * 4u);
+            if (idx >= 0 && idx < d->n_patrones && !d->patrones[idx].tex) {
+                d->patrones[idx].tex = tex;
+                d->patrones[idx].tex_w = L;
+                d->patrones[idx].tex_h = L;
+                tex = NULL;
+            }
+        }
+        free(tex);
+    }
+    lienzo_devolver(d, tmp, (Rect){0, 0, (double)L, (double)L}, pincel_tmp);
 }
 
 static Patron *patron_de_objeto(DispositivoAnacleto *d, const PdfObj *obj, int profundidad) {
@@ -2455,6 +3333,23 @@ static int cuad_rango_fila(const double qa[4], const double qb[4], const double 
     return 1;
 }
 
+static int cuad_contiene_rect(const double qa[4], const double qb[4],
+                              const double qc[4], Rect r) {
+    if (!(r.x1 - r.x0 >= 1.0 && r.y1 - r.y0 >= 1.0)) return 0;
+    const Punto esq[4] = {
+        {r.x0 + 0.5, r.y0 + 0.5},
+        {r.x1 - 0.5, r.y0 + 0.5},
+        {r.x0 + 0.5, r.y1 - 0.5},
+        {r.x1 - 0.5, r.y1 - 0.5},
+    };
+    for (int i = 0; i < 4; i++) {
+        for (int k = 0; k < 4; k++) {
+            if (qa[k] * esq[i].x + qb[k] * esq[i].y + qc[k] < 0.5) return 0;
+        }
+    }
+    return 1;
+}
+
 static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
                              Matriz m_pat, const RutaContenido *r, int regla,
                              Matriz ctm, Rect area, double opacidad) {
@@ -2481,6 +3376,10 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
     int es_rect = camino_es_rect_alineado(r, ctm);
     double qa[4] = {0}, qb[4] = {0}, qc[4] = {0};
     int es_cuad = !es_rect && camino_cuad_convexo(r, ctm, qa, qb, qc);
+    if (es_cuad && cuad_contiene_rect(qa, qb, qc, rect_trasladar(dst_area, d->origen.x, d->origen.y))) {
+        es_cuad = 0;
+        es_rect = 1;
+    }
     if (!es_rect && !es_cuad) {
         if ((int64_t)w * h > 4194304) return 0;
         Lienzo *ml = lienzo_nuevo(w, h);
@@ -2524,7 +3423,15 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
     int tw = pc->tex_w, th = pc->tex_h;
     double inv_sx = 1.0 / sx, inv_sy = 1.0 / sy;
     double esc_x = (double)tw / bw, esc_y = (double)th / bh;
-    float op = (float)opacidad;
+    int op_u8 = (int)((float)opacidad * 255.0f + 0.5f);
+    if (op_u8 < 0) op_u8 = 0;
+    if (op_u8 > 255) op_u8 = 255;
+    double dux_step = inv.a, duy_step = inv.b;
+    int paso_chico = fabs(dux_step) < sx && fabs(duy_step) < sy;
+    unsigned op_u8u = (unsigned)op_u8;
+    int wrap64 = !es_cuad && !alfa_m && tw == 64 && th == 64 &&
+                 fabs(bw - sx) <= 1e-9 * sx && fabs(bh - sy) <= 1e-9 * sy &&
+                 fabs(dux_step * esc_x) < 32768.0 && fabs(duy_step * esc_y) < 32768.0;
     for (int fy = 0; fy < h; fy++) {
         double py_dev = d->origen.y + (double)(y0 + fy) + 0.5;
         double px_dev0 = d->origen.x + (double)x0 + 0.5;
@@ -2536,11 +3443,92 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
             for (int k = 0; k < 4; k++) d_ed[k] = qa[k] * px_start + qb[k] * py_dev + qc[k];
         }
         Punto u0 = matriz_aplica(inv, (Punto){(double)(x0 + fx0) + 0.5, (double)(y0 + fy) + 0.5});
-        double ux = u0.x - caja.x0, uy = u0.y - caja.y0;
-        double dux = inv.a, duy = inv.b;
         uint8_t *df = dest + (size_t)(y0 + fy) * (size_t)dpaso + (size_t)(x0 + fx0) * 4u;
         const uint8_t *mf = alfa_m ? alfa_m + (size_t)fy * (size_t)w : NULL;
-        for (int fx = fx0; fx <= fx1; fx++, ux += dux, uy += duy, df += 4) {
+        if (wrap64) {
+            double u_f = (u0.x - caja.x0) * esc_x - 0.5;
+            double v_f = (u0.y - caja.y0) * esc_y - 0.5;
+            u_f -= floor(u_f * (1.0 / 64.0)) * 64.0;
+            v_f -= floor(v_f * (1.0 / 64.0)) * 64.0;
+            if (u_f < 0.0) u_f += 64.0;
+            if (v_f < 0.0) v_f += 64.0;
+            if (u_f >= 64.0) u_f -= 64.0;
+            if (v_f >= 64.0) v_f -= 64.0;
+            uint32_t u = (uint32_t)(u_f * 65536.0);
+            uint32_t v = (uint32_t)(v_f * 65536.0);
+            uint32_t du = (uint32_t)(int32_t)llround(dux_step * esc_x * 65536.0);
+            uint32_t dv = (uint32_t)(int32_t)llround(duy_step * esc_y * 65536.0);
+            for (int fx = fx0; fx <= fx1; fx++, df += 4) {
+                uint32_t um = u & 0x3FFFFFu, vm = v & 0x3FFFFFu;
+                unsigned ix0 = um >> 16, fxf = (um >> 8) & 255u;
+                unsigned iy0 = vm >> 16, fyf = (vm >> 8) & 255u;
+                unsigned ix1 = (ix0 + 1u) & 63u, iy1 = (iy0 + 1u) & 63u;
+                u += du;
+                v += dv;
+                int ma = 255;
+                if (mf) {
+                    ma = mf[fx];
+                    if (ma == 0) continue;
+                }
+                const uint8_t *p00 = tex + ((size_t)iy0 * 64u + (size_t)ix0) * 4u;
+                const uint8_t *p10 = tex + ((size_t)iy0 * 64u + (size_t)ix1) * 4u;
+                const uint8_t *p01 = tex + ((size_t)iy1 * 64u + (size_t)ix0) * 4u;
+                const uint8_t *p11 = tex + ((size_t)iy1 * 64u + (size_t)ix1) * 4u;
+                unsigned w00 = (256u - fxf) * (256u - fyf);
+                unsigned w10 = fxf * (256u - fyf);
+                unsigned w01 = (256u - fxf) * fyf;
+                unsigned w11 = fxf * fyf;
+                uint8_t sp[4];
+                for (int c = 0; c < 4; c++)
+                    sp[c] = (uint8_t)((p00[c] * w00 + p10[c] * w10 + p01[c] * w01 +
+                                       p11[c] * w11 + 32768u) >> 16);
+                unsigned sa = sp[3];
+                if (sa == 0) continue;
+                if (op_u8u == 255u && sp[3] == 255) {
+                    df[0] = sp[0]; df[1] = sp[1]; df[2] = sp[2]; df[3] = 255;
+                    continue;
+                }
+                unsigned tq = (unsigned)ma * op_u8u + 128u;
+                unsigned k_q = (tq + (tq >> 8)) >> 8;
+                unsigned tc = sa * k_q + 128u;
+                unsigned cov = (tc + (tc >> 8)) >> 8;
+                if (cov >= 255) {
+                    df[0] = sp[0]; df[1] = sp[1]; df[2] = sp[2]; df[3] = 255;
+                } else if (cov > 0) {
+                    unsigned ia = 255u - cov;
+                    unsigned tr = sp[0] * k_q + df[0] * ia + 128u;
+                    unsigned tg = sp[1] * k_q + df[1] * ia + 128u;
+                    unsigned tb = sp[2] * k_q + df[2] * ia + 128u;
+                    unsigned ta = 255u * cov + df[3] * ia + 128u;
+                    unsigned r_v = (tr + (tr >> 8)) >> 8;
+                    unsigned g_v = (tg + (tg >> 8)) >> 8;
+                    unsigned b_v = (tb + (tb >> 8)) >> 8;
+                    unsigned a_v = (ta + (ta >> 8)) >> 8;
+                    df[0] = r_v > 255 ? 255 : (uint8_t)r_v;
+                    df[1] = g_v > 255 ? 255 : (uint8_t)g_v;
+                    df[2] = b_v > 255 ? 255 : (uint8_t)b_v;
+                    df[3] = a_v > 255 ? 255 : (uint8_t)a_v;
+                }
+            }
+            continue;
+        }
+        double ux = u0.x - caja.x0, uy = u0.y - caja.y0;
+        double tx_w = ux - floor(ux * inv_sx) * sx;
+        double ty_w = uy - floor(uy * inv_sy) * sy;
+        for (int fx = fx0; fx <= fx1; fx++, ux += dux_step, uy += duy_step, df += 4) {
+            double tx, ty;
+            if (paso_chico) {
+                tx = tx_w; ty = ty_w;
+                tx_w += dux_step;
+                if (tx_w >= sx) tx_w -= sx;
+                else if (tx_w < 0.0) tx_w += sx;
+                ty_w += duy_step;
+                if (ty_w >= sy) ty_w -= sy;
+                else if (ty_w < 0.0) ty_w += sy;
+            } else {
+                tx = ux - floor(ux * inv_sx) * sx;
+                ty = uy - floor(uy * inv_sy) * sy;
+            }
             int ma = 255;
             if (es_cuad) {
                 double mmin = d_ed[0];
@@ -2554,15 +3542,13 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
                 ma = mf[fx];
                 if (ma == 0) continue;
             }
-            double tx = ux - floor(ux * inv_sx) * sx;
-            double ty = uy - floor(uy * inv_sy) * sy;
             if (tx >= bw || ty >= bh) continue;
             double sx_p = tx * esc_x - 0.5;
             double sy_p = ty * esc_y - 0.5;
-            int ix0 = (int)floor(sx_p);
-            int iy0 = (int)floor(sy_p);
-            int fxf = (int)((sx_p - ix0) * 256.0 + 0.5);
-            int fyf = (int)((sy_p - iy0) * 256.0 + 0.5);
+            int ix0 = sx_p < 0.0 ? -1 : (int)sx_p;
+            int iy0 = sy_p < 0.0 ? -1 : (int)sy_p;
+            int fxf = (int)((sx_p - (double)ix0) * 256.0 + 0.5);
+            int fyf = (int)((sy_p - (double)iy0) * 256.0 + 0.5);
             int ix1 = ix0 + 1, iy1 = iy0 + 1;
             if (ix0 < 0) ix0 += tw; else if (ix0 >= tw) ix0 -= tw;
             if (ix1 < 0) ix1 += tw; else if (ix1 >= tw) ix1 -= tw;
@@ -2581,16 +3567,26 @@ static int patron_pintar_tex(DispositivoAnacleto *d, const PatronConstruido *pc,
                 sp[c] = (uint8_t)((p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11 + 32768) >> 16);
             unsigned sa = sp[3];
             if (sa == 0) continue;
-            unsigned k_q = (unsigned)((ma * (int)(op * 255.0f + 0.5f) + 127) / 255);
-            unsigned cov = (sa * k_q + 127) / 255;
+            if (ma == 255 && op_u8 == 255 && sa == 255) {
+                df[0] = sp[0]; df[1] = sp[1]; df[2] = sp[2]; df[3] = 255;
+                continue;
+            }
+            unsigned tq = (unsigned)(ma * op_u8) + 128u;
+            unsigned k_q = (tq + (tq >> 8)) >> 8;
+            unsigned tc = sa * k_q + 128u;
+            unsigned cov = (tc + (tc >> 8)) >> 8;
             if (cov >= 255) {
                 df[0] = sp[0]; df[1] = sp[1]; df[2] = sp[2]; df[3] = 255;
             } else if (cov > 0) {
-                unsigned ia = 255 - cov;
-                unsigned r_v = (sp[0] * k_q + df[0] * ia + 127) / 255;
-                unsigned g_v = (sp[1] * k_q + df[1] * ia + 127) / 255;
-                unsigned b_v = (sp[2] * k_q + df[2] * ia + 127) / 255;
-                unsigned a_v = (255 * cov + df[3] * ia + 127) / 255;
+                unsigned ia = 255u - cov;
+                unsigned tr = sp[0] * k_q + df[0] * ia + 128u;
+                unsigned tg = sp[1] * k_q + df[1] * ia + 128u;
+                unsigned tb = sp[2] * k_q + df[2] * ia + 128u;
+                unsigned ta = 255u * cov + df[3] * ia + 128u;
+                unsigned r_v = (tr + (tr >> 8)) >> 8;
+                unsigned g_v = (tg + (tg >> 8)) >> 8;
+                unsigned b_v = (tb + (tb >> 8)) >> 8;
+                unsigned a_v = (ta + (ta >> 8)) >> 8;
                 df[0] = r_v > 255 ? 255 : (uint8_t)r_v;
                 df[1] = g_v > 255 ? 255 : (uint8_t)g_v;
                 df[2] = b_v > 255 ? 255 : (uint8_t)b_v;
@@ -2607,6 +3603,8 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                                        const PatronRelleno *patron, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)ctx;
     if (d->saltar) return;  // contenido de una textura ya dibujada
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     Estado *e = estado_actual(d);
     if (!d->destino || !r || !patron) return;
     Rect area = rect_interseca(caja_transformada(r->caja, e->ctm),
@@ -2633,7 +3631,9 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
     }
     if (!patron->sin_color && patron_num_hijos(p) > 0 && lado_p >= umbral_p && lado_p <= 64.0) {
         int idx_p = patron_indice_de(d, patron->objeto, 0);
-        if (idx_p >= 0 && d->patrones[idx_p].tex &&
+        if (idx_p >= 0 && !d->patrones[idx_p].tex)
+            patron_asegurar_tex(d, idx_p);
+        if (idx_p >= 0 && idx_p < d->n_patrones && d->patrones[idx_p].tex &&
             patron_pintar_tex(d, &d->patrones[idx_p], m_pat, r, regla, e->ctm,
                               area, e->opacidad_relleno))
             return;
@@ -2654,12 +3654,15 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
     Rect dst_area = rect_pixeles(rect_interseca(rect_trasladar(area, -d->origen.x, -d->origen.y),
                                                 rect_lienzo(d->destino)));
     if (!camino_es_rect_alineado(r, e->ctm) && !rect_vacio_p(dst_area)) {
+        double qa[4] = {0}, qb[4] = {0}, qc[4] = {0};
+        int es_cuad = camino_cuad_convexo(r, e->ctm, qa, qb, qc);
+        int cubre_todo = es_cuad && e->opacidad_relleno >= 0.999 &&
+                         cuad_contiene_rect(qa, qb, qc,
+                                            rect_trasladar(dst_area, d->origen.x, d->origen.y));
         int x0 = (int)dst_area.x0, y0 = (int)dst_area.y0;
         int w = pixeles_de(dst_area.x1 - dst_area.x0);
         int h = pixeles_de(dst_area.y1 - dst_area.y0);
-        if (w > 0 && h > 0 && (int64_t)w * h <= 4194304) {
-            double qa[4] = {0}, qb[4] = {0}, qc[4] = {0};
-            int es_cuad = camino_cuad_convexo(r, e->ctm, qa, qb, qc);
+        if (!cubre_todo && w > 0 && h > 0 && (int64_t)w * h <= 4194304) {
             Lienzo *ml = NULL;
             Pintor *mp = NULL;
             uint8_t *alfa_m = NULL;
@@ -2740,6 +3743,7 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                     const uint8_t *src_d = lienzo_datos_const(tmp);
                     int src_p = lienzo_paso(tmp);
                     float op = (float)e->opacidad_relleno;
+                    unsigned op_u8 = (unsigned)(op * 255.0f + 0.5f);
                     for (int yy = 0; yy < h; yy++) {
                         double py_dev = orig_tmp.y + (double)yy + 0.5;
                         double px_dev0 = orig_tmp.x + 0.5;
@@ -2760,16 +3764,26 @@ static void dispositivo_rellenar_patron(void *ctx, const RutaContenido *r, int r
                             unsigned sa = sf[3];
                             if (sa == 0) continue;
                             unsigned ma = mmin >= 0.5 ? 255u : (unsigned)((mmin + 0.5) * 255.0 + 0.5);
-                            unsigned k_q = (ma * (unsigned)(op * 255.0f + 0.5f) + 127u) / 255u;
-                            unsigned cov = (sa * k_q + 127u) / 255u;
+                            if (ma == 255u && op_u8 == 255u && sa == 255u) {
+                                df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = 255;
+                                continue;
+                            }
+                            unsigned tk = ma * op_u8 + 128u;
+                            unsigned k_q = (tk + (tk >> 8)) >> 8;
+                            unsigned tc = sa * k_q + 128u;
+                            unsigned cov = (tc + (tc >> 8)) >> 8;
                             if (cov >= 255u) {
                                 df[0] = sf[0]; df[1] = sf[1]; df[2] = sf[2]; df[3] = 255;
                             } else if (cov > 0u) {
                                 unsigned ia = 255u - cov;
-                                unsigned r_v = (sf[0] * k_q + df[0] * ia + 127u) / 255u;
-                                unsigned g_v = (sf[1] * k_q + df[1] * ia + 127u) / 255u;
-                                unsigned b_v = (sf[2] * k_q + df[2] * ia + 127u) / 255u;
-                                unsigned a_v = (255u * cov + df[3] * ia + 127u) / 255u;
+                                unsigned tr = sf[0] * k_q + df[0] * ia + 128u;
+                                unsigned tg = sf[1] * k_q + df[1] * ia + 128u;
+                                unsigned tb = sf[2] * k_q + df[2] * ia + 128u;
+                                unsigned ta = 255u * cov + df[3] * ia + 128u;
+                                unsigned r_v = (tr + (tr >> 8)) >> 8;
+                                unsigned g_v = (tg + (tg >> 8)) >> 8;
+                                unsigned b_v = (tb + (tb >> 8)) >> 8;
+                                unsigned a_v = (ta + (ta >> 8)) >> 8;
                                 df[0] = r_v > 255u ? 255 : (uint8_t)r_v;
                                 df[1] = g_v > 255u ? 255 : (uint8_t)g_v;
                                 df[2] = b_v > 255u ? 255 : (uint8_t)b_v;
@@ -2824,13 +3838,13 @@ static void grupo_fin(void *base);
 // coordenadas (las del formulario) salen ya en píxeles del lienzo de la máscara.
 // `ctm` es la CTM del dispositivo al abrir el grupo: su signo en y decide si el
 // ajuste debe voltear, porque el BBox del formulario tiene la y hacia arriba y
-// los píxeles hacia abajo. Es lo que se puede hacer con lo que llega: Grupo trae
-// la caja pero no la CTM con que se aplicó la máscara, así que con un grupo
-// girado o torcido el ajuste es aproximado (la caja envolvente de una CTM girada
-// es mayor que la CTM). El /Matrix del formulario no se aplica aparte: el ajuste
-// ya supone que su /BBox cae en la caja del grupo.
+// los píxeles hacia abajo. Con CTM girada, Form sin rotar en el padre o página
+// rotada se usa la CTM ISO (Matrix del /G × CTM local × CTM del dispositivo);
+// en páginas de pie sin giro se conserva el ajuste por caja, que es el que
+// esperan las pruebas de máscara y la malla.
 static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona,
-                          Rect area, Matriz ctm, Lienzo *lienzo, Pintor **pincel) {
+                          Rect area, Matriz ctm, Lienzo *lienzo, Pintor **pincel,
+                          const Grupo *grupo) {
     if (!d->doc || !smask || !lienzo || !pincel) return 0;
     if (d->profundidad_mascara >= MASCARA_PROFUNDIDAD) return 0;
     const PdfObj *form = pdf_dict_get(smask, "G");
@@ -2841,26 +3855,42 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona
     Rect caja;
     if (!rect_de_array(pdf_dict_get(form, "BBox"), &caja) || rect_vacio_p(caja)) return 0;
     double ancho_caja = caja.x1 - caja.x0, alto_caja = caja.y1 - caja.y0;
-    double ancho_zona = zona.x1 - zona.x0, alto_zona = zona.y1 - zona.y0;
-    if (!(ancho_zona > 0) || !(alto_zona > 0)) {
-        zona = area;
-        ancho_zona = zona.x1 - zona.x0;
-        alto_zona = zona.y1 - zona.y0;
+    if (!(ancho_caja > 0) || !(alto_caja > 0)) return 0;
+
+    // El grupo /SMask de reconciliar_mascara no trae hay_bbox_local: la CTM
+    // vigente al abrir el grupo es la del espacio de página.
+    int hay_bbox_local = grupo && (grupo->hay_bbox_local || grupo->mascara);
+    Matriz ctm_local = (grupo && grupo->hay_bbox_local) ? grupo->ctm_local
+                                                        : matriz_identidad();
+    int usar_ctm_iso = hay_bbox_local &&
+                       ((d->n_grupos > 0 && d->grupos[d->n_grupos - 1].sin_rotar) ||
+                        fabs(ctm.b) > 1e-6 || fabs(ctm.c) > 1e-6);
+    Matriz ajuste;
+    if (usar_ctm_iso) {
+        Matriz form_m = matriz_de_array(pdf_dict_get(form, "Matrix"));
+        ajuste = matriz_mul(form_m, matriz_mul(ctm_local, ctm));
+    } else {
+        double ancho_zona = zona.x1 - zona.x0, alto_zona = zona.y1 - zona.y0;
+        if (!(ancho_zona > 0) || !(alto_zona > 0)) {
+            zona = area;
+            ancho_zona = zona.x1 - zona.x0;
+            alto_zona = zona.y1 - zona.y0;
+        }
+        if (!(ancho_zona > 0) || !(alto_zona > 0))
+            return 0;
+        double sx = ancho_zona / ancho_caja, sy = alto_zona / alto_caja;
+        if (!isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) return 0;
+        // La y del BBox del formulario crece hacia arriba y la de los píxeles hacia
+        // abajo. Con la página normal la CTM del dispositivo tiene d < 0 (volteo),
+        // así que el borde inferior del formulario es el de arriba de la zona: se
+        // conserva ese signo para no pintar la máscara espejada en vertical.
+        double ty = zona.y0 - caja.y0 * sy;
+        if (ctm.d < 0) {
+            sy = -sy;
+            ty = zona.y1 - caja.y0 * sy;
+        }
+        ajuste = (Matriz){sx, 0, 0, sy, zona.x0 - caja.x0 * sx, ty};
     }
-    if (!(ancho_caja > 0) || !(alto_caja > 0) || !(ancho_zona > 0) || !(alto_zona > 0))
-        return 0;
-    double sx = ancho_zona / ancho_caja, sy = alto_zona / alto_caja;
-    if (!isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0) return 0;
-    // La y del BBox del formulario crece hacia arriba y la de los píxeles hacia
-    // abajo. Con la página normal la CTM del dispositivo tiene d < 0 (volteo),
-    // así que el borde inferior del formulario es el de arriba de la zona: se
-    // conserva ese signo para no pintar la máscara espejada en vertical.
-    double ty = zona.y0 - caja.y0 * sy;
-    if (ctm.d < 0) {
-        sy = -sy;
-        ty = zona.y1 - caja.y0 * sy;
-    }
-    Matriz ajuste = {sx, 0, 0, sy, zona.x0 - caja.x0 * sx, ty};
 
     size_t n = 0;
     uint8_t *datos = pdf_stream(form, &n);
@@ -2888,6 +3918,8 @@ static int mascara_pintar(DispositivoAnacleto *d, const PdfObj *smask, Rect zona
     if (d->n_estado > estado_base) {
         Estado *e = estado_actual(d);
         e->ctm = ajuste;
+        if (usar_ctm_iso && rect_finito(caja))
+            e->clip = rect_interseca(e->clip, caja_transformada(caja, ajuste));
         double t0 = perfil_ahora();
         contenido_ejecutar_bytes(d->doc, datos, n,
                                  (PdfObj *)pdf_dict_get(form, "Resources"),
@@ -2919,7 +3951,7 @@ static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect zo
     Pintor *pincel = NULL;
     Lienzo *l = lienzo_tomar(d, ancho, alto, &pincel);
     if (!l) return;
-    if (!mascara_pintar(d, grupo->mascara, zona, area, ctm, l, &pincel)) {
+    if (!mascara_pintar(d, grupo->mascara, zona, area, ctm, l, &pincel, grupo)) {
         lienzo_devolver(d, l, (Rect){0, 0, ancho, alto}, pincel);
         return;
     }
@@ -2944,6 +3976,8 @@ static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect zo
 static void grupo_inicio(void *base, const Grupo *grupo) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!grupo) return;
+    circ_flush(d);
+    d->ult_circ_valido = 0;
 
     // Dentro de una textura reutilizada no se dibuja nada: solo se guarda el
     // estado (para que lo que el contenido cambie no salga del grupo) y se
@@ -2988,8 +4022,8 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
     uint64_t firma = 0;
     unsigned usos = 0;
     Textura *textura = NULL;
-    int cacheable = grupo->aislado && !grupo->mascara && !rect_vacio_p(zona) &&
-                    rect_finito(zona) && !rect_vacio_p(area) &&
+    int cacheable = grupo->aislado && !grupo->mascara && !grupo->recortado &&
+                    !rect_vacio_p(zona) && rect_finito(zona) && !rect_vacio_p(area) &&
                     (area.x1 - area.x0) > 0 && (area.y1 - area.y0) > 0;
     // Un Form aislado con /BBox local se renderiza sin giro (en su propia caja)
     // y se compone afínmente al cerrar: así múltiples copias rotadas del mismo
@@ -3018,10 +4052,6 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
             int cbh = pixeles_de(lh * sy);
             if (cbw < 1) cbw = 1;
             if (cbh < 1) cbh = 1;
-            if (cbw <= 128 && cbh <= 128) {
-                cbw *= 2;
-                cbh *= 2;
-            }
             // Solo cuando la caja entera cabe razonablemente (no un zoom gigante
             // donde solo se ve una esquina).
             int area_w = pixeles_de(area.x1 - area.x0);
@@ -3141,6 +4171,8 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
 static void grupo_fin(void *base) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (d->n_grupos == 0) return;
+    circ_flush(d);
+    d->ult_circ_valido = 0;
     GrupoTrans g = d->grupos[--d->n_grupos];
     if (g.saltado) {
         if (g.textura) {
@@ -3253,6 +4285,11 @@ Dispositivo *dispositivo_nuevo(Lienzo *lienzo, Pool *pool) {
 void dispositivo_libre(Dispositivo *base) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
     if (!d) return;
+    circ_flush(d);
+    free(d->circ_l);
+    free(d->circ_r);
+    for (int i = 0; i < BANDAS_MAX; i++) pintor_libre(d->pintores_banda[i]);
+    free(d->sombra_cache_datos);
     for (int i = 0; i < d->n_libres; i++) {
         pintor_libre(d->libres[i].pincel);
         lienzo_libre(d->libres[i].lienzo);
@@ -3284,6 +4321,9 @@ void dispositivo_libre(Dispositivo *base) {
     }
     free(d->patrones);
     if (d->pincel) pintor_libre(d->pincel);
+    if (d->media_pincel) pintor_libre(d->media_pincel);
+    if (d->media_lienzo) lienzo_libre(d->media_lienzo);
+    free(d->afin_buf);
     free(d);
 }
 

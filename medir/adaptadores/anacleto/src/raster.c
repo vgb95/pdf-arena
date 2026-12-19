@@ -35,6 +35,11 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -2141,14 +2146,98 @@ static void aguja_acumula_f(float *area, int ancho_buf, int r0, int r1, int c0, 
     }
 }
 
+// Núcleos disponibles, sin caché: nada de estado global mutable compartido
+// entre hilos (un static con pereza sería una carrera). 1 si no se puede saber.
+static int nucleos_sistema(void) {
+#if defined(__APPLE__)
+    int n = 0;
+    size_t tam = sizeof n;
+    if (sysctlbyname("hw.ncpu", &n, &tam, NULL, 0) == 0 && n > 0) return n;
+#else
+#ifdef _SC_NPROCESSORS_ONLN
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) return (int)n;
+#endif
+#endif
+    return 1;
+}
+
+// Construcción de agujas repartida entre hilos. Cada tramo escribe solo sus
+// índices de ag[] (disjuntos) y lee la ruta y la matriz, inmutables.
+typedef struct {
+    const Ruta *r;
+    Matriz m;
+    Aguja *ag;
+} TareaConstruir;
+
+typedef struct {
+    TareaConstruir *t;
+    int cmd0;
+    int t0, t1;
+} TramoConstruir;
+
+// Construye las agujas de los triángulos [t0, t1) de un camino ya validado,
+// empezando en su primer comando cmd0 y en el punto t0 * 3. En ag[idx] deja la
+// aguja o, si el triángulo no vale, factor = 0 para compactar.
+static void agujas_tramo(TareaConstruir *t, int cmd0, int t0, int t1) {
+    const Ruta *r = t->r;
+    int cmd_idx = cmd0;
+    int pt_idx = t0 * 3;
+    for (int idx = t0; idx < t1; idx++) {
+        Punto q[3], a, b;
+        double w;
+        t->ag[idx].factor = 0.0f;  // por defecto, omitida
+        int paso = tri_subcamino(r, cmd_idx, &pt_idx, t->m, q);
+        if (!paso) break;  // la validación previa lo impide dentro del tramo
+        cmd_idx += paso;
+        if (!aguja_de_triangulo(q, &a, &b, &w)) continue;
+        double dx = b.x - a.x, dy = b.y - a.y;
+        double largo = sqrt(dx * dx + dy * dy);
+        double factor = largo * w;
+        if (!(factor > 0.0) || !isfinite(factor)) continue;
+        float ax = (float)a.x, ay = (float)a.y;
+        float bx = (float)b.x, by = (float)b.y;
+        float wf = (float)w;
+        Aguja item;
+        item.ax = ax; item.ay = ay;
+        item.dx = (float)dx; item.dy = (float)dy;
+        item.step_x = fabs(dx) < 1e-12 ? 0 : (dx > 0 ? 1 : -1);
+        item.step_y = fabs(dy) < 1e-12 ? 0 : (dy > 0 ? 1 : -1);
+        item.inv_dx = item.step_x ? (float)(1.0 / dx) : 0.0f;
+        item.inv_dy = item.step_y ? (float)(1.0 / dy) : 0.0f;
+        item.factor = (float)factor;
+        item.xmin = (ax < bx ? ax : bx) - wf;
+        item.xmax = (ax > bx ? ax : bx) + wf;
+        item.ymin = (ay < by ? ay : by) - wf;
+        item.ymax = (ay > by ? ay : by) + wf;
+        t->ag[idx] = item;
+    }
+}
+
+static void *agujas_tramo_hilo(void *u) {
+    TramoConstruir *tr = u;
+    agujas_tramo(tr->t, tr->cmd0, tr->t0, tr->t1);
+    return NULL;
+}
+
 static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
     *out = NULL;
     *out_n = 0;
     if (r->np < AGUJAS_MIN * 3 || (r->np % 3) != 0) return -1;
     int ntri = r->np / 3;
     if (r->n < ntri * 3 || r->n > ntri * 4) return -1;
+    int n_h = ntri >= 32768 ? nucleos_sistema() : 1;
+    if (n_h > 16) n_h = 16;
+    int seg_cmd[17] = {0};
+    int seg_tri[17] = {0};
+    int prox_s = 0;
     int vista = 0;
     for (int i = 0; i < r->n; ) {
+        while (prox_s < n_h && vista == (int)(((int64_t)prox_s * ntri) / n_h)) {
+            seg_cmd[prox_s] = i;
+            seg_tri[prox_s] = vista;
+            prox_s++;
+        }
         if (i + 3 > r->n || r->cmd[i] != CMD_MOVER || r->cmd[i + 1] != CMD_LINEA ||
             r->cmd[i + 2] != CMD_LINEA)
             return -1;
@@ -2157,6 +2246,11 @@ static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
         vista++;
     }
     if (vista != ntri) return -1;
+    while (prox_s <= n_h) {
+        seg_cmd[prox_s] = r->n;
+        seg_tri[prox_s] = ntri;
+        prox_s++;
+    }
     int muestras = ntri < 64 ? ntri : 64;
     int paso_m = ntri / muestras;
     if (paso_m < 1) paso_m = 1;
@@ -2183,6 +2277,33 @@ static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
     Aguja *ag = a_malloc((size_t)ntri * sizeof(Aguja));
     if (!ag) return -1;
     int n_ag = 0;
+    // Camino grande: se construye en paralelo por tramos disjuntos (uno por
+    // hilo) y se compacta en orden. Si no, el bucle secuencial de siempre.
+    if (ntri >= 32768 && n_h > 1) {
+        TareaConstruir t;
+        t.r = r;
+        t.m = m;
+        t.ag = ag;
+        TramoConstruir tramos[16];
+        pthread_t hilos[16] = {0};
+        int creados[16] = {0};
+        for (int h = 0; h < n_h; h++) {
+            tramos[h].t = &t;
+            tramos[h].cmd0 = seg_cmd[h];
+            tramos[h].t0 = seg_tri[h];
+            tramos[h].t1 = seg_tri[h + 1];
+            creados[h] = pthread_create(&hilos[h], NULL, agujas_tramo_hilo, &tramos[h]) == 0;
+            // Sin hilo nuevo, el tramo se hace aquí: es disjunto de los demás.
+            if (!creados[h]) agujas_tramo(&t, tramos[h].cmd0, tramos[h].t0, tramos[h].t1);
+        }
+        for (int h = 0; h < n_h; h++)
+            if (creados[h]) pthread_join(hilos[h], NULL);
+        for (int idx = 0; idx < ntri; idx++)
+            if (ag[idx].factor > 0.0f) ag[n_ag++] = ag[idx];
+        *out = ag;
+        *out_n = n_ag;
+        return 1;
+    }
     k = 0;
     for (int i = 0; i < r->n; ) {
         Punto q[3], a, b;
@@ -2218,7 +2339,83 @@ static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
     return 1;
 }
 
-static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, int c0, int c1) {
+// Datos compartidos de solo lectura por las franjas de agujas de una banda.
+typedef struct {
+    const Aguja *ag;
+    int n_ag;
+    int ancho;
+    int c0, c1;
+    Lienzo *lienzo;
+    float opacidad;
+    uint32_t srgb;
+    Color color;
+} TareaAgujas;
+
+// Una franja horizontal disjunta [by0, by1) y su área propia.
+typedef struct {
+    TareaAgujas *t;
+    int by0, by1;
+    float *area;
+} FranjaAgujas;
+
+// Acumula en area (ancho columnas por by1-by0 filas) las agujas que tocan la
+// franja [by0, by1) y mezcla solo esas filas en el lienzo. Cada franja escribe
+// únicamente sus filas, así que varias franjas corren a la vez sin carreras.
+static void agujas_franja(const Aguja *ag, int n_ag, int ancho, int c0, int c1,
+                          int by0, int by1, float *area, Lienzo *lienzo, float opacidad,
+                          uint32_t srgb, Color color, const uint8_t *mascara,
+                          int paso_mascara) {
+    float fy0 = (float)by0, fy1 = (float)by1;
+    float fx0 = (float)c0, fx1 = (float)(c1 + 1);
+    for (int i = 0; i < n_ag; i++) {
+        const Aguja *a = &ag[i];
+        if (a->ymax < fy0 || a->ymin >= fy1 || a->xmax < fx0 || a->xmin >= fx1) continue;
+        aguja_acumula_f(area, ancho, by0, by1, c0, c1, a);
+    }
+
+    uint8_t alfas[256];
+    for (int y = 0; y < by1 - by0; y++) {
+        const float *fila = area + (size_t)y * (size_t)ancho;
+        int nr = 0, racha0 = 0;
+        for (int x = 0; x < ancho; x++) {
+            float ar = fila[x];
+            int alfa = 0;
+            if (ar > 0.0f) {
+                float cov = 1.0f - expf(-ar);
+                alfa = (int)(cov * 255.0f * opacidad + 0.5f);
+                if (alfa > 255) alfa = 255;
+                if (alfa && mascara)
+                    alfa = div255(alfa * mascara[(size_t)(by0 + y) * (size_t)paso_mascara +
+                                                (size_t)(c0 + x)]);
+            }
+            if (alfa == 0) {
+                if (nr) {
+                    mezcla_racha(lienzo, by0 + y, racha0, alfas, nr, srgb, color);
+                    nr = 0;
+                }
+                continue;
+            }
+            if (nr == (int)sizeof alfas) {
+                mezcla_racha(lienzo, by0 + y, racha0, alfas, nr, srgb, color);
+                nr = 0;
+            }
+            if (nr == 0) racha0 = c0 + x;
+            alfas[nr++] = (uint8_t)alfa;
+        }
+        if (nr) mezcla_racha(lienzo, by0 + y, racha0, alfas, nr, srgb, color);
+    }
+}
+
+static void *agujas_franja_hilo(void *u) {
+    FranjaAgujas *f = u;
+    TareaAgujas *t = f->t;
+    agujas_franja(t->ag, t->n_ag, t->ancho, t->c0, t->c1, f->by0, f->by1, f->area,
+                  t->lienzo, t->opacidad, t->srgb, t->color, NULL, 0);
+    return NULL;
+}
+
+static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, int c0, int c1,
+                        int pagina_entera) {
     if (rz->destino) return 0;
     if (r->np < AGUJAS_MIN * 3 || (r->np % 3) != 0) return 0;
 
@@ -2290,6 +2487,67 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         free(propio);
         return 0;
     }
+    // Muchas agujas y banda alta: se reparte en franjas horizontales disjuntas.
+    // Cada franja acumula en su área (en total, la misma memoria que el área
+    // única) y mezcla solo sus filas, así que no hay carreras ni atomics. Si la
+    // reserva falla antes de mezclar nada, se sigue por el camino secuencial.
+    if (n_ag >= 16384 && alto >= 64 && !rz->mascara && pagina_entera) {
+        int n_franjas = nucleos_sistema();
+        if (alto / 16 < n_franjas) n_franjas = alto / 16;
+        if (n_franjas > 16) n_franjas = 16;
+        if (n_franjas > 1) {
+            FranjaAgujas franjas[16];
+            pthread_t hilos[16] = {0};
+            int creados[16] = {0};
+            memset(franjas, 0, sizeof franjas);
+            TareaAgujas t;
+            t.ag = ag;
+            t.n_ag = n_ag;
+            t.ancho = ancho;
+            t.c0 = c0;
+            t.c1 = c1;
+            t.lienzo = rz->lienzo;
+            t.opacidad = rz->opacidad;
+            t.srgb = rz->srgb;
+            t.color = rz->color;
+            int reservado = 1;
+            for (int i = 0; i < n_franjas; i++) {
+                franjas[i].t = &t;
+                franjas[i].by0 = r0 + (int)(((int64_t)i * alto) / n_franjas);
+                franjas[i].by1 = r0 + (int)(((int64_t)(i + 1) * alto) / n_franjas);
+                franjas[i].area = a_calloc(
+                    (size_t)ancho * (size_t)(franjas[i].by1 - franjas[i].by0), sizeof(float));
+                if (!franjas[i].area) {
+                    reservado = 0;
+                    break;
+                }
+            }
+            if (reservado) {
+                for (int i = 0; i < n_franjas; i++) {
+                    creados[i] =
+                        pthread_create(&hilos[i], NULL, agujas_franja_hilo, &franjas[i]) == 0;
+                    // Sin hilo nuevo, la franja se hace aquí: es disjunta de las
+                    // demás y el resultado no cambia.
+                    if (!creados[i]) agujas_franja_hilo(&franjas[i]);
+                }
+                for (int i = 0; i < n_franjas; i++)
+                    if (creados[i]) pthread_join(hilos[i], NULL);
+            }
+            for (int i = 0; i < n_franjas; i++) free(franjas[i].area);
+            if (reservado) {
+                // Agujas prestadas o propias solo se sueltan con todas las
+                // franjas terminadas: los hilos las leían.
+                if (prestado) {
+                    pthread_mutex_lock(&rc->cache_cerrojo);
+                    rc->agujas_usos--;
+                    pthread_mutex_unlock(&rc->cache_cerrojo);
+                }
+                free(propio);
+                return 1;
+            }
+        }
+    }
+
     float *area = a_calloc((size_t)ancho * (size_t)alto, sizeof(float));
     if (!area) {
         if (prestado) {
@@ -2301,13 +2559,8 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         return 0;
     }
 
-    float fy0 = (float)r0, fy1 = (float)r1;
-    float fx0 = (float)c0, fx1 = (float)(c1 + 1);
-    for (int i = 0; i < n_ag; i++) {
-        const Aguja *a = &ag[i];
-        if (a->ymax < fy0 || a->ymin >= fy1 || a->xmax < fx0 || a->xmin >= fx1) continue;
-        aguja_acumula_f(area, ancho, r0, r1, c0, c1, a);
-    }
+    agujas_franja(ag, n_ag, ancho, c0, c1, r0, r1, area, rz->lienzo, rz->opacidad, rz->srgb,
+                  rz->color, rz->mascara, rz->paso_mascara);
 
     if (prestado) {
         pthread_mutex_lock(&rc->cache_cerrojo);
@@ -2315,37 +2568,6 @@ static int agujas_banda(Relleno *rz, const Ruta *r, Matriz m, int r0, int r1, in
         pthread_mutex_unlock(&rc->cache_cerrojo);
     }
     free(propio);
-
-    uint8_t alfas[256];
-    for (int y = 0; y < alto; y++) {
-        const float *fila = area + (size_t)y * (size_t)ancho;
-        int nr = 0, racha0 = 0;
-        for (int x = 0; x < ancho; x++) {
-            float ar = fila[x];
-            int alfa = 0;
-            if (ar > 0.0f) {
-                float cov = 1.0f - expf(-ar);
-                alfa = (int)(cov * 255.0f * rz->opacidad + 0.5f);
-                if (alfa > 255) alfa = 255;
-                if (alfa && rz->mascara)
-                    alfa = div255(alfa * rz->mascara[(size_t)(r0 + y) * (size_t)rz->paso_mascara + (size_t)(c0 + x)]);
-            }
-            if (alfa == 0) {
-                if (nr) {
-                    mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
-                    nr = 0;
-                }
-                continue;
-            }
-            if (nr == (int)sizeof alfas) {
-                mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
-                nr = 0;
-            }
-            if (nr == 0) racha0 = c0 + x;
-            alfas[nr++] = (uint8_t)alfa;
-        }
-        if (nr) mezcla_racha(rz->lienzo, r0 + y, racha0, alfas, nr, rz->srgb, rz->color);
-    }
     free(area);
     return 1;
 }
@@ -2422,7 +2644,9 @@ static void rellenar_banda(Pintor *p, const Ruta *r, ReglaRelleno regla, int y0,
         }
         if (rects_alineados_banda(&rz, regla, r, m, r0, r1, c0, c1)) return;
     }
-    if (!rz.destino && regla == REGLA_NO_NULA && agujas_banda(&rz, r, m, r0, r1, c0, c1)) return;
+    if (!rz.destino && regla == REGLA_NO_NULA &&
+        agujas_banda(&rz, r, m, r0, r1, c0, c1, y0 <= 0 && y1 >= l->alto))
+        return;
 
     // Con la forma partida en bandas, el aplanado se comparte entre todas: se
     // hace una vez y cada banda filtra sus filas. Solo se hace con caminos
@@ -2495,9 +2719,15 @@ static inline double pto_largo(Punto a) { return hypot(a.x, a.y); }
 static void tz_arco(Trazador *t, Punto centro, Punto desde, double radio, double barrido) {
     if (radio <= 0 || barrido == 0) return;
     double a0 = atan2(desde.y - centro.y, desde.x - centro.x);
-    double paso = 2.0 * acos(1.0 - 0.1 / radio);
+    // Con radio < 0.05 el argumento de acos sale por debajo de -1 y da NaN:
+    // el barrido se queda en medio radián.
+    double c = 1.0 - 0.1 / radio;
+    double paso = c <= -1.0 ? 0.5 : 2.0 * acos(c);
     if (!(paso > 0.01)) paso = 0.01;
     if (paso > 0.5) paso = 0.5;
+    // Un remate redondo de menos de un cuarto de píxel no gana nada con 314
+    // segmentos por vuelta: unos pocos tramos gruesos bastan.
+    if (radio < 0.25 && paso < 1.0) paso = 1.0;
     int k = (int)ceil(fabs(barrido) / paso);
     if (k < 1) k = 1;
     if (k > 512) k = 512;
@@ -3279,6 +3509,94 @@ static int trazo_recto_u8(Pintor *p, const Ruta *r, int y0, int y1, double mitad
     int sr = (int)(srgb & 255), sg = (int)((srgb >> 8) & 255);
     int sb = (int)((srgb >> 16) & 255), sa = (int)((srgb >> 24) & 255);
 
+    // Camino rápido alineado a ejes: con dy o dx nulos el trazo es el
+    // rectángulo [bx0, bx1] x [by0, by1] y la cobertura es separable,
+    // cov = min(cov_x, cov_y): sin semiplanos ni productos escalares por píxel.
+    // Se calculan las mismas cotas que el camino general (una operación de
+    // menos y un min en vez de cuatro productos y tres min), así que la
+    // cobertura coincide también en los bordes y en trazos de menos de 1 px.
+    if (fabs(dy) < 1e-9 || fabs(dx) < 1e-9) {
+        int horizontal = fabs(dy) < 1e-9;
+        for (int y = r0; y < r1; y++) {
+            double py = (double)y + 0.5;
+            // La coordenada transversal: min de sus dos semiplanos, como en el
+            // camino general pero constante en la fila.
+            double my;
+            if (horizontal) {
+                double v2 = b2 * py + k2_c;
+                double v3 = b3 * py + k3_c;
+                my = v2 < v3 ? v2 : v3;
+            } else {
+                double v0 = b0 * py + k0_c;
+                double v1 = b1 * py + k1_c;
+                my = v0 < v1 ? v0 : v1;
+            }
+            if (my <= -0.5) continue;
+            float cov_y = my >= 0.5 ? 1.0f : (float)(my + 0.5);
+            int aa_int = (int)(cov_y * 255.0f * op + 0.5f);
+            if (aa_int > 255) aa_int = 255;
+            if (aa_int <= 0) continue;
+
+            // Intervalo de x con cobertura no nula y tramo interior (cov_x = 1).
+            double xmin = (double)c0 + 0.5, xmax = (double)c1 + 0.5;
+            double v = bx0 - 0.5;
+            if (v > xmin) xmin = v;
+            v = bx1 + 0.5;
+            if (v < xmax) xmax = v;
+            if (xmin > xmax) continue;
+            int ix0 = (int)ceil(xmin - 0.5);
+            int ix1 = (int)floor(xmax - 0.5);
+            if (ix0 < c0) ix0 = c0;
+            if (ix1 > c1) ix1 = c1;
+            if (ix0 > ix1) continue;
+
+            double fmin = (double)ix0 + 0.5, fmax = (double)ix1 + 0.5;
+            v = bx0 + 0.5;
+            if (v > fmin) fmin = v;
+            v = bx1 - 0.5;
+            if (v < fmax) fmax = v;
+            int hay_lleno = fmin <= fmax;
+            int fx0 = ix1 + 1, fx1 = ix0 - 1;
+            if (hay_lleno) {
+                fx0 = (int)ceil(fmin - 0.5);
+                fx1 = (int)floor(fmax - 0.5);
+                if (fx0 < ix0) fx0 = ix0;
+                if (fx1 > ix1) fx1 = ix1;
+                if (fx0 > fx1) hay_lleno = 0;
+            }
+
+            uint8_t *fila = datos + (size_t)y * (size_t)paso;
+            int fin = hay_lleno ? fx0 : ix1 + 1;
+            for (int x = ix0; x < fin; x++) {
+                double px = (double)x + 0.5;
+                double mx0 = px - bx0, mx1 = bx1 - px;
+                double mx = mx0 < mx1 ? mx0 : mx1;
+                double m = mx < my ? mx : my;
+                if (m <= -0.5) continue;
+                float cov = m >= 0.5 ? 1.0f : (float)(m + 0.5);
+                int aa = (int)(cov * 255.0f * op + 0.5f);
+                if (aa <= 0) continue;
+                if (aa > 255) aa = 255;
+                mezclar_u8_const(fila + (size_t)x * 4u, 1, srgb, aa);
+            }
+            if (hay_lleno)
+                mezclar_u8_const(fila + (size_t)fx0 * 4u, fx1 - fx0 + 1, srgb, aa_int);
+            for (int x = fx1 + 1; hay_lleno && x <= ix1; x++) {
+                double px = (double)x + 0.5;
+                double mx0 = px - bx0, mx1 = bx1 - px;
+                double mx = mx0 < mx1 ? mx0 : mx1;
+                double m = mx < my ? mx : my;
+                if (m <= -0.5) continue;
+                float cov = m >= 0.5 ? 1.0f : (float)(m + 0.5);
+                int aa = (int)(cov * 255.0f * op + 0.5f);
+                if (aa <= 0) continue;
+                if (aa > 255) aa = 255;
+                mezclar_u8_const(fila + (size_t)x * 4u, 1, srgb, aa);
+            }
+        }
+        return 1;
+    }
+
     for (int y = r0; y < r1; y++) {
         double py = (double)y + 0.5;
         double k0 = b0 * py + k0_c;
@@ -3356,6 +3674,152 @@ static int trazo_recto_u8(Pintor *p, const Ruta *r, int y0, int y1, double mitad
     return 1;
 }
 
+static inline void cov_seg_h(float *cov, int w, int r0, int r1, int c0, int c1,
+                             double x0, double x1, double y, float ancho) {
+    int iy = (int)floor(y);
+    if (iy < r0 || iy >= r1) return;
+    if (x1 < x0) { double t = x0; x0 = x1; x1 = t; }
+    if (x1 <= (double)c0 || x0 >= (double)(c1 + 1)) return;
+    if (x0 < (double)c0) x0 = (double)c0;
+    if (x1 > (double)(c1 + 1)) x1 = (double)(c1 + 1);
+    int ix0 = (int)floor(x0);
+    int ix1 = (int)floor(x1);
+    if (ix1 > c1) ix1 = c1;
+    float *fila = cov + (size_t)(iy - r0) * (size_t)w;
+    if (ix0 == ix1) {
+        fila[ix0 - c0] += (float)(x1 - x0) * ancho;
+    } else {
+        fila[ix0 - c0] += (float)((double)(ix0 + 1) - x0) * ancho;
+        for (int x = ix0 + 1; x < ix1; x++) fila[x - c0] += ancho;
+        if (ix1 > ix0 && ix1 <= c1)
+            fila[ix1 - c0] += (float)(x1 - (double)ix1) * ancho;
+    }
+}
+
+static inline void cov_seg_v(float *cov, int w, int r0, int r1, int c0, int c1,
+                             double x, double y0, double y1, float ancho) {
+    int ix = (int)floor(x);
+    if (ix < c0 || ix > c1) return;
+    if (y1 < y0) { double t = y0; y0 = y1; y1 = t; }
+    if (y1 <= (double)r0 || y0 >= (double)r1) return;
+    if (y0 < (double)r0) y0 = (double)r0;
+    if (y1 > (double)r1) y1 = (double)r1;
+    int iy0 = (int)floor(y0);
+    int iy1 = (int)floor(y1);
+    if (iy1 >= r1) iy1 = r1 - 1;
+    int col = ix - c0;
+    if (iy0 == iy1) {
+        cov[(size_t)(iy0 - r0) * (size_t)w + (size_t)col] += (float)(y1 - y0) * ancho;
+    } else {
+        cov[(size_t)(iy0 - r0) * (size_t)w + (size_t)col] += (float)((double)(iy0 + 1) - y0) * ancho;
+        for (int y = iy0 + 1; y < iy1; y++)
+            cov[(size_t)(y - r0) * (size_t)w + (size_t)col] += ancho;
+        if (iy1 > iy0 && iy1 < r1)
+            cov[(size_t)(iy1 - r0) * (size_t)w + (size_t)col] += (float)(y1 - (double)iy1) * ancho;
+    }
+}
+
+// Camino rápido analítico para trazos muy finos (<= 0,5 px) sobre rutas largas
+// formadas exclusivamente por segmentos alineados con los ejes: acumula cobertura
+// exacta en la banda sin generar millones de contornos ni aristas.
+static int trazo_segs_eje_finos_u8(Pintor *p, const Ruta *r, int y0, int y1, double ancho) {
+    if (r->n < 256 || ancho > 0.5 || p->lienzo->formato != LIENZO_U8 || p->mascara) return 0;
+    if (fabs(p->m.b) > 1e-9 || fabs(p->m.c) > 1e-9) return 0;
+    Lienzo *l = p->lienzo;
+    int r0 = y0 < 0 ? 0 : y0;
+    int r1 = y1 > l->alto ? l->alto : y1;
+    int c0 = 0, c1 = l->ancho - 1;
+    if (p->hay_clip) {
+        int cr0 = (int)floor(p->clip.y0), cr1 = (int)ceil(p->clip.y1);
+        int cc0 = (int)floor(p->clip.x0), cc1 = (int)ceil(p->clip.x1) - 1;
+        if (cr0 > r0) r0 = cr0;
+        if (cr1 < r1) r1 = cr1;
+        if (cc0 > c0) c0 = cc0;
+        if (cc1 < c1) c1 = cc1;
+    }
+    if (r0 >= r1 || c0 > c1) return 1;
+
+    // Verifica rápidamente que toda la ruta son segmentos eje-alineados (M/L/H/V/CERRAR).
+    Punto ini = {0, 0}, act = {0, 0};
+    int ip = 0;
+    for (int i = 0; i < r->n; i++) {
+        uint8_t cmd = r->cmd[i];
+        if (cmd == CMD_MOVER) {
+            ini = act = ruta_punto(r, ip++);
+        } else if (cmd == CMD_LINEA) {
+            Punto q = ruta_punto(r, ip++);
+            if (fabs(q.x - act.x) > 1e-6 && fabs(q.y - act.y) > 1e-6) return 0;
+            act = q;
+        } else if (cmd == CMD_CERRAR) {
+            if (fabs(ini.x - act.x) > 1e-6 && fabs(ini.y - act.y) > 1e-6) return 0;
+            act = ini;
+        } else {
+            return 0;
+        }
+    }
+
+    int w = c1 - c0 + 1, h = r1 - r0;
+    size_t n = (size_t)w * (size_t)h;
+    if (n > (16u << 20)) return 0;
+    float *cov = a_calloc(n, sizeof(float));
+    if (!cov) return 0;
+
+    double ma = p->m.a, md = p->m.d, me = p->m.e, mf = p->m.f;
+    float aw = (float)ancho;
+    ip = 0;
+    ini = act = (Punto){0, 0};
+    for (int i = 0; i < r->n; i++) {
+        uint8_t cmd = r->cmd[i];
+        if (cmd == CMD_MOVER) {
+            Punto q = ruta_punto(r, ip++);
+            ini = act = (Punto){ma * q.x + me, md * q.y + mf};
+        } else if (cmd == CMD_LINEA) {
+            Punto q = ruta_punto(r, ip++);
+            Punto qd = {ma * q.x + me, md * q.y + mf};
+            if (fabs(qd.y - act.y) <= fabs(qd.x - act.x))
+                cov_seg_h(cov, w, r0, r1, c0, c1, act.x, qd.x, act.y, aw);
+            else
+                cov_seg_v(cov, w, r0, r1, c0, c1, act.x, act.y, qd.y, aw);
+            act = qd;
+        } else if (cmd == CMD_CERRAR) {
+            if (fabs(ini.y - act.y) <= fabs(ini.x - act.x))
+                cov_seg_h(cov, w, r0, r1, c0, c1, act.x, ini.x, act.y, aw);
+            else
+                cov_seg_v(cov, w, r0, r1, c0, c1, act.x, act.y, ini.y, aw);
+            act = ini;
+        }
+    }
+
+    uint32_t srgb = color_a_8(p->trazo);
+    int sr = (int)(srgb & 255), sg = (int)((srgb >> 8) & 255);
+    int sb = (int)((srgb >> 16) & 255), sa = (int)((srgb >> 24) & 255);
+    float op = p->opacidad;
+    if (op > 1.0f) op = 1.0f;
+    if (op > 0.0f) {
+        uint8_t *datos = (uint8_t *)l->datos;
+        int paso = l->paso;
+        for (int y = r0; y < r1; y++) {
+            const float *cf = cov + (size_t)(y - r0) * (size_t)w;
+            uint8_t *df = datos + (size_t)y * (size_t)paso + (size_t)c0 * 4u;
+            for (int x = 0; x < w; x++, df += 4) {
+                float c = cf[x];
+                if (c <= 0.0f) continue;
+                if (c > 1.0f) c = 1.0f;
+                int aa = (int)(c * 255.0f * op + 0.5f);
+                if (aa <= 0) continue;
+                if (aa > 255) aa = 255;
+                int inv = 255 - aa;
+                df[0] = (uint8_t)div255(sr * aa + df[0] * inv);
+                df[1] = (uint8_t)div255(sg * aa + df[1] * inv);
+                df[2] = (uint8_t)div255(sb * aa + df[2] * inv);
+                df[3] = (uint8_t)div255(sa * aa + df[3] * inv);
+            }
+        }
+    }
+    free(cov);
+    return 1;
+}
+
 void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
     if (!p || !p->lienzo || !r || r->n == 0) return;
     if (r->rota) return;  // camino truncado: no se pinta a medias
@@ -3380,6 +3844,7 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         if (duty < 0) duty = 0;
         if (trazo_recto_u8(p, r, y0, y1, mitad, (float)duty)) return;
     }
+    if (!con_guion && ancho <= 0.5 && trazo_segs_eje_finos_u8(p, r, y0, y1, ancho)) return;
     // Holgura de la banda: el contorno del trazo sobresale como mucho el
     // inglete (mitad * límite) o el remate (mitad).
     Banda banda = {(double)y0, (double)y1, mitad * p->limite + 1.0};
