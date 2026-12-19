@@ -234,6 +234,18 @@ class Pluma:
             v.reverse()
         return [(list(v[0]), "m")] + [(list(p), "l") for p in v[1:]] + [([], "h")]
 
+    def lado(self, x0, y0, x1, y1):
+        """Un lado recto del punto actual (x0, y0) al (x1, y1): con `l`, o con `c`, `v` o `y` y los puntos
+        de control en los extremos, que es el mismo segmento. Los argumentos ya vienen escritos."""
+        x = self.r.random()
+        if x < 0.7:
+            return f"{x1} {y1} l"
+        if x < 0.8:
+            return f"{x0} {y0} {x1} {y1} {x1} {y1} c"
+        if x < 0.9:
+            return f"{x1} {y1} {x1} {y1} v"
+        return f"{x0} {y0} {x1} {y1} y"
+
     def operaciones(self, texto):
         ops, args, nivel = [], [], 0
         for t in self.TROZOS.findall(texto):
@@ -686,6 +698,37 @@ def gen_fractal(out, profundidad=11, curvas=300, pluma=None):
 W_ABISMO = 14400.0
 
 
+def rect_partido(pl):
+    """Un rectángulo de plantilla ({0} {1} una esquina, {3} {4} la opuesta) con sus vértices y uno o dos
+    más en mitad de algún lado ({5} y {6}, las coordenadas de los puntos medios)."""
+    x, y, x2, y2, xm, ym = "{0:.4f}", "{1:.4f}", "{3:.4f}", "{4:.4f}", "{5:.5f}", "{6:.5f}"
+    esquinas = [(x, y), (x2, y), (x2, y2), (x, y2)]
+    medios = [(xm, y), (x2, ym), (xm, y2), (x, ym)]
+    partidos = set(pl.r.sample(range(4), pl.r.randint(1, 2)))
+    v = []
+    for k in range(4):
+        v.append(esquinas[k])
+        if k in partidos:
+            v.append(medios[k])
+    i = pl.r.randrange(len(v))
+    v = v[i:] + v[:i]
+    if pl.si():
+        v.reverse()
+    return [(list(v[0]), "m")] + [(list(q), "l") for q in v[1:]] + [([], "h")]
+
+
+def edificio_curvo(pl):
+    """La plantilla de un edificio (color en {0}-{2}, vértices en {3}-{18}) con algunos lados como
+    curvas de Bézier rectas: los puntos de control en los extremos."""
+    pts = [(f"{{{k}:.4f}}", f"{{{k + 1}:.4f}}") for k in range(3, 19, 2)]
+    ops = [f"{pts[0][0]} {pts[0][1]} m"]
+    for k in range(1, 8):
+        ops.append(pl.lado(*pts[k - 1], *pts[k]))
+    if pl.si():
+        ops.append(pl.lado(*pts[7], *pts[0]))  # cerrar con un lado explícito antes de h
+    return "{0:.3f} {1:.3f} {2:.3f} rg " + " ".join(ops) + " h f"
+
+
 def abismo_chunks(L, deep, seed=1, pluma=None):
     rng = np.random.default_rng(seed)
     W = W_ABISMO
@@ -700,7 +743,10 @@ def abismo_chunks(L, deep, seed=1, pluma=None):
         # {3} y {4} son la esquina opuesta, para escribir el rectángulo con sus vértices
         esquinas = ["{0:.4f}", "{1:.4f}", "{2:.4f}", "{2:.4f}", "{3:.4f}", "{4:.4f}"]
         rs = pl.plantillas(60, lambda: pl.escribir(pl.rect(*esquinas), True) + "\n")
-        bs = pl.plantillas(60, lambda: pl.contenido(fmt_b, True) + "\n")
+        # Y la mitad de las veces, con un vértice más en mitad de uno o dos lados: con la unión redonda,
+        # un vértice en una recta no cambia el trazo. {5} y {6} son las coordenadas de los puntos medios.
+        rs += pl.plantillas(60, lambda: pl.escribir(rect_partido(pl), True) + "\n")
+        bs = pl.plantillas(60, lambda: pl.contenido(edificio_curvo(pl), True) + "\n")
         ts = pl.plantillas(60, lambda: pl.contenido(fmt_t, True) + "\n")
     elegir = pl.r.choice if pl else lambda v: v[0]
 
@@ -721,7 +767,9 @@ def abismo_chunks(L, deep, seed=1, pluma=None):
             y = row * s + m
             y2 = round(y, 4) + round(lado, 4)
             f = elegir(rs).format
-            yield "".join([f(x, y, lado, x2, y2) for x, x2 in (reversed(xs) if pl and pl.si() else xs)])
+            ym = (round(y, 4) + y2) / 2
+            yield "".join([f(x, y, lado, x2, y2, (round(x, 4) + x2) / 2, ym)
+                           for x, x2 in (reversed(xs) if pl and pl.si() else xs)])
         yield "S\n"
 
         if lvl == L:
@@ -1248,13 +1296,50 @@ def ovillo_agujas(n):
     return np.stack([a - normal, b, a + normal], 1) + C
 
 
+def ovillo_puentes(v, pl, trozo=2000):
+    """
+    Las mismas agujas, escritas de forma que no parezcan agujas. Cientos de agujas seguidas van en un
+    único subpath: de la primera se pasa a la siguiente por un puente, y al final se vuelve por los
+    mismos puentes, al revés. Un tramo recorrido en los dos sentidos no encierra área ni cambia el
+    número de vueltas, así que con la regla no nula no pinta nada. Además, algunos lados son curvas de
+    Bézier con los puntos de control en los extremos: rectas. El path es el mismo; solo deja de tener
+    un subpath de tres vértices por aguja. (Un vértice más en mitad de un lado también sería el mismo
+    path, pero no se usa: con agujas de 0,004 px, MuPDF redondea cada arista a su rejilla de muestreo
+    y un vértice de más le cambia el dibujo.)
+    """
+    vr = np.round(v, 4)
+    s = np.char.mod("%.4f", vr).tolist()
+    n, r = len(vr), pl.r
+    sal, i = [], 0
+    while i < n:
+        k = r.randint(400, 1600)  # de 200 a 800 subpaths en total, en vez de uno por aguja
+        inicios = []
+        for t in range(i, min(n, i + k)):
+            g = r.randrange(3)  # vértice inicial: el sentido no cambia
+            P = [s[t][(g + q) % 3] for q in range(3)]
+            if inicios:
+                sal.append(f"{P[0][0]} {P[0][1]} l")  # el puente, también con l a la vuelta: se anulan
+            else:
+                sal.append(f"{P[0][0]} {P[0][1]} m")
+            inicios.append(P[0])
+            for q in range(3):
+                sal.append(pl.lado(*P[q], *P[(q + 1) % 3]))
+            if len(sal) >= 6 * trozo:
+                yield "\n".join(sal) + "\n"
+                sal = []
+        sal += [f"{x} {y} l" for x, y in reversed(inicios[:-1])]
+        sal.append("h")
+        i += k
+    yield "\n".join(sal) + "\n"
+
+
 def gen_ovillo(out, agujas=333_334, pluma=None):
     """Un único path relleno con un millón de aristas que cruzan la página y se cortan entre sí."""
     p = PDF(out, pluma=pluma)
     catalog, pages, page = p.ids(3)
     v = ovillo_agujas(agujas)
     fmt = "{0:.4f} {1:.4f} m {2:.4f} {3:.4f} l {4:.4f} {5:.4f} l h\n"
-    fmts, paso = [fmt], 20_000
+    paso = 20_000
     if pluma:
         # Otra aguja y otro vértice inicial, y quizá el otro sentido, pero el mismo en todas: si no,
         # con la regla de relleno no nula unas agujas borrarían a otras.
@@ -1263,21 +1348,14 @@ def gen_ovillo(out, agujas=333_334, pluma=None):
             v = v[::-1]
         if pluma.si():
             v = v[:, ::-1]
-        paso = 500
-
-        def plantilla():
-            t = pluma.contenido(fmt + "f", True).rstrip()
-            return t[:-1] + "\n"  # sin la f final: es un único path
-        fmts = pluma.plantillas(60, plantilla)
 
     def trozos():
         yield (pluma.contenido("0.1 0.1 0.35 rg", True) if pluma else "0.1 0.1 0.35 rg") + "\n"
-        for i in range(0, agujas, paso):
-            w = v[i:i + paso]
-            if pluma:
-                w = np.roll(w, pluma.r.randrange(3), axis=1)
-            f = (pluma.r.choice(fmts) if pluma else fmt).format
-            yield "".join([f(*r) for r in w.reshape(-1, 6).tolist()])
+        if pluma:
+            yield from ovillo_puentes(v, pluma)
+        else:
+            for i in range(0, agujas, paso):
+                yield "".join([fmt.format(*r) for r in v[i:i + paso].reshape(-1, 6).tolist()])
         yield "f\n"
     contents, raw = p.contenidos(trozos())
     p.obj(page, f"<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 14400 14400] "
