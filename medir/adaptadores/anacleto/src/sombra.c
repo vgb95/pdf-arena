@@ -829,6 +829,44 @@ static AEstado pintar_tipo1(LienzoSombra *l, const SombraDef *def, Matriz inv,
 
 // ---------------------------------------------------------------- tipos 2 y 3
 
+// LUT de 1025 muestras de un gradiente (t = i/1024). Solo se usa si todas las
+// muestras son finitas y la curva es suave (ningún salto mayor de 0,05 entre
+// muestras vecinas, unas 13 unidades de 8 bits), para que la interpolación
+// lineal no se note. Devuelve 1 si la LUT es utilizable.
+static int construir_lut_1d(const SombraDef *def, FuncEval fn, void *fnctx,
+                            float lut[1025][3]) {
+    double comp[SOMBRA_MAX_COMP];
+    for (int i = 0; i <= 1024; i++) {
+        double t = (double)i / 1024.0;
+        fn(fnctx, &t, comp);
+        aplicar_color(def, comp, lut[i]);
+        if (!isfinite(lut[i][0]) || !isfinite(lut[i][1]) || !isfinite(lut[i][2]))
+            return 0;
+    }
+    for (int i = 0; i < 1024; i++) {
+        for (int c = 0; c < 3; c++) {
+            if (fabsf(lut[i + 1][c] - lut[i][c]) > 0.05f) return 0;
+        }
+    }
+    return 1;
+}
+
+// Interpola la LUT en t (acotado a [0, 1]).
+static inline void muestrear_lut_1d(const float lut[1025][3], double t, float rgb[3]) {
+    double u = t * 1024.0;
+    if (!(u > 0.0)) u = 0.0;
+    else if (u > 1024.0) u = 1024.0;
+    int idx = (int)u;
+    if (idx >= 1024) {
+        rgb[0] = lut[1024][0];
+        rgb[1] = lut[1024][1];
+        rgb[2] = lut[1024][2];
+        return;
+    }
+    float f = (float)(u - (double)idx);
+    for (int c = 0; c < 3; c++) rgb[c] = lut[idx][c] + f * (lut[idx + 1][c] - lut[idx][c]);
+}
+
 static AEstado pintar_tipo2(LienzoSombra *l, const SombraDef *def, Matriz inv,
                             FuncEval fn, void *fnctx, int ix0, int iy0, int ix1, int iy1) {
     if (def->ncomp < 1 || def->ncomp > SOMBRA_MAX_COMP) return A_ERR_FORMATO;
@@ -837,6 +875,11 @@ static AEstado pintar_tipo2(LienzoSombra *l, const SombraDef *def, Matriz inv,
     double dd = dx * dx + dy * dy;
     double comp[SOMBRA_MAX_COMP];
     float rgb[3];
+    int usa_lut = 0;
+    float lut[1025][3];
+    if (ix1 >= ix0 && iy1 >= iy0 &&
+        (int64_t)(ix1 - ix0 + 1) * (iy1 - iy0 + 1) >= 4096 && fn != NULL)
+        usa_lut = construir_lut_1d(def, fn, fnctx, lut);
     for (int y = iy0; y <= iy1; y++) {
         Punto p = matriz_aplica(inv, (Punto){ix0 + 0.5, y + 0.5});
         double t, dt;
@@ -856,8 +899,12 @@ static AEstado pintar_tipo2(LienzoSombra *l, const SombraDef *def, Matriz inv,
                 if (!def->extender[1]) continue;
                 tt = 1.0;
             }
-            fn(fnctx, &tt, comp);
-            aplicar_color(def, comp, rgb);
+            if (usa_lut) {
+                muestrear_lut_1d(lut, tt, rgb);
+            } else {
+                fn(fnctx, &tt, comp);
+                aplicar_color(def, comp, rgb);
+            }
             lienzo_poner(l, x, y, rgb);
         }
     }
@@ -904,14 +951,25 @@ static AEstado pintar_tipo3(LienzoSombra *l, const SombraDef *def, Matriz inv,
     double A = dx * dx + dy * dy - dr * dr;
     double dd = dx * dx + dy * dy;
     int axial = fabs(r0) < 1e-12 && fabs(r1) < 1e-12;  // dos círculos punto: como el axial
+    // Círculos concéntricos en el origen: el radio da t directamente y se
+    // evita resolver la ecuación radial por píxel.
+    int concentrico = !axial && fabs(dx) < 1e-12 && fabs(dy) < 1e-12 &&
+                      fabs(r0) < 1e-12 && r1 > 0.0;
     double comp[SOMBRA_MAX_COMP];
     float rgb[3];
+    int usa_lut = 0;
+    float lut[1025][3];
+    if (ix1 >= ix0 && iy1 >= iy0 &&
+        (int64_t)(ix1 - ix0 + 1) * (iy1 - iy0 + 1) >= 4096 && fn != NULL)
+        usa_lut = construir_lut_1d(def, fn, fnctx, lut);
     for (int y = iy0; y <= iy1; y++) {
         Punto p = matriz_aplica(inv, (Punto){ix0 + 0.5, y + 0.5});
         for (int x = ix0; x <= ix1; x++, p.x += inv.a, p.y += inv.b) {
             double qx = p.x - x0, qy = p.y - y0;
             double t;
-            if (axial) {
+            if (concentrico) {
+                t = sqrt(qx * qx + qy * qy) / r1;
+            } else if (axial) {
                 if (!(dd > 0.0)) continue;
                 t = (qx * dx + qy * dy) / dd;
             } else {
@@ -926,8 +984,12 @@ static AEstado pintar_tipo3(LienzoSombra *l, const SombraDef *def, Matriz inv,
                 if (!def->extender[1]) continue;
                 t = 1.0;
             }
-            fn(fnctx, &t, comp);
-            aplicar_color(def, comp, rgb);
+            if (usa_lut) {
+                muestrear_lut_1d(lut, t, rgb);
+            } else {
+                fn(fnctx, &t, comp);
+                aplicar_color(def, comp, rgb);
+            }
             lienzo_poner(l, x, y, rgb);
         }
     }
@@ -1248,10 +1310,12 @@ static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos
                                 if (cy < fy0) fy0 = cy;
                                 float fy1 = ay > by ? ay : by;
                                 if (cy > fy1) fy1 = cy;
-                                int ix0 = (int)(fx0 + 0.5f);
-                                int ix1 = (int)(fx1 - 0.5f);
-                                int iy0 = (int)(fy0 + 0.5f);
-                                int iy1 = (int)(fy1 - 0.5f);
+                                // Inclusión exacta de centros de píxel
+                                // (x + 0.5, y + 0.5) en la caja del triángulo.
+                                int ix0 = (int)ceilf(fx0 - 0.5f);
+                                int ix1 = (int)floorf(fx1 - 0.5f);
+                                int iy0 = (int)ceilf(fy0 - 0.5f);
+                                int iy1 = (int)floorf(fy1 - 0.5f);
                                 if (fx0 < 0.0f) ix0 = 0;
                                 if (fy0 < 0.0f) iy0 = 0;
                                 if (ix1 < 0 || iy1 < 0 || ix0 >= w || iy0 >= h || ix0 > ix1 || iy0 > iy1)

@@ -36,6 +36,19 @@
 #define CON_MEMORIA 0
 #endif
 
+// Detección portable de AddressSanitizer: GCC define __SANITIZE_ADDRESS__ y
+// Clang responde a __has_feature(address_sanitizer). ASan retiene en
+// cuarentena los búferes liberados, así que el pico de RSS entre pasadas no
+// mide fugas; bajo ASan se omite esa comprobación (LeakSanitizer las revisa al
+// salir).
+#if defined(__SANITIZE_ADDRESS__)
+#define EN_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define EN_ASAN 1
+#endif
+#endif
+
 static int fallos;
 static int comprobaciones;
 
@@ -198,6 +211,15 @@ static void prueba_camino_enorme(void) {
     comprueba_formato(labs(suma_antes - 64L * 255L) <= 64L * 255L / 10L,
                       "camino enorme: alfa total %ld, esperado %ld ±10%%", suma_antes,
                       64L * 255L);
+#ifdef EN_ASAN
+    // La cuarentena de ASan retiene los búferes liberados de la pasada 1, así
+    // que el pico de RSS entre pasadas no mide una fuga real: se omite.
+    // LeakSanitizer comprueba las fugas al terminar.
+    (void)pico_antes;
+    (void)pico_despues;
+    printf("  camino enorme: memoria entre pasadas no se comprueba con ASan "
+           "(cuarentena); LeakSanitizer revisa las fugas\n");
+#else
     if (pico_antes >= 0 && pico_despues >= 0) {
         comprueba_formato(pico_despues - pico_antes <= 32768L,
                           "camino enorme: la memoria crece %ld KB entre pasadas (tope 32 MB)",
@@ -205,6 +227,7 @@ static void prueba_camino_enorme(void) {
     } else {
         printf("  (memoria no medible en este sistema: las fugas finas, con ASan/valgrind)\n");
     }
+#endif
     printf("  camino enorme: %.2f s por pasada, alfa %ld\n", dt / 2.0, suma_antes);
 
     pintor_libre(p);
