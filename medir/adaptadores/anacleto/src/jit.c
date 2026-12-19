@@ -36,6 +36,8 @@
 #endif
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
 #endif
 
 // ------------------------------------------------------------------ arquitectura
@@ -4251,6 +4253,38 @@ static void rondas_eval_uno(const JitRondas *jr, double x0, double y0, double *o
     *oy = y;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static void rondas_eval_bloque16_avx2(const JitRondas *jr, uint32_t x[16], uint32_t y[16]) {
+    uint32_t P = jr->modulo;
+    int R = jr->n_rondas;
+    const uint16_t *ks = jr->claves;
+    __m256i x0 = _mm256_loadu_si256((const __m256i *)(x + 0));
+    __m256i y0 = _mm256_loadu_si256((const __m256i *)(y + 0));
+    __m256i x1 = _mm256_loadu_si256((const __m256i *)(x + 8));
+    __m256i y1 = _mm256_loadu_si256((const __m256i *)(y + 8));
+    const __m256 vinv = _mm256_set1_ps(jr->inv_p_f);
+    const __m256i vP = _mm256_set1_epi32((int)P);
+    for (int r = 0; r < R; r++) {
+        __m256i vk = _mm256_set1_epi32((int)ks[r]);
+        __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
+        __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
+        __m256i q0 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(t0), vinv));
+        __m256i q1 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(t1), vinv));
+        __m256i r0 = _mm256_sub_epi32(t0, _mm256_mullo_epi32(q0, vP));
+        __m256i r1 = _mm256_sub_epi32(t1, _mm256_mullo_epi32(q1, vP));
+        r0 = _mm256_add_epi32(r0, _mm256_and_si256(_mm256_srai_epi32(r0, 31), vP));
+        r1 = _mm256_add_epi32(r1, _mm256_and_si256(_mm256_srai_epi32(r1, 31), vP));
+        x0 = y0; y0 = r0;
+        x1 = y1; y1 = r1;
+    }
+    _mm256_storeu_si256((__m256i *)(x + 0), x0);
+    _mm256_storeu_si256((__m256i *)(y + 0), y0);
+    _mm256_storeu_si256((__m256i *)(x + 8), x1);
+    _mm256_storeu_si256((__m256i *)(y + 8), y1);
+}
+#endif
+
 static void rondas_eval_bloque16(const JitRondas *jr, uint32_t x[16], uint32_t y[16]) {
     uint32_t P = jr->modulo;
     int R = jr->n_rondas;
@@ -4291,6 +4325,11 @@ static void rondas_eval_bloque16(const JitRondas *jr, uint32_t x[16], uint32_t y
         vst1q_u32(x + 4, x1);  vst1q_u32(y + 4, y1);
         vst1q_u32(x + 8, x2);  vst1q_u32(y + 8, y2);
         vst1q_u32(x + 12, x3); vst1q_u32(y + 12, y3);
+        return;
+    }
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (P <= 4096 && __builtin_cpu_supports("avx2")) {
+        rondas_eval_bloque16_avx2(jr, x, y);
         return;
     }
 #endif

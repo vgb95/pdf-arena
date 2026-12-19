@@ -234,6 +234,7 @@ typedef struct {
     SombraPdf datos;
     FuncionPdf *funcion;
     int ncomp;
+    int es_malla5;
     Matriz matriz;
 } SombraGuardada;
 
@@ -318,6 +319,11 @@ struct DispositivoAnacleto {
     // Pintores reutilizables por banda (evita miles de pintor_nuevo/libre en líneas).
     Pintor *pintores_banda[BANDAS_MAX];
     Lienzo *pintores_banda_lienzo[BANDAS_MAX];
+    // Caché de un solo elemento para mallas tipo 5 reutilizadas (p. ej. como /SMask).
+    const PdfObj *sombra_cache_obj;
+    Matriz sombra_cache_m;
+    int sombra_cache_w, sombra_cache_h;
+    uint8_t *sombra_cache_datos;
     AEstado ultimo_error;    // primer fallo de dibujo no fatal (la vtable no devuelve estado)
 };
 
@@ -1752,6 +1758,13 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     int recorta = (mr >= 4 && mr <= 7);
     if (!rellena && !traza && !recorta) return;  // modo 3: invisible
 
+    // Descarta texto subpíxel antes de consultar diccionarios o fuentes.
+    Matriz base_texto = matriz_mul(t->matriz, e->ctm);
+    double tam_px = fmax(hypot(base_texto.a, base_texto.b), hypot(base_texto.c, base_texto.d));
+    if (tam_px < 0.2) return;
+    Rect recorte_op = recorte_operacion(d, e, clip);
+    if (rect_vacio_p(recorte_op)) return;
+
     Fuente *f = t->fuente_obj ? fuente_de_objeto(d, t->fuente_obj) : NULL;
     if (!f) f = e->fuente;
     if (!f) return;
@@ -1761,14 +1774,6 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     const char *nombre_sub = subtipo ? pdf_nombre(subtipo) : NULL;
     int compuesta = nombre_sub && strcmp(nombre_sub, "Type0") == 0;
 
-    // t->matriz ya va del espacio de texto al de usuario de la página (incluye
-    // la matriz de texto y la CTM del intérprete); la CTM del dispositivo lo
-    // lleva al de píxeles.
-    Matriz base_texto = matriz_mul(t->matriz, e->ctm);
-    double tam_px = fmax(hypot(base_texto.a, base_texto.b), hypot(base_texto.c, base_texto.d));
-    if (tam_px < 0.2) return;
-    Rect recorte_op = recorte_operacion(d, e, clip);
-    if (rect_vacio_p(recorte_op)) return;
     Color c_relleno = color_con_alfa(t->color, e->opacidad_relleno);
     Color c_trazo = color_con_alfa(t->color, e->opacidad_trazo);
 
@@ -2223,6 +2228,7 @@ static SombraGuardada *sombra_de_objeto(DispositivoAnacleto *d, const PdfObj *ob
     g->datos = sp;
     g->funcion = sp.funcion;
     g->ncomp = def.ncomp;
+    g->es_malla5 = def.tipo == SOMBRA_MALLA_RETICULA;
     g->matriz = matriz;
     return g;
 }
@@ -2254,13 +2260,6 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
         lienzo_paso(d->destino) != lienzo_ancho(d->destino) * 4)
         return;
     Rect area = recorte_operacion(d, e, clip);
-    if (getenv("ANACLETO_TRAZA") != NULL && d->n_grupos >= 10)
-        fprintf(stderr, "somb[%zu]: area=(%.1f,%.1f..%.1f,%.1f) orig=(%.1f,%.1f) dst=%dx%d ctm=(%.3f,%.3f,%.3f,%.3f,%.1f,%.1f) clip=(%.2f,%.2f..%.2f,%.2f)\n",
-                d->n_grupos, area.x0, area.y0, area.x1, area.y1,
-                d->origen.x, d->origen.y, lienzo_ancho(d->destino), lienzo_alto(d->destino),
-                e->ctm.a, e->ctm.b, e->ctm.c, e->ctm.d, e->ctm.e, e->ctm.f,
-                clip ? clip->caja.x0 : -1.0, clip ? clip->caja.y0 : -1.0,
-                clip ? clip->caja.x1 : -1.0, clip ? clip->caja.y1 : -1.0);
     if (rect_vacio_p(area)) return;
     SombraGuardada *g = sombra_de_objeto(d, s->objeto);
     if (!g) return;
@@ -2283,6 +2282,11 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
     }
     Rect dst_area = rect_pixeles(rect_interseca(rect_trasladar(area, -d->origen.x, -d->origen.y),
                                                 rect_lienzo(d->destino)));
+    if (tiene_clip_curvo && !rect_vacio_p(dst_area)) {
+        int w = pixeles_de(dst_area.x1 - dst_area.x0);
+        int h = pixeles_de(dst_area.y1 - dst_area.y0);
+        if (w <= 2 && h <= 2) tiene_clip_curvo = 0;
+    }
     if (tiene_clip_curvo && !rect_vacio_p(dst_area)) {
         int x0 = (int)dst_area.x0, y0 = (int)dst_area.y0;
         int w = pixeles_de(dst_area.x1 - dst_area.x0);
@@ -2352,7 +2356,38 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
 
     LienzoSombra ls = {lienzo_ancho(d->destino), lienzo_alto(d->destino), 4,
                        lienzo_datos(d->destino)};
-    sombra_pintar_paralelo(&ls, g->sombra, m_base, rect_trasladar(area, -d->origen.x, -d->origen.y),
+    Rect srect = rect_trasladar(area, -d->origen.x, -d->origen.y);
+    int cubre_todo = srect.x0 <= 0.5 && srect.y0 <= 0.5 &&
+                     srect.x1 >= (double)ls.ancho - 0.5 &&
+                     srect.y1 >= (double)ls.alto - 0.5;
+    size_t nbytes = (size_t)ls.ancho * (size_t)ls.alto * 4u;
+    if (g->es_malla5 && cubre_todo && nbytes > 0 && nbytes <= (16u << 20)) {
+        if (d->sombra_cache_obj == s->objeto && d->sombra_cache_datos &&
+            d->sombra_cache_w == ls.ancho && d->sombra_cache_h == ls.alto &&
+            memcmp(&d->sombra_cache_m, &m_base, sizeof m_base) == 0) {
+            memcpy(ls.datos, d->sombra_cache_datos, nbytes);
+            PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
+            return;
+        }
+        sombra_pintar_paralelo(&ls, g->sombra, m_base, srect,
+                               g->funcion ? evalua_sombra : NULL, &ev,
+                               d->pool ? pool_nucleos(d->pool) : 1);
+        if (!d->sombra_cache_datos ||
+            d->sombra_cache_w != ls.ancho || d->sombra_cache_h != ls.alto) {
+            free(d->sombra_cache_datos);
+            d->sombra_cache_datos = a_malloc(nbytes);
+            d->sombra_cache_w = d->sombra_cache_datos ? ls.ancho : 0;
+            d->sombra_cache_h = d->sombra_cache_datos ? ls.alto : 0;
+        }
+        if (d->sombra_cache_datos) {
+            memcpy(d->sombra_cache_datos, ls.datos, nbytes);
+            d->sombra_cache_obj = s->objeto;
+            d->sombra_cache_m = m_base;
+        }
+        PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
+        return;
+    }
+    sombra_pintar_paralelo(&ls, g->sombra, m_base, srect,
                            g->funcion ? evalua_sombra : NULL, &ev,
                            d->pool ? pool_nucleos(d->pool) : 1);
     PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
@@ -3741,6 +3776,7 @@ void dispositivo_libre(Dispositivo *base) {
     free(d->circ_l);
     free(d->circ_r);
     for (int i = 0; i < BANDAS_MAX; i++) pintor_libre(d->pintores_banda[i]);
+    free(d->sombra_cache_datos);
     for (int i = 0; i < d->n_libres; i++) {
         pintor_libre(d->libres[i].pincel);
         lienzo_libre(d->libres[i].lienzo);

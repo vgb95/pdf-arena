@@ -1085,7 +1085,7 @@ static AEstado pintar_tipo5_paralelo(Malla *m, const SombraDef *def, int n_hilos
     // Una máscara de 16x16 píxeles por fila de bloques (un uint64_t por fila
     // cuando tw <= 64) permite descartar grupos enteros de 16 quads sin ni
     // siquiera decodificar colores ni evaluar aristas.
-    static const int GRUPO_COL = 16;
+    static const int GRUPO_COL = 8;
     uint64_t fila_bits = (uint64_t)def->columnas * bits_vertice;
     if (def->alinear_filas) fila_bits = (fila_bits + 7u) & ~(uint64_t)7u;
     uint64_t n_filas = fila_bits ? ((uint64_t)def->datos_len * 8u) / fila_bits : 0;
