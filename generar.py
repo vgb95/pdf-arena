@@ -1282,6 +1282,7 @@ def gen_guiones(out, lineas=1000, periodo=2e-6, pluma=None):
 # --------------------------------------------------------------------------
 OVILLO_MULT = 7        # la aguja sale del ángulo t y llega al 7t: su envolvente es una epicicloide
 OVILLO_ANCHO = 0.06    # grosor de la base de cada aguja, en puntos, en una página de 14400
+CURVAS_OVILLO = 0.1    # con la Pluma, fracción de lados del ovillo escritos como Bézier rectas
 
 
 def ovillo_agujas(n):
@@ -1301,11 +1302,15 @@ def ovillo_puentes(v, pl, trozo=2000):
     Las mismas agujas, escritas de forma que no parezcan agujas. Cientos de agujas seguidas van en un
     único subpath: de la primera se pasa a la siguiente por un puente, y al final se vuelve por los
     mismos puentes, al revés. Un tramo recorrido en los dos sentidos no encierra área ni cambia el
-    número de vueltas, así que con la regla no nula no pinta nada. Además, algunos lados son curvas de
-    Bézier con los puntos de control en los extremos: rectas. El path es el mismo; solo deja de tener
-    un subpath de tres vértices por aguja. (Un vértice más en mitad de un lado también sería el mismo
-    path, pero no se usa: con agujas de 0,004 px, MuPDF redondea cada arista a su rejilla de muestreo
-    y un vértice de más le cambia el dibujo.)
+    número de vueltas, así que con la regla no nula no pinta nada. Además, algunos lados (un 3 %) son
+    curvas de Bézier con los puntos de control en los extremos: rectas. El path es el mismo; solo deja
+    de tener un subpath de tres vértices por aguja. (Un vértice más en mitad de un lado también sería el
+    mismo path, pero no se usa: con agujas de 0,004 px, MuPDF redondea cada arista a su rejilla de
+    muestreo y un vértice de más le cambia el dibujo.)
+
+    Los puentes son dos aristas más por aguja, aunque cortas: cuestan algo más (MuPDF +9 %, Xpdf +19 %,
+    pdf.js nada). Con un vértice inicial al azar en cada aguja cruzaban media página y MuPDF, pdf.js y
+    Xpdf pasaban de 5 min; Poppler y Xpdf se quedaban sin memoria.
     """
     vr = np.round(v, 4)
     s = np.char.mod("%.4f", vr).tolist()
@@ -1313,17 +1318,26 @@ def ovillo_puentes(v, pl, trozo=2000):
     sal, i = [], 0
     while i < n:
         k = r.randint(400, 1600)  # de 200 a 800 subpaths en total, en vez de uno por aguja
-        inicios = []
+        inicios, ant = [], None
         for t in range(i, min(n, i + k)):
-            g = r.randrange(3)  # vértice inicial: el sentido no cambia
+            if ant is None:
+                g = r.randrange(3)  # vértice inicial: el sentido no cambia
+            else:
+                # El puente va al vértice más cercano de la aguja siguiente, que está casi al lado: una
+                # arista corta. Con uno al azar cruzaría media página y costaría tanto como una aguja.
+                g = int(np.argmin(((vr[t] - ant) ** 2).sum(axis=1)))
             P = [s[t][(g + q) % 3] for q in range(3)]
+            ant = vr[t][g]
             if inicios:
                 sal.append(f"{P[0][0]} {P[0][1]} l")  # el puente, también con l a la vuelta: se anulan
             else:
                 sal.append(f"{P[0][0]} {P[0][1]} m")
             inicios.append(P[0])
             for q in range(3):
-                sal.append(pl.lado(*P[q], *P[(q + 1) % 3]))
+                if r.random() < CURVAS_OVILLO:
+                    sal.append(pl.lado(*P[q], *P[(q + 1) % 3]))
+                else:
+                    sal.append(f"{P[(q + 1) % 3][0]} {P[(q + 1) % 3][1]} l")
             if len(sal) >= 6 * trozo:
                 yield "\n".join(sal) + "\n"
                 sal = []
