@@ -300,16 +300,17 @@ jobs:
           if arr_f is not None:
               X0, X1, Y0, Y1 = dom
               def firmamento_n(px, py):
-                  # Centro del píxel en coordenadas del sombreado.
+                  # Centro del píxel en coordenadas del sombreado (arr_f[999 - py, px]).
                   cx = X0 + (px + 0.5) / 1000 * (X1 - X0)
-                  cy = Y0 + (999.5 - py) / 1000 * (Y1 - Y0)
+                  cy = Y0 + (py + 0.5) / 1000 * (Y1 - Y0)
                   zx = zy = 0.0
                   n = 0
                   while n < ITERS and zx * zx + zy * zy < 4:
                       zx, zy = zx * zx - zy * zy + cx, 2 * zx * zy + cy
                       n += 1
-                      # PostScript sin() va en grados.
-                      if n >= DESDE and math.sin(math.radians(K * zx)) * math.sin(math.radians(K * zy)) > U:
+                      # La trampa solo va en los pasos posteriores a DESDE (n > DESDE
+                      # tras incrementar); PostScript sin() va en grados.
+                      if n > DESDE and math.sin(math.radians(K * zx)) * math.sin(math.radians(K * zy)) > U:
                           break
                   return n
               def firmamento_rgb(n):
