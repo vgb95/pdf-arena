@@ -6,7 +6,7 @@ window.ARENA = {
  "limite": 300,
  "memoria_gb": 24,
  "semilla": 860008013,
- "actualizado": "2026-12-18",
+ "actualizado": "2026-12-19",
  "metodo": "<p><strong>Para repetir las mediciones:</strong></p>\n<ol><li><code>python3 generar.py todos --semilla 860008013</code> escribe los PDFs de esta ronda.</li><li><code>python3 medir/arena.py compilar</code> compila los adaptadores.</li><li><code>python3 medir/arena.py medir</code> mide (<code>--help</code> para elegir lectores y PDFs) y guarda los resultados en <code>medir/resultados.jsonl</code>.</li></ol>\n<p><code>python3 medir/arena.py ronda</code> hace una ronda completa con una semilla nueva. <code>python3 medir/arena.py web</code> regenera los datos de la web (en <code>docs/</code>) y <code>python3 medir/arena.py tabla</code>, el resumen del README.</p>\n<p><strong>Cómo se mide cada lector.</strong> Cada uno tiene un adaptador en <code>medir/adaptadores/</code> que usa su librería directamente. Los lectores se buscan en <code>lectores/</code>, fuera de git.</p>\n<ul><li><strong>PDFium y Xpdf</strong>: binarios oficiales (<a href=\"https://github.com/bblanchon/pdfium-binaries\">PDFium</a>, <a href=\"https://www.xpdfreader.com/download.html\">Xpdf</a>). Xpdf no tiene librería: cada paso es un proceso nuevo (<code>pdfinfo</code> para abrir y <code>pdftoppm</code> para cada página), que vuelve a abrir el documento.</li><li><strong>MuPDF y Ghostscript</strong>: compilados desde su código fuente. Ghostscript dibuja con suavizado (<code>-dGraphicsAlphaBits=4</code>), como en los visores.</li><li><strong>SumatraPDF</strong>: solo existe para Windows. Se mide su motor, la copia modificada de MuPDF de su repositorio, compilada en macOS y con los mismos pasos que da la aplicación al abrir (medidas de todas las páginas e índice) y al dibujar (extraer antes el texto y los enlaces). No incluye su ventana, su caché ni las fuentes de Windows.</li><li><strong>Sioyek</strong>: su versión publicada (2.0.0) usa MuPDF 1.20.0. Se mide con los pasos que da la aplicación al abrir (la página central, el índice) y, a la vez que dibuja, con sus hilos de fondo, que reabren el documento para medir todas las páginas y extraer todo el texto, y calculan el MD5 del fichero.</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/puntillista/README.md\">El Puntillista</a></strong>: no es un visor de uso general. Reconoce las construcciones concretas de estos PDFs, tal como los escribía <code>generar.py</code> antes de la semilla, y las dibuja con algoritmos propios; el resto se lo deja a MuPDF. Con los PDFs de semilla no reconoce ninguna y todo lo dibuja MuPDF.</li><li><strong><a href=\"https://github.com/SecureCMD/laminapdf\">LaminaPDF</a></strong>, <strong><a href=\"https://github.com/no0bie/kret-pdf-engine\">kret-pdf-engine</a></strong> y <strong><a href=\"https://github.com/AlekJulM/BoquitaPDF\">BoquitaPDF</a></strong>: motores propios (kret-pdf-engine y BoquitaPDF en C11 desde cero, sin MuPDF ni PDFium) que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Todos dibujan con todos los núcleos.</li><li><strong><a href=\"https://github.com/DVerdeV/quijote\">Quijote</a></strong>: motor propio sobre MuPDF 1.28.7, que CMake descarga y compila desde su repositorio, en la versión fijada en su adaptador. Dibuja con motores propios lo que a un rasterizador corriente le cuesta minutos (geometría más fina que un píxel, patrones anidados, funciones larguísimas, imágenes y mallas enormes) y deja el resto a MuPDF. Reparte el trabajo entre todos los núcleos.</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/churro/README.md\">Churro</a></strong>: PHP puro, sin librerías de dibujo (solo el zlib de PHP), con analizador, rasterizador e intérprete propios. Se mide con PHP 8.6.0 compilado desde su código fuente, con el JIT activado, y reparte los sombreados caros entre los núcleos con procesos (<code>pcntl_fork</code>).</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/anacleto/README.md\">Anacleto</a></strong>: motor propio en C11 desde cero, sin MuPDF, sin PDFium y sin dependencias externas: analizador, intérprete, descompresor Inflate paralelo, rasterizador, sombreados, transparencia y pool de hilos propios; se compila con <code>cc -std=c11 -O3 -pthread</code> desde su código fuente.</li><li><strong><a href=\"https://github.com/devruso-php-caca/pdf-arena/blob/main/medir/adaptadores/vibepdf/README.md\">vibe-pdf</a></strong>: MuPDF, pero divide cada página en 62.500 baldosas de 4 × 4 píxeles y abre un proceso nuevo por baldosa, que reabre el documento, dibuja la página entera y conserva su trozo. No se mide: con el límite de 5 minutos no terminaría ninguna página (la más rápida, la de los guiones, le llevaría unos 47).</li><li><strong><a href=\"https://github.com/WinixRunFun/PDFinitivo\">PDFinitivo</a></strong>: motor propio en Rust, sin MuPDF ni PDFium, que Cargo descarga y compila desde su repositorio, en la versión fijada en <code>medir/arena.py</code>. Dibuja con todos los núcleos.</li><li><strong><a href=\"https://github.com/anomalyco/darkline\">Darkline</a></strong>: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate <code>reader-core</code> (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en <code>medir/arena.py</code> y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden <code>darkline render</code>, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.</li></ul>",
  "lectores": [
   {
@@ -305,6 +305,21 @@ window.ARENA = {
    ]
   },
   {
+   "id": "enigma",
+   "fichero": "singularidad_enigma.pdf",
+   "peso": 309650,
+   "descripcion": "Cada píxel cifra sus coordenadas con 100.000 rondas de una red de Feistel, con una clave distinta en cada ronda: (x, y) → (y, (x + y² + k) mod 4093). Solo enteros por debajo de 2^24, así que la respuesta es exacta incluso en float32. No hay ciclos que detectar, ni bloques repetidos que enrollar, ni parecido entre vecinos que interpolar: el dibujo es ruido, y hay que calcularlo entero. Un solo error en una ronda y el píxel sale de otro color.",
+   "sesiones": [
+    {
+     "id": "portada",
+     "pagina": 1,
+     "titulo": "Página 1",
+     "texto": "Abrir el documento y dibujar la página 1.",
+     "referencia": "img/referencia_enigma_p1.webp"
+    }
+   ]
+  },
+  {
    "id": "guiones",
    "fichero": "singularidad_guiones.pdf",
    "peso": 25327,
@@ -331,6 +346,21 @@ window.ARENA = {
      "titulo": "Página 1",
      "texto": "Abrir el documento y dibujar la página 1.",
      "referencia": "img/referencia_ovillo_p1.webp"
+    }
+   ]
+  },
+  {
+   "id": "cebolla",
+   "fichero": "singularidad_cebolla.pdf",
+   "peso": 13941082,
+   "descripcion": "100.000 recortes circulares seguidos, sin <code>q</code> ni <code>Q</code> entre ellos: el recorte es la intersección de todos los anteriores. Después de cada uno se pinta la página entera de otro color, que solo cae en lo que queda. Quien guarde una máscara por recorte necesita terabytes; quien los vuelva a intersecar todos para cada relleno, 10^10 pruebas.",
+   "sesiones": [
+    {
+     "id": "portada",
+     "pagina": 1,
+     "titulo": "Página 1",
+     "texto": "Abrir el documento y dibujar la página 1.",
+     "referencia": "img/referencia_cebolla_p1.webp"
     }
    ]
   }
@@ -456,6 +486,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "pdfium:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.00131,
+   "motivo_abrir": null,
+   "cpu": 289.693,
+   "rss_mb": 59.6,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "pdfium:guiones:portada": {
    "clase": "na",
    "pagina": 0.046047,
@@ -485,6 +530,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 54.113,
    "imagen": "img/pdfium_ovillo_p1.webp"
+  },
+  "pdfium:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "Pasa de 24 GB de memoria y se corta",
+   "clase_abrir": "ok",
+   "abrir": 0.000221,
+   "motivo_abrir": null,
+   "cpu": 12.737,
+   "rss_mb": 9947.2,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "pdfium:infinito:aleatoria": {
    "clase": "na",
@@ -651,6 +711,21 @@ window.ARENA = {
    "dif": 14.81,
    "imagen": "img/mupdf_firmamento_p1.webp"
   },
+  "mupdf:enigma:portada": {
+   "clase": "na",
+   "pagina": 199.773519,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: en vez del ruido sale un degradado (diferencia media 70,4)",
+   "clase_abrir": "ok",
+   "abrir": 0.003101,
+   "motivo_abrir": null,
+   "cpu": 191.507,
+   "rss_mb": 32.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 70.387,
+   "imagen": "img/mupdf_enigma_p1.webp"
+  },
   "mupdf:guiones:portada": {
    "clase": "na",
    "pagina": 0.268973,
@@ -680,6 +755,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 7.13,
    "imagen": "img/mupdf_ovillo_p1.webp"
+  },
+  "mupdf:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "layer/clip nesting too deep",
+   "clase_abrir": "ok",
+   "abrir": 0.000266,
+   "motivo_abrir": null,
+   "cpu": 1.646,
+   "rss_mb": 3389.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "mupdf:infinito:aleatoria": {
    "clase": "ok",
@@ -846,6 +936,21 @@ window.ARENA = {
    "dif": 14.81,
    "imagen": "img/sumatrapdf_firmamento_p1.webp"
   },
+  "sumatrapdf:enigma:portada": {
+   "clase": "na",
+   "pagina": 191.708058,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: en vez del ruido sale un degradado (diferencia media 70,4)",
+   "clase_abrir": "ok",
+   "abrir": 0.003584,
+   "motivo_abrir": null,
+   "cpu": 187.694,
+   "rss_mb": 32.8,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 70.387,
+   "imagen": "img/sumatrapdf_enigma_p1.webp"
+  },
   "sumatrapdf:guiones:portada": {
    "clase": "na",
    "pagina": 0.328428,
@@ -875,6 +980,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 7.13,
    "imagen": "img/sumatrapdf_ovillo_p1.webp"
+  },
+  "sumatrapdf:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "Pasa de 24 GB de memoria y se corta",
+   "clase_abrir": "ok",
+   "abrir": 0.004224,
+   "motivo_abrir": null,
+   "cpu": 12.377,
+   "rss_mb": 10468.9,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "sumatrapdf:infinito:aleatoria": {
    "clase": "na",
@@ -1041,6 +1161,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "pdfjs:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.05226016599999994,
+   "motivo_abrir": null,
+   "cpu": 289.906,
+   "rss_mb": 374.1,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "pdfjs:guiones:portada": {
    "clase": "na",
    "pagina": 0.07824145800000001,
@@ -1070,6 +1205,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 92.317,
    "imagen": "img/pdfjs_ovillo_p1.webp"
+  },
+  "pdfjs:cebolla:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.04565849999999996,
+   "motivo_abrir": null,
+   "cpu": 291.818,
+   "rss_mb": 923.9,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "pdfjs:infinito:aleatoria": {
    "clase": "na",
@@ -1236,6 +1386,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "pdfkit:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.05158062465488911,
+   "motivo_abrir": null,
+   "cpu": 291.6,
+   "rss_mb": 41.4,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "pdfkit:guiones:portada": {
    "clase": "na",
    "pagina": 0.08649799972772598,
@@ -1265,6 +1430,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": null,
    "imagen": null
+  },
+  "pdfkit:cebolla:portada": {
+   "clase": "ok",
+   "pagina": 68.34292908292264,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.05808158311992884,
+   "motivo_abrir": null,
+   "cpu": 65.486,
+   "rss_mb": 202.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 2.78,
+   "imagen": "img/pdfkit_cebolla_p1.webp"
   },
   "pdfkit:infinito:aleatoria": {
    "clase": "na",
@@ -1431,6 +1611,21 @@ window.ARENA = {
    "dif": 222.901,
    "imagen": "img/poppler_firmamento_p1.webp"
   },
+  "poppler:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.004623,
+   "motivo_abrir": null,
+   "cpu": 290.509,
+   "rss_mb": 47.5,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "poppler:guiones:portada": {
    "clase": "limite",
    "pagina": null,
@@ -1460,6 +1655,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 96.491,
    "imagen": "img/poppler_ovillo_p1.webp"
+  },
+  "poppler:cebolla:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.001371,
+   "motivo_abrir": null,
+   "cpu": 290.564,
+   "rss_mb": 637.0,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "poppler:infinito:aleatoria": {
    "clase": "limite",
@@ -1626,6 +1836,21 @@ window.ARENA = {
    "dif": 222.901,
    "imagen": "img/ghostscript_firmamento_p1.webp"
   },
+  "ghostscript:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.004,
+   "motivo_abrir": null,
+   "cpu": 290.552,
+   "rss_mb": 28.9,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "ghostscript:guiones:portada": {
    "clase": "ok",
    "pagina": 0.176,
@@ -1655,6 +1880,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": null,
    "imagen": null
+  },
+  "ghostscript:cebolla:portada": {
+   "clase": "ok",
+   "pagina": 65.126,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.003,
+   "motivo_abrir": null,
+   "cpu": 63.461,
+   "rss_mb": 140.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 3.149,
+   "imagen": "img/ghostscript_cebolla_p1.webp"
   },
   "ghostscript:infinito:aleatoria": {
    "clase": "na",
@@ -1821,6 +2061,21 @@ window.ARENA = {
    "dif": 222.901,
    "imagen": "img/xpdf_firmamento_p1.webp"
   },
+  "xpdf:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.017127083614468575,
+   "motivo_abrir": null,
+   "cpu": 291.079,
+   "rss_mb": 88.0,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "xpdf:guiones:portada": {
    "clase": "ok",
    "pagina": 0.13441937416791916,
@@ -1850,6 +2105,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 96.486,
    "imagen": "img/xpdf_ovillo_p1.webp"
+  },
+  "xpdf:cebolla:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.004902750253677368,
+   "motivo_abrir": null,
+   "cpu": 289.755,
+   "rss_mb": 16.0,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "xpdf:infinito:aleatoria": {
    "clase": "limite",
@@ -2016,6 +2286,21 @@ window.ARENA = {
    "dif": 14.81,
    "imagen": "img/puntillista_firmamento_p1.webp"
   },
+  "puntillista:enigma:portada": {
+   "clase": "na",
+   "pagina": 254.282318,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: en vez del ruido sale un degradado (diferencia media 70,4)",
+   "clase_abrir": "ok",
+   "abrir": 0.002774,
+   "motivo_abrir": null,
+   "cpu": 247.358,
+   "rss_mb": 32.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": 70.387,
+   "imagen": "img/puntillista_enigma_p1.webp"
+  },
   "puntillista:guiones:portada": {
    "clase": "na",
    "pagina": 0.262143,
@@ -2045,6 +2330,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 7.13,
    "imagen": "img/puntillista_ovillo_p1.webp"
+  },
+  "puntillista:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "layer/clip nesting too deep",
+   "clase_abrir": "ok",
+   "abrir": 0.000172,
+   "motivo_abrir": null,
+   "cpu": 1.833,
+   "rss_mb": 2835.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "puntillista:infinito:aleatoria": {
    "clase": "ok",
@@ -2211,6 +2511,21 @@ window.ARENA = {
    "dif": 0.285,
    "imagen": "img/laminapdf_firmamento_p1.webp"
   },
+  "laminapdf:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.00248,
+   "motivo_abrir": null,
+   "cpu": 1808.451,
+   "rss_mb": 47.3,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
+  },
   "laminapdf:guiones:portada": {
    "clase": "ok",
    "pagina": 0.010677,
@@ -2240,6 +2555,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 6.672,
    "imagen": "img/laminapdf_ovillo_p1.webp"
+  },
+  "laminapdf:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "Pasa de 24 GB de memoria y se corta",
+   "clase_abrir": "ok",
+   "abrir": 0.000335,
+   "motivo_abrir": null,
+   "cpu": 42.683,
+   "rss_mb": 5720.0,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-18",
+   "dif": null,
+   "imagen": null
   },
   "laminapdf:infinito:aleatoria": {
    "clase": "ok",
@@ -2406,6 +2736,21 @@ window.ARENA = {
    "dif": 1.954,
    "imagen": "img/kret-pdf-engine_firmamento_p1.webp"
   },
+  "kret-pdf-engine:enigma:portada": {
+   "clase": "ok",
+   "pagina": 258.15891,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.00046,
+   "motivo_abrir": null,
+   "cpu": 1570.289,
+   "rss_mb": 121.1,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 0.0,
+   "imagen": "img/kret-pdf-engine_enigma_p1.webp"
+  },
   "kret-pdf-engine:guiones:portada": {
    "clase": "ok",
    "pagina": 0.014573,
@@ -2435,6 +2780,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 0.607,
    "imagen": "img/kret-pdf-engine_ovillo_p1.webp"
+  },
+  "kret-pdf-engine:cebolla:portada": {
+   "clase": "ok",
+   "pagina": 167.40916,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000249,
+   "motivo_abrir": null,
+   "cpu": 158.935,
+   "rss_mb": 30.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 1.162,
+   "imagen": "img/kret-pdf-engine_cebolla_p1.webp"
   },
   "kret-pdf-engine:infinito:aleatoria": {
    "clase": "ok",
@@ -2601,6 +2961,21 @@ window.ARENA = {
    "dif": 0.012,
    "imagen": "img/boquitapdf_firmamento_p1.webp"
   },
+  "boquitapdf:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000209,
+   "motivo_abrir": null,
+   "cpu": 1967.752,
+   "rss_mb": 80.1,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
+  },
   "boquitapdf:guiones:portada": {
    "clase": "ok",
    "pagina": 0.004604,
@@ -2630,6 +3005,21 @@ window.ARENA = {
    "fecha": "2026-12-18",
    "dif": 0.835,
    "imagen": "img/boquitapdf_ovillo_p1.webp"
+  },
+  "boquitapdf:cebolla:portada": {
+   "clase": "ok",
+   "pagina": 267.278488,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000246,
+   "motivo_abrir": null,
+   "cpu": 260.259,
+   "rss_mb": 15.1,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 2.507,
+   "imagen": "img/boquitapdf_cebolla_p1.webp"
   },
   "boquitapdf:infinito:aleatoria": {
    "clase": "ok",
@@ -2796,6 +3186,21 @@ window.ARENA = {
    "dif": 14.81,
    "imagen": "img/quijote_firmamento_p1.webp"
   },
+  "quijote:enigma:portada": {
+   "clase": "na",
+   "pagina": 192.904808,
+   "motivo": "Evalúa la función en una rejilla más gruesa que los píxeles e interpola: en vez del ruido sale un degradado (diferencia media 70,4; este PDF se lo deja a MuPDF)",
+   "clase_abrir": "ok",
+   "abrir": 0.000495,
+   "motivo_abrir": null,
+   "cpu": 186.679,
+   "rss_mb": 111.8,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 70.387,
+   "imagen": "img/quijote_enigma_p1.webp"
+  },
   "quijote:guiones:portada": {
    "clase": "ok",
    "pagina": 0.002075,
@@ -2825,6 +3230,21 @@ window.ARENA = {
    "fecha": "2026-12-18",
    "dif": 0.609,
    "imagen": "img/quijote_ovillo_p1.webp"
+  },
+  "quijote:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "layer/clip nesting too deep",
+   "clase_abrir": "ok",
+   "abrir": 0.000464,
+   "motivo_abrir": null,
+   "cpu": 3.462,
+   "rss_mb": 3418.0,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
   },
   "quijote:infinito:aleatoria": {
    "clase": "ok",
@@ -2991,6 +3411,21 @@ window.ARENA = {
    "dif": 23.405,
    "imagen": "img/sioyek_firmamento_p1.webp"
   },
+  "sioyek:enigma:portada": {
+   "clase": "na",
+   "pagina": 15.704128,
+   "motivo": "Evalúa la función en una rejilla todavía más gruesa que MuPDF e interpola: en vez del ruido salen manchas (diferencia media 74,0)",
+   "clase_abrir": "ok",
+   "abrir": 0.002658,
+   "motivo_abrir": null,
+   "cpu": 30.345,
+   "rss_mb": 44.6,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 74.005,
+   "imagen": "img/sioyek_enigma_p1.webp"
+  },
   "sioyek:guiones:portada": {
    "clase": "na",
    "pagina": 0.324601,
@@ -3020,6 +3455,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 7.13,
    "imagen": "img/sioyek_ovillo_p1.webp"
+  },
+  "sioyek:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "Pasa de 24 GB de memoria y se corta",
+   "clase_abrir": "ok",
+   "abrir": 0.000266,
+   "motivo_abrir": null,
+   "cpu": 15.064,
+   "rss_mb": 4843.6,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
   },
   "sioyek:infinito:aleatoria": {
    "clase": "na",
@@ -3186,6 +3636,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "churro:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.002331375,
+   "motivo_abrir": null,
+   "cpu": 0.958,
+   "rss_mb": 691.0,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
+  },
   "churro:guiones:portada": {
    "clase": "ok",
    "pagina": 1.134582458,
@@ -3215,6 +3680,21 @@ window.ARENA = {
    "fecha": "2026-12-17",
    "dif": 0.612,
    "imagen": "img/churro_ovillo_p1.webp"
+  },
+  "churro:cebolla:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000513,
+   "motivo_abrir": null,
+   "cpu": 289.62,
+   "rss_mb": 125.9,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
   },
   "churro:infinito:aleatoria": {
    "clase": "ok",
@@ -3381,6 +3861,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "anacleto:enigma:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "Se cae (SIGBUS) dentro del código que genera su JIT: un salto lleva a una zona sin escribir. Con 200 rondas dibuja bien; desde unas 5.000, se cae. El proceso muere con SIGBUS",
+   "clase_abrir": "ok",
+   "abrir": 0.001264,
+   "motivo_abrir": null,
+   "cpu": 0.384,
+   "rss_mb": 119.9,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
+  },
   "anacleto:guiones:portada": {
    "clase": "ok",
    "pagina": 0.043648,
@@ -3410,6 +3905,21 @@ window.ARENA = {
    "fecha": "2026-12-18",
    "dif": 0.739,
    "imagen": "img/anacleto_ovillo_p1.webp"
+  },
+  "anacleto:cebolla:portada": {
+   "clase": "na",
+   "pagina": 18.160911,
+   "motivo": "Recorta por la caja de cada círculo, no por el círculo: sale una cebolla de cuadrados (diferencia media 57,1)",
+   "clase_abrir": "ok",
+   "abrir": 0.000153,
+   "motivo_abrir": null,
+   "cpu": 53.015,
+   "rss_mb": 219.4,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 57.071,
+   "imagen": "img/anacleto_cebolla_p1.webp"
   },
   "anacleto:infinito:aleatoria": {
    "clase": "ok",
@@ -3576,6 +4086,21 @@ window.ARENA = {
    "dif": 0.011,
    "imagen": "img/pdfinitivo_firmamento_p1.webp"
   },
+  "pdfinitivo:enigma:portada": {
+   "clase": "ok",
+   "pagina": 85.378356,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000625,
+   "motivo_abrir": null,
+   "cpu": 500.975,
+   "rss_mb": 187.5,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 0.0,
+   "imagen": "img/pdfinitivo_enigma_p1.webp"
+  },
   "pdfinitivo:guiones:portada": {
    "clase": "ok",
    "pagina": 0.010926,
@@ -3605,6 +4130,21 @@ window.ARENA = {
    "fecha": "2026-12-18",
    "dif": 0.609,
    "imagen": "img/pdfinitivo_ovillo_p1.webp"
+  },
+  "pdfinitivo:cebolla:portada": {
+   "clase": "na",
+   "pagina": null,
+   "motivo": "Pasa de 24 GB de memoria y se corta",
+   "clase_abrir": "ok",
+   "abrir": 0.000244,
+   "motivo_abrir": null,
+   "cpu": 40.761,
+   "rss_mb": 5545.1,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
   },
   "pdfinitivo:infinito:aleatoria": {
    "clase": "ok",
@@ -3771,6 +4311,21 @@ window.ARENA = {
    "dif": null,
    "imagen": null
   },
+  "darkline:enigma:portada": {
+   "clase": "limite",
+   "pagina": null,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.009781,
+   "motivo_abrir": null,
+   "cpu": 292.938,
+   "rss_mb": 66.7,
+   "cortado": true,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": null,
+   "imagen": null
+  },
   "darkline:guiones:portada": {
    "clase": "na",
    "pagina": 0.0051,
@@ -3800,6 +4355,21 @@ window.ARENA = {
    "fecha": "2026-12-18",
    "dif": 14.155,
    "imagen": "img/darkline_ovillo_p1.webp"
+  },
+  "darkline:cebolla:portada": {
+   "clase": "ok",
+   "pagina": 3.573084,
+   "motivo": null,
+   "clase_abrir": "ok",
+   "abrir": 0.000676,
+   "motivo_abrir": null,
+   "cpu": 7.871,
+   "rss_mb": 2787.4,
+   "cortado": false,
+   "limite": 300,
+   "fecha": "2026-12-19",
+   "dif": 2.946,
+   "imagen": "img/darkline_cebolla_p1.webp"
   },
   "darkline:infinito:aleatoria": {
    "clase": "ok",

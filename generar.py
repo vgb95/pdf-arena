@@ -52,11 +52,18 @@ Cada monstruo ataca un punto débil distinto:
              activan pasadas 400 iteraciones: un cielo de estrellas dentro del negro,
              que pierde quien rellene un bloque porque todo su borde llega al tope.
 
+  enigma     Cada píxel cifra sus coordenadas con 100.000 rondas de una red de Feistel, con
+             enteros: sin ciclos, sin bloques repetidos y sin parecido entre vecinos. No hay
+             atajo: hay que calcularlo todo.
+
   guiones    Mil líneas discontinuas con guiones de una millonésima de punto: unos
              10^13 guiones. Lo que hay que ver es el tono medio de cada línea.
 
   ovillo     Un único path relleno con un millón de aristas que cruzan la página de
              lado a lado y se cortan entre sí.
+
+  cebolla    100.000 recortes circulares seguidos, sin q ni Q, cada uno con la página entera
+             pintada debajo: el recorte es la intersección de todos los anteriores.
 
 Cada vez que se ejecuta, los escribe de otra forma equivalente, según una semilla: otros nombres
 de recursos, otro orden de claves, otros operadores, los mismos números escritos de otra manera,
@@ -76,6 +83,8 @@ Uso:
   python3 generar.py firmamento --iteraciones 10000
   python3 generar.py guiones --lineas 1000 --periodo 2e-6
   python3 generar.py ovillo --agujas 333334
+  python3 generar.py enigma --rondas 100000
+  python3 generar.py cebolla --vueltas 50
 
 Sin dependencias salvo numpy.
 """
@@ -1281,10 +1290,136 @@ def gen_ovillo(out, agujas=333_334, pluma=None):
 
 
 # --------------------------------------------------------------------------
+# 11. ENIGMA
+# --------------------------------------------------------------------------
+# Cada píxel cifra sus coordenadas enteras con una red de Feistel: (x, y) -> (y, (x + y² + k) mod p), con
+# una clave k distinta en cada ronda. Solo enteros por debajo de 2^24, así que el resultado es exacto
+# incluso en float32. Es una biyección: no hay ciclos que detectar ni órbitas que se junten; las claves
+# cambian en cada ronda, así que no hay bloques repetidos; y el color de un píxel no se parece al de su
+# vecino, así que no se puede interpolar. Solo queda calcularlo todo.
+ENIGMA_P = 4093
+ENIGMA_RONDAS = 100_000
+ENIGMA_MARCA = "77777"  # hueco para la clave en las plantillas de la ronda
+# Pila: x y. Deja: y (x + y² + k) mod p.
+ENIGMA_RONDA = f"dup dup mul {ENIGMA_MARCA} add 3 -1 roll add {ENIGMA_P} mod\n"
+
+
+def enigma_claves(rondas):
+    """Las claves de cada ronda. No dependen de la semilla: el dibujo tiene que ser siempre el mismo."""
+    r = random.Random("enigma")
+    return [r.randrange(ENIGMA_P) for _ in range(rondas)]
+
+
+def gen_enigma(out, rondas=ENIGMA_RONDAS, pluma=None):
+    """Sombreado tipo 1 de 1000 x 1000 cuya función cifra las coordenadas del píxel con `rondas` rondas."""
+    p = PDF(out, pluma=pluma)
+    catalog, pages, page = p.ids(3)
+    fn = p.alloc()
+    formas = [p.ps(ENIGMA_RONDA, 0.1) + "\n" for _ in range(8)] if pluma else [ENIGMA_RONDA]
+    assert all(f.count(ENIGMA_MARCA) == 1 for f in formas)
+    claves = enigma_claves(rondas)
+    ops = 0
+
+    def codigo():
+        nonlocal ops
+        yield "{ " + p.ps("cvi exch cvi exch") + "\n"
+        for i in range(0, rondas, 1000):
+            ks = claves[i:i + 1000]
+            elegidas = pluma.r.choices(formas, k=len(ks)) if pluma else formas * len(ks)
+            trozo = "".join(f.replace(ENIGMA_MARCA, str(k)) for f, k in zip(elegidas, ks))
+            ops += len(trozo.split())
+            yield trozo
+        m = ENIGMA_P - 1
+        yield p.ps(f"exch {m} div exch {m} div 1 2 index sub") + " }"
+    raw, _ = p.stream(fn, "/FunctionType 4 /Domain [0 1000 0 1000] /Range [0 1 0 1 0 1]", codigo(), level=9)
+    sh = p.alloc()
+    p.obj(sh, f"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1000 0 1000] /Function {fn} 0 R >>")
+    contents, _ = p.contenidos([p.c("/Sh sh")])
+    p.obj(page, f"<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 1000 1000] "
+                f"/Resources << /Shading << /Sh {sh} 0 R >> >> /Contents {contents} >>")
+    p.obj(pages, f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
+    p.obj(catalog, f"<< /Type /Catalog /Pages {pages} 0 R >>")
+    size = p.close(catalog)
+    print(f"  enigma: función PostScript de {rondas:,} rondas de Feistel y {ops:,} operadores "
+          f"({human(raw)} sin comprimir) que se evalúa en cada píxel; fichero {human(size)}")
+
+
+# --------------------------------------------------------------------------
+# 12. CEBOLLA
+# --------------------------------------------------------------------------
+# 100.000 recortes circulares seguidos, sin q ni Q: el recorte es la intersección de todos los anteriores.
+# Después de cada uno se pinta la página entera de otro color, que solo cae en lo que queda. Los círculos
+# dan CEBOLLA_VUELTAS vueltas, de CEBOLLA_PASOS en CEBOLLA_PASOS: el centro gira alrededor de un punto que
+# se desplaza, y el radio encoge de vuelta en vuelta. Cada vuelta deja una capa de la cebolla.
+CEBOLLA_VUELTAS, CEBOLLA_PASOS = 50, 2000
+
+
+def cebolla_vueltas(vueltas=CEBOLLA_VUELTAS):
+    """Por vuelta: centro del giro (ox, oy), radio r de los círculos, radio rho del giro y ángulo inicial."""
+    t = np.arange(vueltas, dtype=float)
+    f = t / max(vueltas - 1, 1)
+    ox = 500 + 30 * np.sin(0.25 * t)
+    oy = 500 + 30 * np.cos(0.17 * t)
+    r = 470 - 420 * f ** 0.85
+    rho = 16 - 8 * f
+    theta0 = t * 2.399963229728653  # ángulo áureo
+    return ox, oy, r, rho, theta0
+
+
+def cebolla_colores(vueltas=CEBOLLA_VUELTAS, pasos=CEBOLLA_PASOS):
+    """Color de cada nivel: el tono cambia de vuelta en vuelta, y el brillo ondula dentro de cada una."""
+    t, k = np.divmod(np.arange(vueltas * pasos), pasos)
+    h = 0.9 * t / vueltas
+    v = 0.72 + 0.28 * np.cos(2 * np.pi * 3 * k / pasos)
+    return np.round(np.stack([v * (0.5 + 0.5 * np.cos(2 * np.pi * (h - c / 3))) for c in range(3)], 1), 3)
+
+
+def gen_cebolla(out, vueltas=CEBOLLA_VUELTAS, pluma=None):
+    p = PDF(out, pluma=pluma)
+    catalog, pages, page = p.ids(3)
+    ox, oy, r, rho, theta0 = cebolla_vueltas(vueltas)
+    colores = cebolla_colores(vueltas)
+    h = 4 / 3 * math.tan(math.pi / 16)  # Bézier de un octavo de círculo
+    fmt = ("{0:.3f} {1:.3f} m " + "".join(f"{{{2 + 6 * i}:.3f}} {{{3 + 6 * i}:.3f}} {{{4 + 6 * i}:.3f}} "
+                                          f"{{{5 + 6 * i}:.3f}} {{{6 + 6 * i}:.3f}} {{{7 + 6 * i}:.3f}} c "
+                                          for i in range(8))
+           + "W n {50:.3f} {51:.3f} {52:.3f} rg 0 0 1000 1000 re f\n")
+    fmts = pluma.plantillas(60, lambda: pluma.contenido(fmt, True) + "\n") if pluma else [fmt]
+
+    def trozos():
+        for t in range(vueltas):
+            for k0 in range(0, CEBOLLA_PASOS, 250):
+                k = np.arange(k0, k0 + 250)
+                th = theta0[t] + 2 * np.pi * k / CEBOLLA_PASOS
+                cx, cy = ox[t] + rho[t] * np.cos(th), oy[t] + rho[t] * np.sin(th)
+                # Por dónde empieza el círculo y en qué sentido va: con un círculo solo, da igual.
+                ini, sen = (pluma.r.randrange(8), pluma.r.choice((1, -1))) if pluma else (0, 1)
+                a = (ini + sen * np.arange(9)) * np.pi / 4
+                ca, sa = np.cos(a), np.sin(a)
+                R = r[t]
+                P = np.stack([cx[:, None] + R * ca, cy[:, None] + R * sa], 2)          # (n, 9, 2)
+                T = np.stack([-sa, ca], 1) * (sen * h * R)                              # (9, 2)
+                c1, c2 = P[:, :-1] + T[:-1], P[:, 1:] - T[1:]
+                arcos = np.concatenate([c1, c2, P[:, 1:]], 2)                           # (n, 8, 6)
+                filas = np.concatenate([P[:, 0], arcos.reshape(-1, 48), colores[t * CEBOLLA_PASOS + k]], 1)
+                f = (pluma.r.choice(fmts) if pluma else fmt).format
+                yield "".join([f(*fila) for fila in filas.tolist()])
+    contents, raw = p.contenidos(trozos())
+    p.obj(page, f"<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 1000 1000] "
+                f"/Resources << >> /Contents {contents} >>")
+    p.obj(pages, f"<< /Type /Pages /Kids [{page} 0 R] /Count 1 >>")
+    p.obj(catalog, f"<< /Type /Catalog /Pages {pages} 0 R >>")
+    size = p.close(catalog)
+    print(f"  cebolla: {vueltas * CEBOLLA_PASOS:,} recortes circulares seguidos, cada uno con la página entera "
+          f"pintada debajo; {human(raw)} sin comprimir; fichero {human(size)}")
+
+
+# --------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("monstruo", choices=["fractal", "abismo", "gigapixel", "infinito", "malla",
-                                         "babel", "oraculo", "firmamento", "guiones", "ovillo", "todos"])
+                                         "babel", "oraculo", "firmamento", "enigma", "guiones", "ovillo",
+                                         "cebolla", "todos"])
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "out"))
     ap.add_argument("--sufijo", default="")
     ap.add_argument("--profundidad", type=int, default=11, help="fractal: niveles (coste 5^n)")
@@ -1302,14 +1437,16 @@ def main():
     ap.add_argument("--lineas", type=int, default=1000, help="guiones: número de líneas")
     ap.add_argument("--periodo", type=float, default=2e-6, help="guiones: guion + hueco, en puntos")
     ap.add_argument("--agujas", type=int, default=333_334, help="ovillo: triángulos (3 aristas cada uno)")
+    ap.add_argument("--rondas", type=int, default=ENIGMA_RONDAS, help="enigma: rondas de Feistel")
+    ap.add_argument("--vueltas", type=int, default=CEBOLLA_VUELTAS, help=f"cebolla: vueltas de {CEBOLLA_PASOS} recortes")
     ap.add_argument("--semilla", type=int, help="cómo se escriben los PDFs (por defecto, una nueva al azar)")
     a = ap.parse_args()
     semilla = secrets.randbelow(10 ** 9) if a.semilla is None else a.semilla
     print(f"Semilla {semilla} (para repetirlos: --semilla {semilla})")
     os.makedirs(a.out, exist_ok=True)
 
-    todo = ["fractal", "babel", "oraculo", "firmamento", "guiones", "ovillo", "abismo", "malla", "infinito",
-            "gigapixel"] if a.monstruo == "todos" else [a.monstruo]
+    todo = ["fractal", "babel", "oraculo", "firmamento", "enigma", "guiones", "ovillo", "cebolla", "abismo",
+            "malla", "infinito", "gigapixel"] if a.monstruo == "todos" else [a.monstruo]
     for m in todo:
         path = os.path.join(a.out, f"singularidad_{m}{a.sufijo}.pdf")
         print(f"Generando {path} ...", flush=True)
@@ -1331,6 +1468,10 @@ def main():
             gen_oraculo(path, a.iteraciones, pluma=pluma)
         elif m == "firmamento":
             gen_firmamento(path, a.iteraciones, pluma=pluma)
+        elif m == "enigma":
+            gen_enigma(path, a.rondas, pluma=pluma)
+        elif m == "cebolla":
+            gen_cebolla(path, a.vueltas, pluma=pluma)
         elif m == "guiones":
             gen_guiones(path, a.lineas, a.periodo, pluma=pluma)
         elif m == "ovillo":

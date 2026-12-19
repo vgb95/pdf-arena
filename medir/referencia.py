@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Respuestas correctas de babel, oraculo, firmamento, guiones y ovillo, calculadas con numpy sin ningún lector de PDF.
+"""Respuestas correctas de babel, oraculo, firmamento, enigma, guiones, ovillo y cebolla, calculadas con numpy sin ningún lector de PDF.
 
     python3 medir/referencia.py      # escribe out/medidas/referencia_*.ppm
+    python3 medir/referencia.py enigma cebolla   # solo esas
 
 Salen de las mismas constantes que usa generar.py con sus parámetros por defecto. `arena.py hoja` las pone
 en la primera fila, para comparar a ojo lo que dibuja cada lector.
@@ -125,6 +126,71 @@ def ref_firmamento():
     return ref_oraculo(g.FIRMAMENTO_DOM, trampas=True)
 
 
+# ---------------------------------------------------------------- enigma
+
+def enigma_filas(args):
+    """Filas [a, b) de la imagen: cada píxel parte de sus coordenadas enteras (x a la derecha, y hacia arriba)."""
+    a, b, rondas = args
+    x = np.tile(np.arange(N, dtype=np.int32), b - a)
+    y = np.repeat(N - 1 - np.arange(a, b, dtype=np.int32), N)
+    for k in g.enigma_claves(rondas):
+        t = y * y
+        t += x
+        t += k
+        np.remainder(t, g.ENIGMA_P, out=t)
+        x, y = y, t
+    m = g.ENIGMA_P - 1
+    return np.stack([x / m, y / m, 1 - x / m], 1).reshape(b - a, N, 3)
+
+
+def ref_enigma(rondas=g.ENIGMA_RONDAS):
+    """Las mismas rondas que la función del PDF, con enteros: en cualquier lector correcto sale igual."""
+    from multiprocessing import Pool
+    trozos = [(a, min(a + 50, N), rondas) for a in range(0, N, 50)]
+    with Pool() as pool:
+        return np.concatenate(pool.map(enigma_filas, trozos))
+
+
+# ---------------------------------------------------------------- cebolla
+
+def ref_cebolla(vueltas=g.CEBOLLA_VUELTAS):
+    """Cada muestra toma el color del último recorte que la contiene. Dentro de una vuelta, el centro gira con
+    paso fijo, así que el primer círculo que la deja fuera sale de una fórmula: no hace falta probar los 2000."""
+    ox, oy, r, rho, theta0 = g.cebolla_vueltas(vueltas)
+    colores = g.cebolla_colores(vueltas)
+    T = g.CEBOLLA_PASOS
+    paso = 2 * np.pi / T
+    S = 4
+    total = np.zeros((N * N, 3))
+    for i in range(S):
+        for j in range(S):
+            px, py = np.meshgrid((np.arange(N) + (i + 0.5) / S), N - (np.arange(N) + (j + 0.5) / S))
+            px, py = px.ravel(), py.ravel()
+            muere = np.full(px.size, vueltas * T)  # primer recorte que deja fuera la muestra
+            vivos = np.arange(px.size)
+            for t in range(vueltas):
+                dx, dy = px[vivos] - ox[t], py[vivos] - oy[t]
+                s2 = dx * dx + dy * dy
+                s = np.sqrt(s2)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    gamma = (s2 + rho[t] ** 2 - r[t] ** 2) / (2 * rho[t] * s)
+                gamma = np.where(s == 0, -np.inf, gamma)
+                # Dentro del círculo k si cos(ángulo del centro - ángulo de la muestra) >= gamma.
+                alfa = np.arccos(np.clip(gamma, -1, 1))
+                d0 = np.mod(theta0[t] - np.arctan2(dy, dx) + np.pi, 2 * np.pi) - np.pi
+                k = np.where(np.abs(d0) > alfa, 0, np.floor((alfa - d0) / paso) + 1)
+                k = np.where(gamma > 1, 0, k)
+                k = np.where(gamma <= -1, T, k)
+                fuera = k < T
+                muere[vivos[fuera]] = t * T + k[fuera].astype(int)
+                vivos = vivos[~fuera]
+            col = np.ones((px.size, 3))
+            dentro = muere > 0
+            col[dentro] = colores[muere[dentro] - 1]
+            total += col
+    return (total / S ** 2).reshape(N, N, 3)
+
+
 # ---------------------------------------------------------------- guiones
 
 def ref_guiones():
@@ -165,7 +231,10 @@ def main():
     os.makedirs(out, exist_ok=True)
     for nombre, f in [('babel_p1', lambda: ref_babel(False)), ('babel_p2', lambda: ref_babel(True)),
                       ('oraculo_p1', ref_oraculo), ('firmamento_p1', ref_firmamento),
-                      ('guiones_p1', ref_guiones), ('ovillo_p1', ref_ovillo)]:
+                      ('enigma_p1', ref_enigma), ('guiones_p1', ref_guiones), ('ovillo_p1', ref_ovillo),
+                      ('cebolla_p1', ref_cebolla)]:
+        if sys.argv[1:] and nombre.rsplit('_', 1)[0] not in sys.argv[1:]:
+            continue
         im = (np.clip(f(), 0, 1) * 255 + 0.5).astype(np.uint8)
         with open(os.path.join(out, f'referencia_{nombre}.ppm'), 'wb') as fich:
             fich.write(b'P6\n%d %d\n255\n' % (N, N) + im.tobytes())

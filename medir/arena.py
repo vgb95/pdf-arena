@@ -54,7 +54,8 @@ README = os.path.join(RAIZ, 'README.md')
 LADO = 1000
 MEMORIA_GB = 24  # si un lector pasa de aquí se corta, para no tumbar la máquina
 
-PDFS = ['fractal', 'gigapixel', 'abismo', 'malla', 'infinito', 'babel', 'oraculo', 'firmamento', 'guiones', 'ovillo']
+PDFS = ['fractal', 'gigapixel', 'abismo', 'malla', 'infinito', 'babel', 'oraculo', 'firmamento', 'enigma', 'guiones',
+        'ovillo', 'cebolla']
 # Una página "aleatoria" del infinito, fija para que las mediciones se puedan repetir.
 PAGINA_ALEATORIA = random.Random('pdf-arena').randrange(2, 1_000_000)
 PAGINA_HONDA = 999_999
@@ -411,6 +412,12 @@ def sesion(lector, pdf, nombre, paginas, limite):
         terminado.set()
         reloj.cancel()
         proc.returncode = os.waitstatus_to_exitcode(estado_proc)
+        # Lo que quede del grupo (hijos de Churro, que reparte con fork) no debe seguir calculando, ni dejar
+        # abierta la salida: el hilo lector esperaría para siempre.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         lector_hilo.join()
 
     with open(log, errors='replace') as f:
@@ -500,10 +507,19 @@ MONSTRUOS = {
                   'pasadas 400 iteraciones: la órbita que cae en una sale de color. Dentro del negro aparece un cielo '
                   'de estrellas de uno o dos píxeles. Quien rellene un bloque porque todo su borde llega al tope de '
                   'iteraciones, en vez de calcular cada píxel, se queda sin estrellas.',
+    'enigma': 'Cada píxel cifra sus coordenadas con 100.000 rondas de una red de Feistel, con una clave distinta en '
+              'cada ronda: (x, y) → (y, (x + y² + k) mod 4093). Solo enteros por debajo de 2^24, así que la respuesta es '
+              'exacta incluso en float32. No hay ciclos que detectar, ni bloques repetidos que enrollar, ni parecido '
+              'entre vecinos que interpolar: el dibujo es ruido, y hay que calcularlo entero. Un solo error en una '
+              'ronda y el píxel sale de otro color.',
     'guiones': '999 líneas discontinuas con guiones de una millonésima de punto: 10^13 guiones. La proporción de '
                'guion y hueco cambia de una línea a otra y forma un dibujo; quien pinte la línea continua lo pierde.',
     'ovillo': 'Un único path relleno con 1.000.002 aristas que cruzan la página de lado a lado y se cortan entre '
               'sí: 333.334 agujas mucho más finas que un píxel.',
+    'cebolla': '100.000 recortes circulares seguidos, sin `q` ni `Q` entre ellos: el recorte es la intersección de '
+               'todos los anteriores. Después de cada uno se pinta la página entera de otro color, que solo cae en lo '
+               'que queda. Quien guarde una máscara por recorte necesita terabytes; quien los vuelva a intersecar todos '
+               'para cada relleno, 10^10 pruebas.',
 }
 
 SESION_TEXTO = {
