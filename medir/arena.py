@@ -84,6 +84,9 @@ ONLYOFFICE_VERSION = '10.0.0.169'
 # Commit de Darkline que se compila (ver compilar); al subirlo, revisar otra vez su código.
 DARKLINE_COMMIT = '68cc8303d2e0dd77fb2866a32f2da3a15361a488'
 
+# Etiqueta de tinta que se compila (ver compilar).
+TINTA_TAG = 'v0.2.0'
+
 
 def cargo_bin():
     """Cargo de Rust instalado en lectores/rust (ver CLAUDE.md) o, si no, el del PATH."""
@@ -123,6 +126,7 @@ LECTORES = {
     'darkline': 'su motor, hayro, en Rust',
     'onlyoffice': 'Desktop Editors y Docs',
     'galgo': 'motor propio en Rust, sin dependencias',
+    'tinta': 'visor minimalista en Rust, sobre MuPDF',
 }
 
 
@@ -140,6 +144,7 @@ AUTORES = {
     'pdfinitivo': 'WinixRunFun',
     'galgo': 's-counago',
     'asscii': '@LarryWalters_',
+    'tinta': 'ivanheral',
 }
 
 # Lectores cuyas celdas de resultados se tapan con un emoji en la web y en la hoja (decisión del
@@ -162,6 +167,9 @@ def comando(lector, fichero, prefijo, paginas):
                   'onlyoffice', 'galgo'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
+    if lector == 'tinta':
+        exe = os.path.join(BIN, 'tinta')
+        return [exe, '--arena', fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
         php = php_bin()
         return [php, '-d', 'memory_limit=-1', '-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing',
@@ -326,6 +334,15 @@ def compilar(_args):
             '--git', 'https://github.com/s-counago/galgo.git', '--tag', 'v0.1.0',
             '--locked', '--force', '--root', dir_galgo, '--bin', 'galgo', 'galgo']) + ' && ' + ' '.join(
             shlex.quote(x) for x in ['cp', os.path.join(dir_galgo, 'bin', 'galgo'), os.path.join(BIN, 'galgo')])]))
+        # Tinta: visor minimalista en Rust sobre MuPDF; su binario trae el modo arena (`tinta --arena`),
+        # así que el adaptador es él mismo.
+        dir_tinta = os.path.join(LECT, 'tinta')
+        trabajos.append(('tinta', ['sh', '-c', ' '.join(shlex.quote(x) for x in [
+            'env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}',
+            f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}', cargo, 'install',
+            '--git', 'https://github.com/ivanheral/tinta.git', '--tag', TINTA_TAG,
+            '--locked', '--force', '--root', dir_tinta, 'tinta']) + ' && ' + ' '.join(
+            shlex.quote(x) for x in ['cp', os.path.join(dir_tinta, 'bin', 'tinta'), os.path.join(BIN, 'tinta')])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -592,6 +609,7 @@ TEXTO_LECTORES = """\
 - **[Darkline](https://github.com/anomalyco/darkline)**: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate `reader-core` (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en `medir/arena.py` y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden `darkline render`, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.
 - **[ONLYOFFICE](https://github.com/ONLYOFFICE/core)**: su motor de PDF (`PdfFile`, que lee el PDF con un Xpdf modificado y dibuja con su propio rasterizador, sobre AGG), el de las aplicaciones de escritorio y, compilado a WebAssembly, el del visor de ONLYOFFICE Docs. Se usan las librerías oficiales de ONLYOFFICE Desktop Editors 10.0.0 para Mac, con las cabeceras de su repositorio en la misma compilación. Dibuja cada página entera como su visor (`ConvertToPixels`); las fuentes del sistema se cargan antes de abrir el documento.
 - **[Galgo](https://github.com/s-counago/galgo)**: motor propio en Rust, sin MuPDF ni PDFium y sin dependencias, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Descomprime cada flujo Deflate con todos los núcleos a la vez y dibuja por área cubierta, también con todos los núcleos.
+- **[Tinta](https://github.com/ivanheral/tinta)**: visor minimalista en Rust + egui sobre MuPDF, un solo ejecutable estático. Cargo lo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`; su binario trae el modo arena integrado (`tinta --arena`), sin adaptador aparte.
 - **ASSCII** (de [@LarryWalters_](https://x.com/LarryWalters_)): lector de broma en C, sobre MuPDF 1.28.7, en `medir/adaptadores/asscii/`. MuPDF interpreta la página y un dispositivo propio la convierte en 80 × 40 caracteres ASCII con dos colores ANSI 256 cada uno; nunca la rasteriza. Para la arena, cada carácter se dibuja con su glifo de 8 × 8 y se amplía a 1000 px, así que todas sus pruebas salen N/A: es arte ASCII, no una imagen de la página.
 """
 
