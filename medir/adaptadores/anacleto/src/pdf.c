@@ -911,8 +911,9 @@ static int buffer_agregar(Buffer *b, const uint8_t *d, size_t n) {
 
 static int filtro_flate(const uint8_t *src, size_t n, Buffer *salida) {
     size_t cap;
-    if (n > (SIZE_MAX - 1024) / 3) cap = PDF_DESCOMPRIMIDO_MAX;
-    else cap = n * 3 + 1024;
+    size_t mult = n >= (16u * 1024u * 1024u) ? 4u : 3u;
+    if (n > (SIZE_MAX - 1024) / mult) cap = PDF_DESCOMPRIMIDO_MAX;
+    else cap = n * mult + 1024;
     if (cap < 1024) cap = 1024;
     if (cap > PDF_DESCOMPRIMIDO_MAX) cap = PDF_DESCOMPRIMIDO_MAX;
 
@@ -929,8 +930,13 @@ static int filtro_flate(const uint8_t *src, size_t n, Buffer *salida) {
         ptrdiff_t r = n >= (256u * 1024u) ? inflar_paralelo(src, n, dst, cap, 0, 8)
                                           : inflar(src, n, dst, cap, 0);
         if (r >= 0) {
+            size_t usado = (size_t)r;
+            if (usado > 0 && cap > usado + (1024u * 1024u)) {
+                uint8_t *rec = a_realloc(dst, usado);
+                if (rec) { dst = rec; cap = usado; }
+            }
             salida->p = dst;
-            salida->n = (size_t)r;
+            salida->n = usado;
             salida->cap = cap;
             return 1;
         }

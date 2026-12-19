@@ -1145,23 +1145,29 @@ static int ruta_es_circulo(const RutaContenido *r, Matriz m,
         sx += p.x;
         sy += p.y;
     }
-    // El punto final debe cerrar sobre el inicial.
+    // El punto final debe cerrar sobre el inicial (distancia al cuadrado: sin hypot).
     double dx0 = pts[k].x - pts[0].x, dy0 = pts[k].y - pts[0].y;
     double cx = sx / (double)k, cy = sy / (double)k;
-    double rad = hypot(pts[0].x - cx, pts[0].y - cy);
-    if (!(rad >= 0.5) || !isfinite(rad)) return 0;
-    double tol = fmax(0.25, rad * 0.004);
-    if (hypot(dx0, dy0) > tol) return 0;
+    double r2 = (pts[0].x - cx) * (pts[0].x - cx) + (pts[0].y - cy) * (pts[0].y - cy);
+    if (!(r2 >= 0.25) || !isfinite(r2)) return 0;
+    double rad = sqrt(r2);
+    double tol = rad * 0.004;
+    if (tol < 0.25) tol = 0.25;
+    double rmin = rad - tol, rmax = rad + tol;
+    double rmin2 = rmin > 0.0 ? rmin * rmin : 0.0;
+    double rmax2 = rmax * rmax;
+    if (dx0 * dx0 + dy0 * dy0 > tol * tol) return 0;
     for (size_t i = 0; i < k; i++) {
-        if (fabs(hypot(pts[i].x - cx, pts[i].y - cy) - rad) > tol) return 0;
+        double ex = pts[i].x - cx, ey = pts[i].y - cy;
+        double d2 = ex * ex + ey * ey;
+        if (d2 < rmin2 || d2 > rmax2) return 0;
         // Comprueba el punto medio t=0.5 de cada curva Bézier cúbica.
         Punto c0 = matriz_aplica(m, r->seg[i + 1].p0);
         Punto c1 = matriz_aplica(m, r->seg[i + 1].p1);
-        Punto mx = {
-            0.125 * pts[i].x + 0.375 * c0.x + 0.375 * c1.x + 0.125 * pts[i + 1].x,
-            0.125 * pts[i].y + 0.375 * c0.y + 0.375 * c1.y + 0.125 * pts[i + 1].y,
-        };
-        if (fabs(hypot(mx.x - cx, mx.y - cy) - rad) > tol) return 0;
+        double mx = 0.125 * pts[i].x + 0.375 * c0.x + 0.375 * c1.x + 0.125 * pts[i + 1].x - cx;
+        double my = 0.125 * pts[i].y + 0.375 * c0.y + 0.375 * c1.y + 0.125 * pts[i + 1].y - cy;
+        double m2 = mx * mx + my * my;
+        if (m2 < rmin2 || m2 > rmax2) return 0;
     }
     *ocx = cx;
     *ocy = cy;
@@ -2282,11 +2288,6 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
     }
     Rect dst_area = rect_pixeles(rect_interseca(rect_trasladar(area, -d->origen.x, -d->origen.y),
                                                 rect_lienzo(d->destino)));
-    if (tiene_clip_curvo && !rect_vacio_p(dst_area)) {
-        int w = pixeles_de(dst_area.x1 - dst_area.x0);
-        int h = pixeles_de(dst_area.y1 - dst_area.y0);
-        if (w <= 2 && h <= 2) tiene_clip_curvo = 0;
-    }
     if (tiene_clip_curvo && !rect_vacio_p(dst_area)) {
         int x0 = (int)dst_area.x0, y0 = (int)dst_area.y0;
         int w = pixeles_de(dst_area.x1 - dst_area.x0);

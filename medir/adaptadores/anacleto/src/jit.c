@@ -4255,7 +4255,7 @@ static void rondas_eval_uno(const JitRondas *jr, double x0, double y0, double *o
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx2")))
-static void rondas_eval_bloque16_avx2(const JitRondas *jr, uint32_t x[16], uint32_t y[16]) {
+static void rondas_eval_bloque32_avx2(const JitRondas *jr, uint32_t x[32], uint32_t y[32]) {
     uint32_t P = jr->modulo;
     int R = jr->n_rondas;
     const uint16_t *ks = jr->claves;
@@ -4263,80 +4263,100 @@ static void rondas_eval_bloque16_avx2(const JitRondas *jr, uint32_t x[16], uint3
     __m256i y0 = _mm256_loadu_si256((const __m256i *)(y + 0));
     __m256i x1 = _mm256_loadu_si256((const __m256i *)(x + 8));
     __m256i y1 = _mm256_loadu_si256((const __m256i *)(y + 8));
+    __m256i x2 = _mm256_loadu_si256((const __m256i *)(x + 16));
+    __m256i y2 = _mm256_loadu_si256((const __m256i *)(y + 16));
+    __m256i x3 = _mm256_loadu_si256((const __m256i *)(x + 24));
+    __m256i y3 = _mm256_loadu_si256((const __m256i *)(y + 24));
     const __m256 vinv = _mm256_set1_ps(jr->inv_p_f);
     const __m256i vP = _mm256_set1_epi32((int)P);
     for (int r = 0; r < R; r++) {
         __m256i vk = _mm256_set1_epi32((int)ks[r]);
         __m256i t0 = _mm256_add_epi32(_mm256_add_epi32(x0, vk), _mm256_mullo_epi32(y0, y0));
         __m256i t1 = _mm256_add_epi32(_mm256_add_epi32(x1, vk), _mm256_mullo_epi32(y1, y1));
+        __m256i t2 = _mm256_add_epi32(_mm256_add_epi32(x2, vk), _mm256_mullo_epi32(y2, y2));
+        __m256i t3 = _mm256_add_epi32(_mm256_add_epi32(x3, vk), _mm256_mullo_epi32(y3, y3));
         __m256i q0 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(t0), vinv));
         __m256i q1 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(t1), vinv));
+        __m256i q2 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(t2), vinv));
+        __m256i q3 = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(t3), vinv));
         __m256i r0 = _mm256_sub_epi32(t0, _mm256_mullo_epi32(q0, vP));
         __m256i r1 = _mm256_sub_epi32(t1, _mm256_mullo_epi32(q1, vP));
+        __m256i r2 = _mm256_sub_epi32(t2, _mm256_mullo_epi32(q2, vP));
+        __m256i r3 = _mm256_sub_epi32(t3, _mm256_mullo_epi32(q3, vP));
         r0 = _mm256_add_epi32(r0, _mm256_and_si256(_mm256_srai_epi32(r0, 31), vP));
         r1 = _mm256_add_epi32(r1, _mm256_and_si256(_mm256_srai_epi32(r1, 31), vP));
+        r2 = _mm256_add_epi32(r2, _mm256_and_si256(_mm256_srai_epi32(r2, 31), vP));
+        r3 = _mm256_add_epi32(r3, _mm256_and_si256(_mm256_srai_epi32(r3, 31), vP));
         x0 = y0; y0 = r0;
         x1 = y1; y1 = r1;
+        x2 = y2; y2 = r2;
+        x3 = y3; y3 = r3;
     }
     _mm256_storeu_si256((__m256i *)(x + 0), x0);
     _mm256_storeu_si256((__m256i *)(y + 0), y0);
     _mm256_storeu_si256((__m256i *)(x + 8), x1);
     _mm256_storeu_si256((__m256i *)(y + 8), y1);
+    _mm256_storeu_si256((__m256i *)(x + 16), x2);
+    _mm256_storeu_si256((__m256i *)(y + 16), y2);
+    _mm256_storeu_si256((__m256i *)(x + 24), x3);
+    _mm256_storeu_si256((__m256i *)(y + 24), y3);
 }
 #endif
 
-static void rondas_eval_bloque16(const JitRondas *jr, uint32_t x[16], uint32_t y[16]) {
+static void rondas_eval_bloque32(const JitRondas *jr, uint32_t x[32], uint32_t y[32]) {
     uint32_t P = jr->modulo;
     int R = jr->n_rondas;
     const uint16_t *ks = jr->claves;
 #if defined(__ARM_NEON)
     if (P <= 4096) {
-        uint32x4_t x0 = vld1q_u32(x + 0),  y0 = vld1q_u32(y + 0);
-        uint32x4_t x1 = vld1q_u32(x + 4),  y1 = vld1q_u32(y + 4);
-        uint32x4_t x2 = vld1q_u32(x + 8),  y2 = vld1q_u32(y + 8);
-        uint32x4_t x3 = vld1q_u32(x + 12), y3 = vld1q_u32(y + 12);
         const float32x4_t vinv = vdupq_n_f32(jr->inv_p_f);
         const uint32x4_t vPu = vdupq_n_u32(P);
         const int32x4_t vPs = vdupq_n_s32((int32_t)P);
-        for (int r = 0; r < R; r++) {
-            uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
-            uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
-            uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
-            uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
-            uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
-            uint32x4_t q0 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t0), vinv));
-            uint32x4_t q1 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t1), vinv));
-            uint32x4_t q2 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t2), vinv));
-            uint32x4_t q3 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t3), vinv));
-            int32x4_t r0 = vreinterpretq_s32_u32(vmlsq_u32(t0, q0, vPu));
-            int32x4_t r1 = vreinterpretq_s32_u32(vmlsq_u32(t1, q1, vPu));
-            int32x4_t r2 = vreinterpretq_s32_u32(vmlsq_u32(t2, q2, vPu));
-            int32x4_t r3 = vreinterpretq_s32_u32(vmlsq_u32(t3, q3, vPu));
-            r0 = vaddq_s32(r0, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r0)), vPs));
-            r1 = vaddq_s32(r1, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r1)), vPs));
-            r2 = vaddq_s32(r2, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r2)), vPs));
-            r3 = vaddq_s32(r3, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r3)), vPs));
-            x0 = y0; y0 = vreinterpretq_u32_s32(r0);
-            x1 = y1; y1 = vreinterpretq_u32_s32(r1);
-            x2 = y2; y2 = vreinterpretq_u32_s32(r2);
-            x3 = y3; y3 = vreinterpretq_u32_s32(r3);
+        for (int blk = 0; blk < 32; blk += 16) {
+            uint32x4_t x0 = vld1q_u32(x + blk + 0),  y0 = vld1q_u32(y + blk + 0);
+            uint32x4_t x1 = vld1q_u32(x + blk + 4),  y1 = vld1q_u32(y + blk + 4);
+            uint32x4_t x2 = vld1q_u32(x + blk + 8),  y2 = vld1q_u32(y + blk + 8);
+            uint32x4_t x3 = vld1q_u32(x + blk + 12), y3 = vld1q_u32(y + blk + 12);
+            for (int r = 0; r < R; r++) {
+                uint32x4_t vk = vdupq_n_u32((uint32_t)ks[r]);
+                uint32x4_t t0 = vmlaq_u32(vaddq_u32(x0, vk), y0, y0);
+                uint32x4_t t1 = vmlaq_u32(vaddq_u32(x1, vk), y1, y1);
+                uint32x4_t t2 = vmlaq_u32(vaddq_u32(x2, vk), y2, y2);
+                uint32x4_t t3 = vmlaq_u32(vaddq_u32(x3, vk), y3, y3);
+                uint32x4_t q0 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t0), vinv));
+                uint32x4_t q1 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t1), vinv));
+                uint32x4_t q2 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t2), vinv));
+                uint32x4_t q3 = vcvtq_u32_f32(vmulq_f32(vcvtq_f32_u32(t3), vinv));
+                int32x4_t r0 = vreinterpretq_s32_u32(vmlsq_u32(t0, q0, vPu));
+                int32x4_t r1 = vreinterpretq_s32_u32(vmlsq_u32(t1, q1, vPu));
+                int32x4_t r2 = vreinterpretq_s32_u32(vmlsq_u32(t2, q2, vPu));
+                int32x4_t r3 = vreinterpretq_s32_u32(vmlsq_u32(t3, q3, vPu));
+                r0 = vaddq_s32(r0, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r0)), vPs));
+                r1 = vaddq_s32(r1, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r1)), vPs));
+                r2 = vaddq_s32(r2, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r2)), vPs));
+                r3 = vaddq_s32(r3, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(r3)), vPs));
+                x0 = y0; y0 = vreinterpretq_u32_s32(r0);
+                x1 = y1; y1 = vreinterpretq_u32_s32(r1);
+                x2 = y2; y2 = vreinterpretq_u32_s32(r2);
+                x3 = y3; y3 = vreinterpretq_u32_s32(r3);
+            }
+            vst1q_u32(x + blk + 0, x0);  vst1q_u32(y + blk + 0, y0);
+            vst1q_u32(x + blk + 4, x1);  vst1q_u32(y + blk + 4, y1);
+            vst1q_u32(x + blk + 8, x2);  vst1q_u32(y + blk + 8, y2);
+            vst1q_u32(x + blk + 12, x3); vst1q_u32(y + blk + 12, y3);
         }
-        vst1q_u32(x + 0, x0);  vst1q_u32(y + 0, y0);
-        vst1q_u32(x + 4, x1);  vst1q_u32(y + 4, y1);
-        vst1q_u32(x + 8, x2);  vst1q_u32(y + 8, y2);
-        vst1q_u32(x + 12, x3); vst1q_u32(y + 12, y3);
         return;
     }
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (P <= 4096 && __builtin_cpu_supports("avx2")) {
-        rondas_eval_bloque16_avx2(jr, x, y);
+        rondas_eval_bloque32_avx2(jr, x, y);
         return;
     }
 #endif
     uint32_t M = jr->barrett_m;
     for (int r = 0; r < R; r++) {
         uint32_t k = (uint32_t)ks[r];
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 32; i++) {
             uint32_t yi = y[i];
             uint32_t t = x[i] + yi * yi + k;
             uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
@@ -4744,10 +4764,10 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
     if (f->rondas && nin == 2) {
         uint32_t P = f->rondas->modulo;
         int i = 0;
-        for (; i + 16 <= n; i += 16) {
-            uint32_t vx[16], vy[16];
+        for (; i + 32 <= n; i += 32) {
+            uint32_t vx[32], vy[32];
             int ok_b = 1;
-            for (int k = 0; k < 16; k++) {
+            for (int k = 0; k < 32; k++) {
                 double dx = entrada[(i + k) * 2 + 0];
                 double dy = entrada[(i + k) * 2 + 1];
                 if (f->rondas->hay_pre_cvi) { dx = trunc(dx); dy = trunc(dy); }
@@ -4760,8 +4780,8 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
                 vy[k] = (uint32_t)dy;
             }
             if (ok_b && !f->fn_pre) {
-                rondas_eval_bloque16(f->rondas, vx, vy);
-                for (int k = 0; k < 16; k++) {
+                rondas_eval_bloque32(f->rondas, vx, vy);
+                for (int k = 0; k < 32; k++) {
                     double pila[JIT_PILA_MAX + JIT_CONTADORES];
                     pila[0] = (double)vx[k];
                     pila[1] = (double)vy[k];
@@ -4771,7 +4791,7 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
                         salida[(i + k) * nout + c] = pila[prof - nout + c];
                 }
             } else if (ok_b) {
-                for (int k = 0; k < 16; k++) {
+                for (int k = 0; k < 32; k++) {
                     double pila[JIT_PILA_MAX + JIT_CONTADORES];
                     pila[0] = entrada[(i + k) * 2 + 0];
                     pila[1] = entrada[(i + k) * 2 + 1];
@@ -4786,8 +4806,8 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
                     vy[k] = (uint32_t)pila[1];
                 }
                 if (ok_b) {
-                    rondas_eval_bloque16(f->rondas, vx, vy);
-                    for (int k = 0; k < 16; k++) {
+                    rondas_eval_bloque32(f->rondas, vx, vy);
+                    for (int k = 0; k < 32; k++) {
                         double pila[JIT_PILA_MAX + JIT_CONTADORES];
                         pila[0] = (double)vx[k];
                         pila[1] = (double)vy[k];
@@ -4797,12 +4817,12 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
                             salida[(i + k) * nout + c] = pila[prof - nout + c];
                     }
                 } else {
-                    for (int k = 0; k < 16; k++)
+                    for (int k = 0; k < 32; k++)
                         if (jit_eval(f, entrada + (i + k) * 2, 2, salida + (i + k) * nout, nout) != 0)
                             return -1;
                 }
             } else {
-                for (int k = 0; k < 16; k++)
+                for (int k = 0; k < 32; k++)
                     if (jit_eval(f, entrada + (i + k) * 2, 2, salida + (i + k) * nout, nout) != 0)
                         return -1;
             }

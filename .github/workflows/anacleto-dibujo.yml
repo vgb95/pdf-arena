@@ -356,6 +356,21 @@ jobs:
           p_c.obj(cc_id, f"<< /Type /Catalog /Pages {pc_s} 0 R >>")
           p_c.close(cc_id)
           medir('cebolla', 'out/diag/cebolla.pdf', 1)
+          # Verifica un pixel del centro (500,500) contra el ultimo circulo y un borde (20,20) blanco/vacio
+          ppm_c = 'out/diag/cebolla_p1.ppm'
+          if os.path.exists(ppm_c):
+              raw_c = open(ppm_c, 'rb').read()
+              ic = 0; tkc = []
+              while len(tkc) < 4:
+                  while raw_c[ic:ic+1].isspace(): ic += 1
+                  jc = ic
+                  while jc < len(raw_c) and not raw_c[jc:jc+1].isspace(): jc += 1
+                  tkc.append(raw_c[ic:jc]); ic = jc
+              arr_c = np.frombuffer(raw_c[ic+1:], dtype=np.uint8).reshape(1000, 1000, 3)
+              last_c = tuple(int(round(float(x) * 255)) for x in cols_c[-1])
+              got_ctr = tuple(int(x) for x in arr_c[500, 500])
+              got_cor = tuple(int(x) for x in arr_c[20, 20])
+              print(f"  cebolla check: center={got_ctr} last={last_c} corner={got_cor}")
           EOF
 
       # always(): los pasos con continue-on-error no marcan el job como

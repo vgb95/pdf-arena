@@ -749,9 +749,9 @@ static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
         // suavidad en funciones con alta frecuencia (p. ej. cifrados por píxel)
         // y aprovecha evaluación vectorizada.
         int ncomp = def->ncomp;
-        double in_b[16 * 2];
-        double out_b[16 * SOMBRA_MAX_COMP];
-        int xs[16];
+        double in_b[32 * 2];
+        double out_b[32 * SOMBRA_MAX_COMP];
+        int xs[32];
         for (int y = y_ini; y <= y_fin; y++) {
             int nb = 0;
             for (int x = t->ix0; x <= t->ix1; x++) {
@@ -761,9 +761,9 @@ static void tipo1_rango(const TareaTipo1 *t, int y_ini, int y_fin) {
                     in_b[nb * 2 + 1] = p.y;
                     xs[nb] = x;
                     nb++;
-                    if (nb == 16) {
-                        def->fn_lote(t->fnctx, in_b, out_b, 16);
-                        for (int k = 0; k < 16; k++) {
+                    if (nb == 32) {
+                        def->fn_lote(t->fnctx, in_b, out_b, 32);
+                        for (int k = 0; k < 32; k++) {
                             aplicar_color(def, out_b + k * ncomp, rgb);
                             lienzo_poner(t->l, xs[k], y, rgb);
                         }
