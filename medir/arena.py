@@ -84,6 +84,9 @@ ONLYOFFICE_VERSION = '10.0.0.169'
 # Commit de Darkline que se compila (ver compilar); al subirlo, revisar otra vez su código.
 DARKLINE_COMMIT = '68cc8303d2e0dd77fb2866a32f2da3a15361a488'
 
+# Centollo PDF incluye su propio adaptador de la arena.
+CENTOLLO_COMMIT = 'b5f715ca261912e042ddb2b2d1b2580345604845'
+
 
 def cargo_bin():
     """Cargo de Rust instalado en lectores/rust (ver CLAUDE.md) o, si no, el del PATH."""
@@ -123,6 +126,7 @@ LECTORES = {
     'darkline': 'su motor, hayro, en Rust',
     'onlyoffice': 'Desktop Editors y Docs',
     'galgo': 'motor propio en Rust, sin dependencias',
+    'centollo': 'Rust con Hayro y Vello CPU modificados',
 }
 
 
@@ -139,6 +143,7 @@ AUTORES = {
     'vibepdf': 'vgb95',
     'pdfinitivo': 'WinixRunFun',
     'galgo': 's-counago',
+    'centollo': 'kudedev',
     'asscii': '@LarryWalters_',
 }
 
@@ -159,7 +164,7 @@ def comando(lector, fichero, prefijo, paginas):
     pags = [str(p) for p in paginas]
     if lector in ('pdfium', 'mupdf', 'asscii', 'sumatrapdf', 'poppler', 'pdfkit', 'puntillista', 'laminapdf',
                   'kret-pdf-engine', 'boquitapdf', 'quijote', 'sioyek', 'anacleto', 'vibepdf', 'pdfinitivo', 'darkline',
-                  'onlyoffice', 'galgo'):
+                  'onlyoffice', 'galgo', 'centollo'):
         exe = os.path.join(BIN, lector)
         return [exe, fichero, str(LADO), prefijo, *pags] if os.path.exists(exe) else None
     if lector == 'churro':
@@ -326,6 +331,14 @@ def compilar(_args):
             '--git', 'https://github.com/s-counago/galgo.git', '--tag', 'v0.1.0',
             '--locked', '--force', '--root', dir_galgo, '--bin', 'galgo', 'galgo']) + ' && ' + ' '.join(
             shlex.quote(x) for x in ['cp', os.path.join(dir_galgo, 'bin', 'galgo'), os.path.join(BIN, 'galgo')])]))
+        # Centollo PDF: Cargo instala el adaptador y sus dependencias con el Cargo.lock del motor.
+        dir_centollo = os.path.join(LECT, 'centollo')
+        trabajos.append(('centollo', ['sh', '-c', shlex.join([
+            'env', f'CARGO_HOME={os.path.join(LECT, "rust", "cargo")}',
+            f'RUSTC={os.path.join(os.path.dirname(cargo), "rustc")}', cargo, 'install',
+            '--git', 'https://github.com/kudedev/centollo-pdf.git', '--rev', CENTOLLO_COMMIT,
+            '--locked', '--force', '--root', dir_centollo, '--bin', 'centollo-arena', 'centollo-pdf']) + ' && ' +
+            shlex.join(['cp', os.path.join(dir_centollo, 'bin', 'centollo-arena'), os.path.join(BIN, 'centollo')])]))
     for nombre, cmd in trabajos:
         r = subprocess.run(cmd, capture_output=True, text=True)
         print(f'{nombre}: {"ok" if r.returncode == 0 else "ERROR"}')
@@ -592,6 +605,7 @@ TEXTO_LECTORES = """\
 - **[Darkline](https://github.com/anomalyco/darkline)**: lector en Rust de Anomaly, de código abierto (MIT o Apache-2.0). Se mide su motor, el crate `reader-core` (hayro, de Linebender, con sus parches, dibujando en CPU con vello_cpu), compilado desde su repositorio en el commit fijado en `medir/arena.py` y con el adaptador como ejemplo del crate. Dibuja cada página entera como su orden `darkline render`, con los hilos del rasterizador (8 como mucho). Su motor deja de dibujar una página cuando pasa de su presupuesto de seguridad.
 - **[ONLYOFFICE](https://github.com/ONLYOFFICE/core)**: su motor de PDF (`PdfFile`, que lee el PDF con un Xpdf modificado y dibuja con su propio rasterizador, sobre AGG), el de las aplicaciones de escritorio y, compilado a WebAssembly, el del visor de ONLYOFFICE Docs. Se usan las librerías oficiales de ONLYOFFICE Desktop Editors 10.0.0 para Mac, con las cabeceras de su repositorio en la misma compilación. Dibuja cada página entera como su visor (`ConvertToPixels`); las fuentes del sistema se cargan antes de abrir el documento.
 - **[Galgo](https://github.com/s-counago/galgo)**: motor propio en Rust, sin MuPDF ni PDFium y sin dependencias, que Cargo descarga y compila desde su repositorio, en la versión fijada en `medir/arena.py`. Descomprime cada flujo Deflate con todos los núcleos a la vez y dibuja por área cubierta, también con todos los núcleos.
+- **[Centollo PDF](https://github.com/kudedev/centollo-pdf)** es un lector en Rust (MIT) con versiones modificadas de Hayro y Vello CPU (MIT o Apache-2.0) y scan-inflate (Apache-2.0). Dibuja en CPU con hasta 24 hilos y descomprime las imágenes Flate grandes por franjas. Cargo compila su adaptador `centollo-arena` desde el commit fijado en `medir/arena.py`.
 - **ASSCII** (de [@LarryWalters_](https://x.com/LarryWalters_)): lector de broma en C, sobre MuPDF 1.28.7, en `medir/adaptadores/asscii/`. MuPDF interpreta la página y un dispositivo propio la convierte en 80 × 40 caracteres ASCII con dos colores ANSI 256 cada uno; nunca la rasteriza. Para la arena, cada carácter se dibuja con su glifo de 8 × 8 y se amplía a 1000 px, así que todas sus pruebas salen N/A: es arte ASCII, no una imagen de la página.
 """
 
