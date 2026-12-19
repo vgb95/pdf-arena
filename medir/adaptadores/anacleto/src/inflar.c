@@ -14,7 +14,6 @@
 #include "inflar.h"
 
 #include <pthread.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -730,7 +729,6 @@ ptrdiff_t inflar(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int cru
     uint64_t fin_bits = 0;
     ptrdiff_t r;
     if (!crudo && cabecera_zlib(&p, &m)) {
-        if (getenv("ANACLETO_TRAZA")) fprintf(stderr, "inflar_rgb8: bad zlib hdr\n");
         return -1;
     }
     r = serie(p, m, dst, cap, &fin_bits);
@@ -1023,7 +1021,6 @@ ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap
     ptrdiff_t r = -1;
 
     if (!crudo && cabecera_zlib(&p, &m)) {
-        if (getenv("ANACLETO_TRAZA")) fprintf(stderr, "inflar_rgb8: bad zlib hdr\n");
         return -1;
     }
     if (hilos <= 1 || m < (((size_t)4) << 20) || cap == 0) return inflar(src, n, dst, cap, crudo);
@@ -1233,7 +1230,6 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
     const uint8_t *p = src;
     size_t m = n;
     if (!crudo && cabecera_zlib(&p, &m)) {
-        if (getenv("ANACLETO_TRAZA")) fprintf(stderr, "inflar_rgb8: bad zlib hdr\n");
         return -1;
     }
 
@@ -1426,10 +1422,6 @@ secuencial:
                     }
                 }
                 res = 0;
-            } else if (getenv("ANACLETO_TRAZA")) {
-                fprintf(stderr, "inflar_rgb8 seq fail: largo=%llu esp=%llu err=%d adler=%08x/%08x\n",
-                        (unsigned long long)t_seq.largo, (unsigned long long)total_esperado,
-                        rt_seq.error, rt_seq.adler, t_seq.adler_esperado);
             }
             free(rt_seq.acc);
         }

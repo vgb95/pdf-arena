@@ -4625,20 +4625,13 @@ static int verificar(JitFunc *f, const Bloque *raiz) {
 
 #endif  // JIT_NATIVO
 
-static double jit_ahora_ms(void) {
-    return (double)clock() * (1000.0 / (double)CLOCKS_PER_SEC);
-}
-
 JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
-    int traza = getenv("ANACLETO_TRAZA") != NULL && n > 65536;
-    double t0 = traza ? jit_ahora_ms() : 0;
     Bloque *raiz = analizar(codigo, n);
     if (!raiz) return NULL;
 #ifndef JIT_NATIVO
     bloque_libre(raiz);
     return NULL;
 #else
-    double t1 = traza ? jit_ahora_ms() : 0;
     // Camino rápido para redes de rondas modulares con clave variable por ronda.
     {
         int pre_fin = 0, post_ini = 0;
@@ -4679,9 +4672,6 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
                             fp->tam_post = fp_post->tam;
                             free(fp_post);
                         }
-                        if (traza)
-                            fprintf(stderr, "jit: rondas=%d mod=%u pre=%d post=%d\n",
-                                    fp->rondas->n_rondas, fp->rondas->modulo, pre->n, post->n);
                         bloque_libre_superficial(pre);
                         bloque_libre_superficial(post);
                         // Verificación rápida con las entradas válidas de dominio [0..P-1].
@@ -4715,7 +4705,6 @@ JitFunc *jit_compilar(const uint8_t *codigo, size_t n) {
     }
 despues_rondas:
     detectar_bucles(raiz);
-    double t2 = traza ? jit_ahora_ms() : 0;
     // Camino rápido portátil: 1..JIT_PLAN_TRAMOS_MAX bucles simbólicos de nivel
     // superior con detección de ciclos de Brent exacta (cierra órbitas periódicas
     // y bucles multifase en decenas de iteraciones en lugar de miles).
@@ -4727,30 +4716,17 @@ despues_rondas:
                 n_bucles++;
             }
         }
-        if (traza)
-            fprintf(stderr, "jit: bytes=%zu raiz_n=%d n_bucles=%d\n",
-                    n, raiz->n, n_bucles);
         if (n_bucles >= 1 && n_bucles <= JIT_PLAN_TRAMOS_MAX) {
             SimbPlan *planes[JIT_PLAN_TRAMOS_MAX] = {0};
             int ok_planes = 1;
             for (int k = 0; k < n_bucles; k++) {
                 planes[k] = a_malloc(sizeof *planes[k]);
                 int ok_k = planes[k] && construir_simb_plan(raiz->items[idxs[k]].a, planes[k]);
-                if (traza)
-                    fprintf(stderr, "jit: bucle[%d] idx=%d reps=%d ok=%d ns=%d ins=%d st=%d\n",
-                            k, idxs[k], raiz->items[idxs[k]].repeticiones, ok_k,
-                            planes[k] ? planes[k]->n_slots : -1,
-                            planes[k] ? planes[k]->n_ins : -1,
-                            raiz->items[idxs[k]].salida_temprana);
                 if (!ok_k) {
                     ok_planes = 0;
                     break;
                 }
             }
-            if (traza)
-                fprintf(stderr, "jit: ok_planes=%d ns0=%d ins0=%d\n",
-                        ok_planes, planes[0] ? planes[0]->n_slots : -1,
-                        planes[0] ? planes[0]->n_ins : -1);
             if (ok_planes) {
                 Bloque *pre = bloque_nuevo();
                 Bloque *post = bloque_nuevo();
@@ -4840,13 +4816,7 @@ despues_rondas:
                                     free(fp_entre[k]);
                                 }
                             }
-                            double t3 = traza ? jit_ahora_ms() : 0;
                             int ver_ok = verificar(fp, raiz);
-                            double t4 = traza ? jit_ahora_ms() : 0;
-                            if (traza)
-                                fprintf(stderr,
-                                        "jit: tramos=%d ver_ok=%d | analizar=%.1fms bucles=%.1fms plan=%.1fms ver=%.1fms\n",
-                                        n_bucles, ver_ok, t1 - t0, t2 - t1, t3 - t2, t4 - t3);
                             if (ver_ok) {
                                 bloque_libre_superficial(pre);
                                 bloque_libre_superficial(post);

@@ -259,7 +259,8 @@ static void malla_iniciar(Malla *m, LienzoSombra *l, const SombraDef *def, Matri
     size_t n = (size_t)m->ancho * (size_t)m->alto;
     m->muestras = n <= ((size_t)1 << 20) ? 2 : 1;
     m->n_sub = m->muestras * m->muestras;
-    m->puede_sub = n > 0 && n * (size_t)m->n_sub <= (size_t)32 * 1024 * 1024;
+    m->puede_sub = def->tipo == SOMBRA_MALLA_RETICULA &&
+                   n > 0 && n * (size_t)m->n_sub <= (size_t)32 * 1024 * 1024;
 }
 
 static inline int malla_asegurar_sub(Malla *m) {
@@ -388,9 +389,9 @@ static void malla_pixel(Malla *m, const Gouraud *g, int x, int y, double r0, dou
         if (r0 >= 0.0 && r1 >= 0.0 && r2 >= 0.0) mask = 1u;
     } else if (r0 >= g->u0 && r1 >= g->u1 && r2 >= g->u2) {
         mask = m->muestras == 1 ? 1u : 0xFu;
-    } else if (m->muestras == 1 && !m->sub) {
-        // Sin búfer de submuestras (p. ej. triángulo grande suelto): cobertura
-        // exacta g->n x g->n (2x2 o 4x4) para igualar la referencia suavizada.
+    } else if (!m->puede_sub && g->n > 1) {
+        // Sin búfer de submuestras (mallas libres/parches): cobertura exacta
+        // g->n x g->n (2x2 o 4x4) para igualar la referencia suavizada.
         int n = g->n;
         double paso = g->paso_m;
         int dentro = 0;
