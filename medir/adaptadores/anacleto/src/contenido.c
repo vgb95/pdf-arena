@@ -2106,8 +2106,19 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             Grupo gr;
             memset(&gr, 0, sizeof gr);
             const char *bm = nombre_de(dget(it, g, "BM"));
-            gr.fusion = bm ? bm : "Normal";
-            gr.alfa = it->estado.opacidad_r;
+            if (!it->mascara_actual) {
+                // Sin grupo de máscara exterior: el /BM y el /ca vigentes son
+                // los del grupo (el del Form si no hay estado que los fije).
+                gr.fusion = (it->estado.fusion && it->estado.fusion[0])
+                                ? it->estado.fusion
+                                : (bm ? bm : "Normal");
+                gr.alfa = it->estado.opacidad_r;
+            } else {
+                // reconciliar_mascara() ya abrió un grupo exterior con la
+                // máscara que lleva /BM y /ca: no se aplican otra vez aquí.
+                gr.fusion = "Normal";
+                gr.alfa = 1.0;
+            }
             gr.aislado = bool_de(dget(it, g, "I"), 0);
             gr.knockout = bool_de(dget(it, g, "K"), 0);
             gr.mascara = NULL;  // la máscara suave se entrega como grupo propio

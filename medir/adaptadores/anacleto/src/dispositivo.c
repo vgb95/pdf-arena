@@ -396,6 +396,13 @@ static double matriz_escala(Matriz m) {
     return sx > sy ? sx : sy;
 }
 
+// Igualdad exacta de matrices comparando campo a campo: -0.0 == +0.0, así que
+// una cm partida en dos por Pluma no invalida la caché de sombras.
+static inline int matriz_igual(Matriz a, Matriz b) {
+    return a.a == b.a && a.b == b.b && a.c == b.c &&
+           a.d == b.d && a.e == b.e && a.f == b.f;
+}
+
 // Color premultiplicado por un alfa adicional en [0,1].
 static Color color_con_alfa(Color c, double alfa) {
     if (!(alfa > 0)) return (Color){0, 0, 0, 0};
@@ -1338,6 +1345,35 @@ static int rellenar_pequeno(DispositivoAnacleto *d, Estado *e, const RutaConteni
     return 1;
 }
 
+// La ruta es exactamente un rectángulo alineado con los ejes (en cualquier
+// orden, sentido o esquina inicial): cubre tanto `re` como su expansión
+// `m l l l [h]` generada por Pluma.
+static int ruta_es_rectangulo(const RutaContenido *r) {
+    if (!r || !r->seg) return 0;
+    if (r->n != 4 && r->n != 5) return 0;
+    if (!rect_finito(r->caja)) return 0;
+    if (r->seg[0].tipo != SEG_MOVER || r->seg[1].tipo != SEG_LINEA ||
+        r->seg[2].tipo != SEG_LINEA || r->seg[3].tipo != SEG_LINEA)
+        return 0;
+    if (r->n == 5 && r->seg[4].tipo != SEG_CERRAR) return 0;
+    double x0 = r->caja.x0, y0 = r->caja.y0;
+    double x1 = r->caja.x1, y1 = r->caja.y1;
+    if (!(x1 > x0 && y1 > y0)) return 0;
+    const Punto esq[4] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+    unsigned mask = 0;
+    for (int i = 0; i < 4; i++) {
+        Punto p = r->seg[i].p0;
+        int hallado = -1;
+        for (int k = 0; k < 4 && hallado < 0; k++) {
+            if (fabs(p.x - esq[k].x) <= 1e-3 && fabs(p.y - esq[k].y) <= 1e-3)
+                hallado = k;
+        }
+        if (hallado < 0) return 0;
+        mask |= 1u << (unsigned)hallado;
+    }
+    return mask == 0xFu;
+}
+
 static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                      double opacidad, const Clip *clip) {
     DispositivoAnacleto *d = (DispositivoAnacleto *)base;
@@ -1354,7 +1390,8 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
         lienzo_formato(d->destino) == LIENZO_U8 && d->origen.x == 0 && d->origen.y == 0) {
         int lw = lienzo_ancho(d->destino), lh = lienzo_alto(d->destino);
         Rect rbox = caja_transformada(r->caja, e->ctm);
-        int cubre = rbox.x0 <= area.x0 + 0.01 && rbox.y0 <= area.y0 + 0.01 &&
+        int cubre = ruta_es_rectangulo(r) &&
+                    rbox.x0 <= area.x0 + 0.01 && rbox.y0 <= area.y0 + 0.01 &&
                     rbox.x1 >= area.x1 - 0.01 && rbox.y1 >= area.y1 - 0.01;
         if (cubre && lw > 0 && lh > 0 && lw <= 4096 && lh <= 4096) {
             float cx = (float)d->ult_circ_cx, cy = (float)d->ult_circ_cy;
@@ -2382,7 +2419,7 @@ static void sombreado(void *base, const Sombreado *s, const Clip *clip) {
     if (g->es_malla5 && cubre_todo && nbytes > 0 && nbytes <= (16u << 20)) {
         if (d->sombra_cache_obj == s->objeto && d->sombra_cache_datos &&
             d->sombra_cache_w == ls.ancho && d->sombra_cache_h == ls.alto &&
-            memcmp(&d->sombra_cache_m, &m_base, sizeof m_base) == 0) {
+            matriz_igual(d->sombra_cache_m, m_base)) {
             memcpy(ls.datos, d->sombra_cache_datos, nbytes);
             PERFIL(PERFIL_SOMBREAR, perfil_ns_desde(t0));
             return;
