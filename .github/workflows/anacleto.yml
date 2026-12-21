@@ -1,0 +1,295 @@
+# Pruebas de Anacleto: compila los módulos de medir/adaptadores/anacleto, enlaza cada
+# prueba con su módulo y la ejecuta en Linux y macOS. Sin dependencias externas, así que
+# no hay nada que cachear. En Ubuntu se añaden dos jobs con sanitizadores: ASan+UBSan
+# sobre toda la batería y TSan solo para las pruebas de hilos y de perfil. Un job más
+# repite la batería en Linux ARM64, donde se compila el código NEON de AArch64, y otro
+# anota en el resumen la duración de cada prueba para detectar regresiones de rendimiento.
+name: Anacleto
+
+on:
+  push:
+    paths:
+      - 'medir/adaptadores/anacleto/**'
+      - '.github/workflows/anacleto.yml'
+  pull_request:
+    paths:
+      - 'medir/adaptadores/anacleto/**'
+      - '.github/workflows/anacleto.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pruebas:
+    name: Pruebas (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Compilar y ejecutar las pruebas
+        shell: bash
+        run: |
+          mkdir -p registros
+          sh medir/adaptadores/anacleto/pruebas/ejecutar.sh 2>&1 | tee registros/pruebas.txt
+
+      - name: Comprobar la sintaxis sin avisos (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for fuente in medir/adaptadores/anacleto/src/*.c; do
+            [ -e "$fuente" ] || continue
+            cc -std=c11 -Wall -Wextra -Werror -fsyntax-only \
+               -I medir/adaptadores/anacleto/include -I medir/adaptadores/anacleto/src "$fuente"
+          done
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-${{ matrix.os }}
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Toda la batería con ASan y UBSan. ejecutar.sh acepta CC por entorno pero fija sus
+  # banderas, así que se le pasa un envoltorio de cc que añade los sanitizadores tanto a
+  # la compilación como al enlace, sin duplicar el bucle del script.
+  saneado:
+    name: ASan y UBSan (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Compilar y ejecutar con ASan y UBSan
+        shell: bash
+        timeout-minutes: 30
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -o pipefail
+          mkdir -p registros
+          envoltorio="$RUNNER_TEMP/cc-saneado"
+          cat > "$envoltorio" <<'FIN'
+          #!/bin/sh
+          exec cc -fsanitize=address,undefined -fno-sanitize-recover=all -g "$@"
+          FIN
+          chmod +x "$envoltorio"
+          CC="$envoltorio" sh medir/adaptadores/anacleto/pruebas/ejecutar.sh 2>&1 \
+            | tee registros/asan-ubsan.txt
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-asan-ubsan
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # TSan solo donde hay concurrencia: test_hilos (pool de hilos) y test_perfil
+  # (contadores atómicos). ejecutar.sh ejecuta todas las pruebas, así que aquí el bucle
+  # de compilación va en el propio yml.
+  tsan:
+    name: TSan (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Preparar el entorno de TSan
+        run: |
+          # TSan no soporta la aleatorización de direcciones alta que trae Ubuntu.
+          if [ -e /proc/sys/vm/mmap_rnd_bits ]; then
+            sudo sysctl -w vm.mmap_rnd_bits=28
+          fi
+
+      - name: Compilar y ejecutar test_hilos y test_perfil con TSan
+        shell: bash
+        timeout-minutes: 10
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          set -u -o pipefail
+          mkdir -p registros
+          fallos=0
+          for modulo in hilos perfil; do
+            echo "== TSan: test_$modulo =="
+            if ! cc -std=c11 -g -O1 -Wall -Wextra -fsanitize=thread \
+                 -I medir/adaptadores/anacleto/include -I medir/adaptadores/anacleto/src \
+                 "medir/adaptadores/anacleto/pruebas/test_$modulo.c" \
+                 "medir/adaptadores/anacleto/src/$modulo.c" \
+                 -o "registros/test_$modulo" -lm -pthread; then
+              echo "FALLO compilando test_$modulo"
+              fallos=$((fallos + 1))
+              continue
+            fi
+            if ! "./registros/test_$modulo" 2>&1 | tee "registros/tsan_$modulo.txt"; then
+              echo "FALLO test_$modulo"
+              fallos=$((fallos + 1))
+            fi
+          done
+          [ "$fallos" -eq 0 ]
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-tsan
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Linux en ARM64. El código NEON de AArch64 (raster.c y trans.c) solo se compila si
+  # el compilador define __ARM_NEON, que en AArch64 está siempre, pero la matriz de
+  # `pruebas` solo tiene Linux x86-64 y macOS. ubuntu-24.04-arm es el runner ARM64
+  # alojado por GitHub (gratis en repositorios públicos). Si el repositorio no tiene
+  # acceso a ese runner, el job se queda esperando: en ese caso habría que quitar esta
+  # entrada, porque compilar cruzado no permitiría ejecutar las pruebas.
+  arm:
+    name: ARM64 Linux (NEON)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      - name: Comprobar que el destino es AArch64 con NEON
+        run: |
+          uname -m
+          uname -m | grep -qx aarch64
+          # AArch64 incluye Advanced SIMD; si faltara, el job probaría solo la ruta escalar.
+          cc -dM -E -x c /dev/null | grep -q '__ARM_NEON'
+
+      - name: Compilar y ejecutar las pruebas
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p registros
+          # TRANS_PRUEBAS hace que test_trans.c compare la ruta NEON con la escalar.
+          # ejecutar.sh fija sus banderas, así que se añade con un envoltorio de cc,
+          # igual que en el job de ASan y UBSan.
+          envoltorio="$RUNNER_TEMP/cc-neon"
+          cat > "$envoltorio" <<'FIN'
+          #!/bin/sh
+          exec cc -DTRANS_PRUEBAS "$@"
+          FIN
+          chmod +x "$envoltorio"
+          CC="$envoltorio" sh medir/adaptadores/anacleto/pruebas/ejecutar.sh 2>&1 \
+            | tee registros/pruebas.txt
+
+      - name: Guardar los registros si algo falla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registros-arm
+          path: registros/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Duración de cada prueba, para ver regresiones de rendimiento. No bloquea nada
+  # (continue-on-error): una sola ejecución en un runner compartido tiene mucho ruido
+  # y la tabla es un aviso, no un veredicto. Solo Linux, donde date +%s%N da
+  # nanosegundos; la arquitectura ya la cubre el job ARM.
+  tiempos:
+    name: Tiempos por prueba (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Versión del compilador
+        run: cc --version
+
+      # ejecutar.sh no informa de duraciones, así que aquí se repite su enlace
+      # (todos los objetos y, si falla, solo el del módulo) midiendo cada prueba.
+      - name: Compilar, ejecutar y anotar cada prueba
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          set -u
+          raiz=medir/adaptadores/anacleto
+          banderas="-std=c11 -O2 -g -Wall -Wextra -DANACLETO_PRUEBAS"
+          trabajo="$RUNNER_TEMP/anacleto_tiempos"
+          mkdir -p "$trabajo"
+          fallos=0
+          compilados=0
+          for fuente in "$raiz"/src/*.c; do
+            [ -e "$fuente" ] || continue
+            modulo=$(basename "$fuente" .c)
+            if cc $banderas -I "$raiz/include" -I "$raiz/src" -c "$fuente" \
+                 -o "$trabajo/$modulo.o"; then
+              compilados=$((compilados + 1))
+            else
+              echo "FALLO compilando src/$modulo.c"
+              fallos=$((fallos + 1))
+            fi
+          done
+          {
+            echo '## Duración de cada prueba'
+            echo
+            echo 'Una sola ejecución por prueba: el ruido del runner puede superar la'
+            echo 'diferencia. Sirve para ver cambios grandes, no para afinar.'
+            echo
+            echo '| Prueba | Duración (ms) | Estado |'
+            echo '|---|---:|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$compilados" -eq 0 ]; then
+            echo '| (ninguna) | | no se compiló ningún módulo |' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          total=0
+          for fuente in "$raiz"/pruebas/test_*.c; do
+            [ -e "$fuente" ] || continue
+            nombre=$(basename "$fuente" .c)
+            modulo=${nombre#test_}
+            binario="$trabajo/$nombre"
+            if ! cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
+                 "$trabajo"/*.o -o "$binario" -lm 2> "$trabajo/enlace.log"; then
+              extra=""
+              [ "$nombre" = "test_imagen" ] && extra="$trabajo/jpeg.o"
+              if [ -f "$trabajo/$modulo.o" ] && \
+                 cc $banderas -I "$raiz/include" -I "$raiz/src" "$fuente" \
+                   "$trabajo/$modulo.o" $extra -o "$binario" -lm; then
+                :
+              else
+                echo "| $nombre | | no enlaza |" >> "$GITHUB_STEP_SUMMARY"
+                fallos=$((fallos + 1))
+                continue
+              fi
+            fi
+            inicio=$(date +%s%N)
+            if (cd "$trabajo" && "$binario"); then
+              estado=ok
+            else
+              estado=FALLO
+              fallos=$((fallos + 1))
+            fi
+            fin=$(date +%s%N)
+            ms=$(( (fin - inicio) / 1000000 ))
+            total=$((total + ms))
+            echo "| $nombre | $ms | $estado |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "| **Total** | **$total** | $fallos fallo(s) |" >> "$GITHUB_STEP_SUMMARY"
+          [ "$fallos" -eq 0 ]

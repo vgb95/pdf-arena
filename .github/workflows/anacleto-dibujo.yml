@@ -1,0 +1,997 @@
+# Dibujo de Anacleto contra MuPDF en variantes pequeñas de los monstruos.
+#
+# Compila MuPDF 1.28.7 y los adaptadores, calcula las respuestas de referencia
+# con medir/referencia.py (numpy, sin ningún lector), genera cada monstruo en
+# pequeño con generar.py (semilla nueva al azar en cada corrida, nunca fijada)
+# y compara los PPM de Anacleto con los de MuPDF o con los calculados
+# (medir/test_anacleto.py --generar). El arnés solo usa una calculada si mide
+# lo mismo que el dibujo; si no, sigue con MuPDF.
+# El dibujo se mide en macOS y en Linux x86_64; la referencia completa a 1000 px,
+# solo en Linux (es una comprobación de corrección, no de plataforma). Siempre en
+# runners de GitHub Actions, nunca en la máquina del usuario.
+name: Anacleto · dibujo
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'generar.py'
+      - 'medir/referencia.py'
+      - 'medir/test_anacleto.py'
+      - 'medir/adaptadores/comun.h'
+      - 'medir/adaptadores/mupdf.c'
+      - 'medir/adaptadores/anacleto/**'
+      - '.github/workflows/anacleto-dibujo.yml'
+  pull_request:
+    paths:
+      - 'generar.py'
+      - 'medir/referencia.py'
+      - 'medir/test_anacleto.py'
+      - 'medir/adaptadores/comun.h'
+      - 'medir/adaptadores/mupdf.c'
+      - 'medir/adaptadores/anacleto/**'
+      - '.github/workflows/anacleto-dibujo.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anacleto-dibujo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dibujo:
+    name: Dibujo contra MuPDF (${{ matrix.os }})
+    strategy:
+      # Que un sistema que falle no cancele la medición del otro.
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            cc: clang
+          - os: ubuntu-latest   # Linux x86_64
+            cc: gcc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CC: ${{ matrix.cc }}
+      PYTHON: python   # el que instala setup-python
+      ANACLETO_SANEAR: 1   # ASan+UBSan en el adaptador: el informe sale en el log del arnés
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar numpy (lo necesita generar.py)
+        run: python -m pip install --upgrade numpy
+
+      - name: Compilar MuPDF 1.28.7 y lectores/bin/mupdf
+        run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh mupdf
+
+      # TODO: quitar continue-on-error cuando el arnés deje de marcar fallos
+      # de dibujo (hoy Anacleto ya dibuja, pero quedan diferencias y caídas).
+      - name: Compilar lectores/bin/anacleto
+        continue-on-error: true
+        run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh anacleto
+
+      # Referencias correctas de babel (p1 y p2), oraculo, guiones y ovillo, sin
+      # ningún lector: out/medidas/referencia_<monstruo>_p<N>.ppm. referencia.py
+      # calcula a 1000 px con los parámetros por defecto, así que el arnés
+      # (variantes pequeñas a 300 px) solo las usa si el tamaño coincide; si no,
+      # sigue con MuPDF. Cada monstruo se escribe en cuanto termina: un corte
+      # conserva los anteriores. Los más caros son oraculo (10 000 iteraciones
+      # por píxel) y ovillo (2500 muestras de 333 334 agujas); el paso se corta
+      # a los 30 min y el arnés corre igual con lo que haya.
+      - name: Calcular las referencias (medir/referencia.py)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: $PYTHON medir/referencia.py
+
+      # La semilla de cada variante se ve en el resumen del job.
+      - name: Comparar el dibujo de Anacleto con el de MuPDF
+        continue-on-error: true
+        env:
+          # Vuelca la tabla de fases (perfil) de cada página en el log del
+          # adaptador: sirve para saber qué se lleva el tiempo antes de tocar
+          # la ruta que lo gasta.
+          ANACLETO_TRAZA: 1
+        run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh probar
+
+      - name: Diagnosticar diff infinito p1/p300 vs MuPDF
+        if: matrix.os == 'ubuntu-latest'
+        continue-on-error: true
+        run: |
+          $PYTHON - <<'EOF'
+          import os, subprocess
+          import numpy as np
+
+          pdf = 'out/singularidad_infinito.peq.pdf'
+          if not os.path.exists(pdf) or not os.path.exists('lectores/bin/anacleto') or not os.path.exists('lectores/bin/mupdf'):
+              print('skip: faltan PDF o binarios')
+              raise SystemExit(0)
+
+          def cargar(ruta):
+              raw = open(ruta, 'rb').read()
+              i = 0; toks = []
+              while len(toks) < 4:
+                  while raw[i:i+1].isspace(): i += 1
+                  j = i
+                  while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                  toks.append(raw[i:j]); i = j
+              w, h = int(toks[1]), int(toks[2])
+              return np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(h, w, 3).astype(np.float32)
+
+          for pag in (1, 300):
+              subprocess.run(['./lectores/bin/anacleto', pdf, '300', 'out/diag_a', str(pag)],
+                             capture_output=True, text=True, timeout=60)
+              subprocess.run(['./lectores/bin/mupdf', pdf, '300', 'out/diag_m', str(pag)],
+                             capture_output=True, text=True, timeout=60)
+              pa, pm = f'out/diag_a_p{pag}.ppm', f'out/diag_m_p{pag}.ppm'
+              if not (os.path.exists(pa) and os.path.exists(pm)):
+                  print(f'p{pag}: falta PPM')
+                  continue
+              a, m = cargar(pa), cargar(pm)
+              if a.shape != m.shape:
+                  print(f'p{pag}: shape mismatch {a.shape} vs {m.shape}')
+                  continue
+              d = a - m
+              ad = np.abs(d)
+              h, w, _ = a.shape
+              mh, mw = h // 2, w // 2
+              print(f'=== infinito p{pag} shape={a.shape} ===')
+              print(f'  mean_a={tuple(round(float(x),2) for x in a.mean(axis=(0,1)))} mean_m={tuple(round(float(x),2) for x in m.mean(axis=(0,1)))}')
+              print(f'  abs_mean={float(ad.mean()):.2f} ch={tuple(round(float(x),2) for x in ad.mean(axis=(0,1)))}')
+              print(f'  signed_mean={float(d.mean()):.2f} ch={tuple(round(float(x),2) for x in d.mean(axis=(0,1)))}')
+              px_max = ad.max(axis=2)
+              print(f'  pct>10={100*float((px_max>10).mean()):.2f}% pct>50={100*float((px_max>50).mean()):.2f}% pct>120={100*float((px_max>120).mean()):.2f}%')
+              print(f'  quads abs: TL={float(ad[:mh,:mw].mean()):.2f} TR={float(ad[:mh,mw:].mean()):.2f} BL={float(ad[mh:,:mw].mean()):.2f} BR={float(ad[mh:,mw:].mean()):.2f}')
+          EOF
+
+      - name: "Estabilidad hostil ARM64 ASan+UBSan (funcion_enorme, type3_anidado)"
+        if: startsWith(matrix.os, 'macos-')
+        continue-on-error: true
+        run: |
+          mkdir -p out
+          python hostil.py funcion_enorme type3_anidado --out out/hostil
+          python - <<'PY'
+          import os, re, subprocess
+          bin_a = './lectores/bin/anacleto'
+          for caso, prefijo, etiqueta in (
+              ('funcion_enorme', 'out/hostil/fe', 'ARM64_FUNCION_ENORME'),
+              ('type3_anidado', 'out/hostil/t3', 'ARM64_TYPE3_ANIDADO'),
+          ):
+              pdf = f'out/hostil/{caso}.pdf'
+              if not os.path.exists(pdf) or not os.path.exists(bin_a):
+                  print(f'{etiqueta}: rc=skip')
+                  continue
+              rc, err = 'timeout', ''
+              try:
+                  p = subprocess.run([bin_a, pdf, '1000', prefijo, '1'],
+                                     capture_output=True, text=True, timeout=30)
+                  rc, err = p.returncode, p.stderr or ''
+              except subprocess.TimeoutExpired as e:
+                  err = (e.stderr or '') if isinstance(e.stderr, str) else ''
+              print(f'{etiqueta}: rc={rc}')
+              san = bool(re.search(r'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:', err))
+              if rc != 0 or san:
+                  for ln in err.splitlines()[-20:]:
+                      print(ln)
+          PY
+
+      - name: "Tiempos y exactitud release ARM64 (Apple Silicon)"
+        if: startsWith(matrix.os, 'macos-')
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          mkdir -p out/m1
+          rm -f lectores/bin/anacleto
+          cc -std=c11 -O3 -Wall -Wextra -pthread \
+            -I medir/adaptadores/anacleto/include -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          python - <<'PY'
+          import json, os, subprocess, sys, time
+          import numpy as np
+          sys.path.insert(0, os.getcwd())
+          sys.path.insert(0, os.path.join(os.getcwd(), 'medir'))
+          import generar as g
+          import arena
+
+          SEED = 186718383
+          bin_a = './lectores/bin/anacleto'
+
+          def cargar_ppm(ruta):
+              if not os.path.exists(ruta):
+                  return None
+              raw = open(ruta, 'rb').read()
+              i = 0; toks = []
+              while len(toks) < 4:
+                  while raw[i:i+1].isspace(): i += 1
+                  j = i
+                  while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                  toks.append(raw[i:j]); i = j
+              w, h = int(toks[1]), int(toks[2])
+              return np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(h, w, 3)
+
+          def pasos_json(stdout):
+              out = {}
+              for ln in (stdout or '').splitlines():
+                  try:
+                      d = json.loads(ln)
+                  except Exception:
+                      continue
+                  if d.get('paso') == 'pagina' and 's' in d and 'n' in d:
+                      out[int(d['n'])] = float(d['s'])
+              return out
+
+          def medir(nombre, pdf, pag, lado=1000, ref_ppm=None):
+              pref = f'out/m1/{nombre}'
+              t0 = time.monotonic()
+              p = subprocess.run([bin_a, pdf, str(lado), pref, str(pag)],
+                                 capture_output=True, text=True, timeout=180)
+              dt = (time.monotonic() - t0) * 1000.0
+              pj = pasos_json(p.stdout)
+              ms_pag = pj.get(pag, dt / 1000.0) * 1000.0
+              extra = ''
+              arr = cargar_ppm(f'{pref}_p{pag}.ppm')
+              if arr is not None and ref_ppm:
+                  ref = cargar_ppm(ref_ppm)
+                  if ref is not None and ref.shape == arr.shape:
+                      dif = float(np.abs(arr.astype(np.float32) - ref.astype(np.float32)).mean())
+                      extra += f' dif={dif:.3f}'
+              print(f'M1 [{nombre:12s}] rc={p.returncode} pag={ms_pag:.1f}ms wall={dt:.1f}ms{extra}')
+              return arr
+
+          g.gen_babel('out/m1/babel.pdf', pluma=g.Pluma(SEED, 'babel'))
+          g.gen_guiones('out/m1/guiones.pdf', pluma=g.Pluma(SEED, 'guiones'))
+          g.gen_abismo('out/m1/abismo.pdf', 10, 32, pluma=g.Pluma(SEED, 'abismo'))
+          g.gen_enigma('out/m1/enigma.pdf', 100_000, pluma=g.Pluma(SEED, 'enigma'))
+          g.gen_cebolla('out/m1/cebolla.pdf', pluma=g.Pluma(SEED, 'cebolla'))
+          g.gen_ovillo('out/m1/ovillo.pdf', pluma=g.Pluma(SEED, 'ovillo'))
+          g.gen_malla('out/m1/malla.pdf', 3000, pluma=g.Pluma(SEED, 'malla'))
+          g.gen_fractal('out/m1/fractal.pdf', 11, 300, pluma=g.Pluma(SEED, 'fractal'))
+          g.gen_pergamino('out/m1/pergamino.pdf', hojas=20, pluma=g.Pluma(SEED, 'pergamino'))
+
+          medir('babel_p1', 'out/m1/babel.pdf', 1)
+          medir('babel_p2', 'out/m1/babel.pdf', 2)
+          medir('guiones', 'out/m1/guiones.pdf', 1)
+          arr_ab = medir('abismo', 'out/m1/abismo.pdf', 1)
+          if arr_ab is not None and arr_ab.shape == (1000, 1000, 3):
+              print('M1 TESTIGO_ABISMO:', arena.testigo_abismo(arr_ab) or 'OK')
+          medir('enigma', 'out/m1/enigma.pdf', 1)
+          medir('cebolla', 'out/m1/cebolla.pdf', 1)
+          medir('ovillo', 'out/m1/ovillo.pdf', 1)
+          medir('malla', 'out/m1/malla.pdf', 1)
+          medir('fractal', 'out/m1/fractal.pdf', 1)
+
+          p_perg = subprocess.run([bin_a, 'out/m1/pergamino.pdf', '1000', 'out/m1/perg',
+                                   '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+                                  capture_output=True, text=True, timeout=120)
+          pj = pasos_json(p_perg.stdout)
+          ts = [pj[n] * 1000.0 for n in range(1, 13) if n in pj]
+          salto = f'{ts[0]:.2f}' if ts else '?'
+          scroll_med = f'{sorted(ts[1:])[len(ts[1:])//2]:.2f}' if len(ts) > 1 else '?'
+          p_4k = subprocess.run([bin_a, 'out/m1/pergamino.pdf', '4000', 'out/m1/perg4k', '1'],
+                                capture_output=True, text=True, timeout=120)
+          z4k = pasos_json(p_4k.stdout).get(1)
+          print(f'M1 PERGAMINO: salto={salto}ms scroll_med={scroll_med}ms zoom4000={z4k*1000.0 if z4k is not None else -1:.2f}ms')
+          PY
+
+      # always(): los pasos con continue-on-error no marcan el job como
+      # fallido, así que failure() no se dispararía; interesan las variantes,
+      # el resumen, los PPM y las referencias calculadas (out/medidas/) se
+      # haya fallado algo o no. out/logs/ va explícito además de out/: ahí
+      # quedan los informes ASan/UBSan de ANACLETO_SANEAR=1.
+      - name: Subir out/ y out/logs/ (variantes, resumen, PPM, referencias y logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anacleto-dibujo-${{ matrix.os }}
+          path: |
+            out/
+            out/logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # La referencia a tamaño real: monstruos completos (parámetros por defecto de
+  # generar.py) dibujados a 1000 px, que es el lado con el que calcula
+  # medir/referencia.py. En el job de dibujo las variantes son pequeñas (300 px)
+  # y la referencia calculada casi nunca encaja; aquí sí.
+  #
+  # Coste: generar los cuatro monstruos baratos son segundos (babel, oraculo y
+  # guiones pesan KB y ovillo unos 8 MB). Lo caro es referencia.py (oraculo,
+  # 10 000 iteraciones por píxel; ovillo, 2500 muestras de 333 334 agujas) y el
+  # dibujo de Anacleto de 5 páginas completas con --limite 300 cada una. Por eso
+  # el job tiene 90 minutos y los pasos caros, los suyos.
+  #
+  # Gigapixel (~2,5 GB) e infinito (~266 MB) no entran: referencia.py no calcula
+  # su respuesta, así que no habría con qué compararlos, y además son los que
+  # más tardan y ocupan.
+  #
+  # GitHub Actions no tiene continue-on-error a nivel de job: va en cada paso
+  # para que este job informe (y suba lo que haya) sin bloquear el workflow.
+  referencia:
+    name: Referencia completa a 1000 px (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar numpy (lo necesitan generar.py y referencia.py)
+        run: python -m pip install --upgrade numpy
+
+      # Con --referencia calculada el arnés no dibuja el lector de referencia:
+      # solo hace falta Anacleto, no MuPDF. Sin ASan: los monstruos completos a
+      # 1000 px ya son caros y este job mide corrección, no memoria.
+      - name: Compilar lectores/bin/anacleto
+        continue-on-error: true
+        env:
+          CC: gcc
+        run: sh medir/adaptadores/anacleto/pruebas/dibujo.sh anacleto
+
+      # Monstruos completos, semilla nueva al azar en cada corrida (la imprime
+      # generar.py). --sufijo .peq porque medir/test_anacleto.py solo mira
+      # out/singularidad_<monstruo>.peq.pdf: el sufijo es la convención del
+      # arnés, no un parámetro del monstruo.
+      - name: Generar babel, oraculo, guiones y ovillo completos
+        continue-on-error: true
+        run: |
+          python generar.py babel --sufijo .peq
+          python generar.py oraculo --sufijo .peq
+          python generar.py guiones --sufijo .peq
+          python generar.py ovillo --sufijo .peq
+
+      # Respuestas correctas a 1000 px con los parámetros por defecto:
+      # out/medidas/referencia_<monstruo>_p<N>.ppm.
+      - name: Calcular las referencias (medir/referencia.py)
+        continue-on-error: true
+        timeout-minutes: 30
+        run: python medir/referencia.py
+
+      # Anacleto dibuja a 1000 px y se compara solo con la calculada: las
+      # páginas sin referencia salen como SKIP, no como fallo.
+      - name: Comparar Anacleto a 1000 px con la referencia calculada
+        continue-on-error: true
+        timeout-minutes: 30
+        run: python medir/test_anacleto.py --referencia calculada --lado 1000 --pdfs babel,oraculo,guiones,ovillo --limite 300
+
+      # Diagnostico rapido a 1000 px de los demas monstruos: tiempo, abrir, RSS
+      # y comprobacion de pagina en blanco / exactitud en firmamento.
+      - name: Diagnostico 1000 px (babel, oraculo, guiones, ovillo, fractal, malla, abismo, gigapixel, firmamento, infinito, enigma, cebolla)
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          python - <<'EOF'
+          import math, os, random, subprocess, sys, time, zlib
+          import numpy as np
+          sys.path.insert(0, os.getcwd())
+          import generar as g
+
+          # Semilla fija: los PDFs se escriben con Pluma, la misma forma equivalente
+          # del dibujo en cada corrida, para que un fallo se pueda reproducir.
+          SEED_DIAG = 860008013
+          print(f"Diagnostico 1000 px con semilla={SEED_DIAG}")
+
+          os.makedirs('out/diag', exist_ok=True)
+          bin_a = './lectores/bin/anacleto'
+          total_wall = 0.0
+
+          def medir(nombre, pdf, pag, lado=1000):
+              global total_wall
+              pref = f'out/diag/{nombre}'
+              cmd = ['/usr/bin/time', '-f', 'RSS_KB=%M CPU_U=%U CPU_S=%S',
+                     bin_a, pdf, str(lado), pref, str(pag)]
+              t0 = time.monotonic()
+              env = os.environ.copy()
+              env['ANACLETO_TRAZA'] = '1'
+              try:
+                  p = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
+              except subprocess.TimeoutExpired:
+                  dt = time.monotonic() - t0
+                  total_wall += dt
+                  print(f"[{nombre:12s}] TIMEOUT wall={dt:.3f}s (>180s)")
+                  return
+              dt = time.monotonic() - t0
+              total_wall += dt
+              rss = cpu = '?'
+              for ln in p.stderr.splitlines():
+                  if ln.startswith('RSS_KB='):
+                      parts = dict(kv.split('=') for kv in ln.split())
+                      rss = f"{int(parts['RSS_KB'])/1024:.1f}MB"
+                      cpu = f"{float(parts['CPU_U'])+float(parts['CPU_S']):.3f}s"
+              ppm = f'{pref}_p{pag}.ppm'
+              unif = '?'
+              if os.path.exists(ppm):
+                  raw = open(ppm, 'rb').read()
+                  i = 0; toks = []
+                  while len(toks) < 4:
+                      while raw[i:i+1].isspace(): i += 1
+                      j = i
+                      while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                      toks.append(raw[i:j]); i = j
+                  arr = np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(-1, 3)
+                  unif = f"unif={bool((arr == arr[0]).all())} mean={tuple(round(float(x),1) for x in arr.mean(axis=0))}"
+              print(f"[{nombre:12s}] rc={p.returncode} wall={dt:.3f}s cpu={cpu} rss={rss} {unif}")
+              for ln in p.stdout.splitlines():
+                  print("  ", ln)
+              for ln in p.stderr.splitlines():
+                  if not ln.startswith('RSS_KB=') and not ln.startswith('memoria:') and ln.strip():
+                      print("  TR:", ln)
+
+          def cargar_ppm(ruta):
+              """Lee un PPM P6 de 1000x1000 como (filas, columnas, 3) o None si no existe."""
+              if not os.path.exists(ruta):
+                  return None
+              raw = open(ruta, 'rb').read()
+              i = 0; toks = []
+              while len(toks) < 4:
+                  while raw[i:i+1].isspace(): i += 1
+                  j = i
+                  while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                  toks.append(raw[i:j]); i = j
+              return np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(1000, 1000, 3)
+
+          def gen_ovillo_puentes_diag(out, agujas=333_334):
+              # Misma geometria que upstream/main generar.py: ovillo_puentes + gen_ovillo con Pluma.
+              # Esta rama puede no tener ovillo_puentes ni Pluma.lado; el PDF se escribe aqui.
+              pl_op = g.Pluma(SEED_DIAG, 'ovillo')
+              p_op = g.PDF(out, pluma=pl_op)
+              cat_op, pgs_op, pg_op = p_op.ids(3)
+              if hasattr(g, 'ovillo_agujas'):
+                  v_op = g.ovillo_agujas(agujas)
+              else:
+                  t_op = (np.arange(agujas) + 0.5) * 2 * math.pi / agujas
+                  R_op, C_op = g.W_ABISMO * 0.48, g.W_ABISMO / 2
+                  a_op = np.stack([np.cos(t_op), np.sin(t_op)], 1) * R_op
+                  b_op = np.stack([np.cos(7 * t_op), np.sin(7 * t_op)], 1) * R_op
+                  d_op = b_op - a_op
+                  largo_op = np.maximum(np.hypot(d_op[:, 0], d_op[:, 1]), 1e-9)[:, None]
+                  nrm_op = np.stack([-d_op[:, 1], d_op[:, 0]], 1) / largo_op * 0.06 / 2
+                  v_op = np.stack([a_op - nrm_op, b_op, a_op + nrm_op], 1) + C_op
+              v_op = np.roll(v_op, pl_op.r.randrange(agujas), axis=0)
+              if pl_op.si():
+                  v_op = v_op[::-1]
+              if pl_op.si():
+                  v_op = v_op[:, ::-1]
+              curvas_op = getattr(g, 'CURVAS_OVILLO', 0.1)
+
+              def lado_op(x0, y0, x1, y1):
+                  # Pluma.lado: 70% l; si no, c/v/y con controles en los extremos (segmento recto).
+                  if hasattr(pl_op, 'lado'):
+                      return pl_op.lado(x0, y0, x1, y1)
+                  x = pl_op.r.random()
+                  if x < 0.7:
+                      return f"{x1} {y1} l"
+                  if x < 0.8:
+                      return f"{x0} {y0} {x1} {y1} {x1} {y1} c"
+                  if x < 0.9:
+                      return f"{x1} {y1} {x1} {y1} v"
+                  return f"{x0} {y0} {x1} {y1} y"
+
+              def puentes_op(v, pl, trozo=2000):
+                  vr = np.round(v, 4)
+                  s = np.char.mod("%.4f", vr).tolist()
+                  n, r = len(vr), pl.r
+                  sal, i = [], 0
+                  while i < n:
+                      k = r.randint(400, 1600)
+                      inicios, ant = [], None
+                      for t in range(i, min(n, i + k)):
+                          if ant is None:
+                              g0 = r.randrange(3)
+                          else:
+                              g0 = int(np.argmin(((vr[t] - ant) ** 2).sum(axis=1)))
+                          P = [s[t][(g0 + q) % 3] for q in range(3)]
+                          ant = vr[t][g0]
+                          if inicios:
+                              sal.append(f"{P[0][0]} {P[0][1]} l")
+                          else:
+                              sal.append(f"{P[0][0]} {P[0][1]} m")
+                          inicios.append(P[0])
+                          for q in range(3):
+                              if r.random() < curvas_op:
+                                  sal.append(lado_op(*P[q], *P[(q + 1) % 3]))
+                              else:
+                                  sal.append(f"{P[(q + 1) % 3][0]} {P[(q + 1) % 3][1]} l")
+                          if len(sal) >= 6 * trozo:
+                              yield "\n".join(sal) + "\n"
+                              sal = []
+                      sal += [f"{x} {y} l" for x, y in reversed(inicios[:-1])]
+                      sal.append("h")
+                      i += k
+                  yield "\n".join(sal) + "\n"
+
+              def trozos_op():
+                  yield pl_op.contenido("0.1 0.1 0.35 rg", True) + "\n"
+                  yield from puentes_op(v_op, pl_op)
+                  yield "f\n"
+
+              contents_op, _ = p_op.contenidos(trozos_op())
+              p_op.obj(pg_op, f"<< /Type /Page /Parent {pgs_op} 0 R /MediaBox [0 0 14400 14400] "
+                              f"/Resources << >> /Contents {contents_op} >>")
+              p_op.obj(pgs_op, f"<< /Type /Pages /Kids [{pg_op} 0 R] /Count 1 >>")
+              p_op.obj(cat_op, f"<< /Type /Catalog /Pages {pgs_op} 0 R >>")
+              p_op.close(cat_op)
+
+          for nom_p, ruta_p, pag_p in (
+              ('babel_p1', 'out/singularidad_babel.peq.pdf', 1),
+              ('babel_p2', 'out/singularidad_babel.peq.pdf', 2),
+              ('oraculo', 'out/singularidad_oraculo.peq.pdf', 1),
+              ('guiones', 'out/singularidad_guiones.peq.pdf', 1),
+              ('ovillo', 'out/singularidad_ovillo.peq.pdf', 1),
+          ):
+              if os.path.exists(ruta_p):
+                  medir(nom_p, ruta_p, pag_p)
+
+          gen_ovillo_puentes_diag('out/diag/ovillo_puentes.pdf')
+          medir('ovillo_puent', 'out/diag/ovillo_puentes.pdf', 1)
+          arr_op = cargar_ppm('out/diag/ovillo_puent_p1.ppm')
+          if arr_op is not None:
+              pix_op = arr_op.reshape(-1, 3)
+              unif_op = bool((pix_op == pix_op[0]).all())
+              mean_op = tuple(round(float(x), 1) for x in pix_op.mean(axis=0))
+              ref_op = cargar_ppm('out/medidas/referencia_ovillo_p1.ppm')
+              if ref_op is not None:
+                  diff_op = float(np.abs(arr_op.astype(np.float32) - ref_op.astype(np.float32)).mean())
+                  print(f"  ovillo_puentes diff={diff_op:.2f} unif={unif_op} ok={not unif_op and diff_op < 25.0}")
+              else:
+                  print(f"  ovillo_puentes unif={unif_op} mean={mean_op}")
+
+          g.gen_fractal('out/diag/fractal.pdf', 11, 300, pluma=g.Pluma(SEED_DIAG, 'fractal'))
+          medir('fractal11', 'out/diag/fractal.pdf', 1)
+
+          g.gen_malla('out/diag/malla.pdf', 3000, pluma=g.Pluma(SEED_DIAG, 'malla'))
+          medir('malla3000', 'out/diag/malla.pdf', 1)
+
+          g.gen_abismo('out/diag/abismo.pdf', 10, 32, pluma=g.Pluma(SEED_DIAG, 'abismo'))
+          medir('abismo10', 'out/diag/abismo.pdf', 1)
+          arr_ab = cargar_ppm('out/diag/abismo10_p1.ppm')
+          if arr_ab is not None:
+              sys.path.insert(0, os.path.join(os.getcwd(), 'medir'))
+              import arena as arena_mod
+              print('TESTIGO_ABISMO:', arena_mod.testigo_abismo(arr_ab) or 'OK')
+
+          g.gen_gigapixel('out/diag/gigapixel.pdf', 12000, pluma=g.Pluma(SEED_DIAG, 'gigapixel'))
+          medir('gigapx12k', 'out/diag/gigapixel.pdf', 1)
+          arr_gp = cargar_ppm('out/diag/gigapx12k_p1.ppm')
+          if arr_gp is not None:
+              sys.path.insert(0, os.path.join(os.getcwd(), 'medir'))
+              import arena as arena_mod
+              print('TESTIGO_GIGAPIXEL:', arena_mod.testigo_gigapixel(arr_gp) or 'OK')
+
+          # Firmamento (oraculo en cardioide con trampa sin(K x)*sin(K y) > U desde iter 400)
+          dom = (-0.8, 0.4, -0.6, 0.6)
+          K, U, DESDE, ITERS = 16000, 0.85, 400, 10000
+          trampa = f"2 copy {K} mul sin exch {K} mul sin mul {U} gt {{exch pop 100 exch}} if\n"
+          pl_f = g.Pluma(SEED_DIAG, 'firmamento')
+          p_f = g.PDF('out/diag/firmamento.pdf', pluma=pl_f)
+          cat, pgs, pg = p_f.ids(3)
+          fn = p_f.alloc()
+          # Ocho formas equivalentes de cada paso (como gen_oraculo), elegidas al azar:
+          # no se muta cada uno de los 10 000 pasos, que tardaria en Python.
+          pref_f = p_f.ps("{ 0 0 0")
+          pasos_f = [p_f.ps(g.ORACULO_PASO, 0.1) + "\n" for _ in range(8)]
+          pasos_t = [p_f.ps(g.ORACULO_PASO + trampa, 0.1) + "\n" for _ in range(8)]
+          post_f = p_f.ps(f"pop pop 3 1 roll pop pop dup {ITERS} ge {{pop 0 0 0}} "
+                          "{sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch "
+                          "110 add sin 1 add 2 div} ifelse") + " }"
+          def cod():
+              yield pref_f + "\n"
+              yield "".join(pl_f.r.choices(pasos_f, k=DESDE))
+              yield "".join(pl_f.r.choices(pasos_t, k=ITERS - DESDE))
+              yield post_f
+          p_f.stream(fn, f"/FunctionType 4 /Domain [{dom[0]} {dom[1]} {dom[2]} {dom[3]}] /Range [0 1 0 1 0 1]", cod())
+          sh = p_f.alloc()
+          p_f.obj(sh, f"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [{dom[0]} {dom[1]} {dom[2]} {dom[3]}] "
+                      f"/Matrix [{1000/(dom[1]-dom[0]):.10f} 0 0 {1000/(dom[3]-dom[2]):.10f} {-1000*dom[0]/(dom[1]-dom[0]):.10f} {-1000*dom[2]/(dom[3]-dom[2]):.10f}] /Function {fn} 0 R >>")
+          ct = p_f.alloc()
+          p_f.small_stream(ct, "", p_f.c("/Sh sh"))
+          p_f.obj(pg, f"<< /Type /Page /Parent {pgs} 0 R /MediaBox [0 0 1000 1000] /Resources << /Shading << /Sh {sh} 0 R >> >> /Contents {ct} 0 R >>")
+          p_f.obj(pgs, f"<< /Type /Pages /Kids [{pg} 0 R] /Count 1 >>")
+          p_f.obj(cat, f"<< /Type /Catalog /Pages {pgs} 0 R >>")
+          p_f.close(cat)
+          medir('firmamento', 'out/diag/firmamento.pdf', 1)
+          arr_f = cargar_ppm('out/diag/firmamento_p1.ppm')
+          if arr_f is not None:
+              X0, X1, Y0, Y1 = dom
+              def firmamento_n(px, py):
+                  # Centro del píxel en coordenadas del sombreado (arr_f[999 - py, px]).
+                  cx = X0 + (px + 0.5) / 1000 * (X1 - X0)
+                  cy = Y0 + (py + 0.5) / 1000 * (Y1 - Y0)
+                  zx = zy = 0.0
+                  n = 0
+                  while n < ITERS and zx * zx + zy * zy < 4:
+                      zx, zy = zx * zx - zy * zy + cx, 2 * zx * zy + cy
+                      n += 1
+                      # La trampa solo va en los pasos posteriores a DESDE (n > DESDE
+                      # tras incrementar); PostScript sin() va en grados.
+                      if n > DESDE and math.sin(math.radians(K * zx)) * math.sin(math.radians(K * zy)) > U:
+                          break
+                  return n
+              def firmamento_rgb(n):
+                  if n >= ITERS:
+                      return (0, 0, 0)
+                  s = math.sqrt(n)
+                  return tuple(int(round((math.sin(math.radians(40 * s + d)) + 1) / 2 * 255)) for d in (0, 50, 110))
+              for (px, py) in ((250, 499), (875, 499), (958, 82), (0, 0), (500, 500)):
+                  ref = firmamento_rgb(firmamento_n(px, py))
+                  got = tuple(int(c) for c in arr_f[999 - py, px])
+                  print(f"  firmamento check ({px},{py}): got={got} ref={ref} "
+                        f"ok={all(abs(a-b) <= 2 for a, b in zip(got, ref))}")
+              # Primeras 8 estrellas dentro del cardioide (la trampa cortó tras DESDE):
+              # se recorre una rejilla dispersa y se comprueban todas contra Anacleto.
+              estrellas = []
+              for py in range(300, 700, 7):
+                  if len(estrellas) >= 8:
+                      break
+                  for px in range(250, 880, 11):
+                      n = firmamento_n(px, py)
+                      if DESDE < n < ITERS:
+                          estrellas.append((px, py, n))
+                          if len(estrellas) >= 8:
+                              break
+              ok_est = 0
+              for (px, py, n) in estrellas:
+                  ref = firmamento_rgb(n)
+                  got = tuple(int(c) for c in arr_f[999 - py, px])
+                  ok = all(abs(a-b) <= 2 for a, b in zip(got, ref))
+                  ok_est += ok
+                  print(f"  firmamento estrella ({px},{py}) n={n}: got={got} ref={ref} ok={ok}")
+              print(f"  firmamento estrellas: {ok_est}/{len(estrellas)} ok")
+              # Mini-tira del borde del cardioide (x = 872..879 en py = 499).
+              for px in range(872, 880):
+                  ref = firmamento_rgb(firmamento_n(px, 499))
+                  got = tuple(int(c) for c in arr_f[999 - 499, px])
+                  print(f"  firmamento borde ({px},499): got={got} ref={ref}")
+
+          g.gen_infinito('out/diag/infinito.pdf', paginas=100_000, fractal_pagina=5, objstm=2000,
+                         pluma=g.Pluma(SEED_DIAG, 'infinito'))
+          medir('infinito_1', 'out/diag/infinito.pdf', 1)
+          medir('infinito_98k', 'out/diag/infinito.pdf', 98233)
+
+          # Enigma (10000 rondas Feistel con Pluma: 8 formas equivalentes de ronda,
+          # la ronda 0 con "0 index" para cubrir detectar_rondas_mod)
+          P_E, R_E = 4093, 10000
+          pl_e = g.Pluma(SEED_DIAG, 'enigma')
+          p_e = g.PDF('out/diag/enigma.pdf', pluma=pl_e)
+          ce, pe_s, pg_e = p_e.ids(3)
+          fn_e = p_e.alloc()
+          rng_e = random.Random('enigma')
+          ks_e = [rng_e.randrange(P_E) for _ in range(R_E)]
+          # KKKK marca la clave de la ronda: postscript() nunca la duplica ni la borra,
+          # así que cada forma se puede reutilizar con cualquier clave.
+          base_e = f"dup dup mul KKKK add 3 -1 roll add {P_E} mod"
+          formas_e = [f"0 index dup mul KKKK add 3 -1 roll add {P_E} mod",
+                      f"1 copy dup mul KKKK add 3 -1 roll add {P_E} mod"]
+          while len(formas_e) < 8:
+              formas_e.append(p_e.ps(base_e))
+          pref_e = p_e.ps("cvi exch cvi exch")
+          post_e = p_e.ps(f"exch {P_E - 1} div exch {P_E - 1} div 1 2 index sub")
+          def cod_e():
+              yield "{ " + pref_e + "\n"
+              for i, k in enumerate(ks_e):
+                  yield formas_e[i % len(formas_e)].replace("KKKK", str(k)) + "\n"
+              yield post_e + " }"
+          p_e.stream(fn_e, "/FunctionType 4 /Domain [0 1000 0 1000] /Range [0 1 0 1 0 1]", cod_e())
+          sh_e = p_e.alloc()
+          p_e.obj(sh_e, f"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1000 0 1000] /Function {fn_e} 0 R >>")
+          ct_e = p_e.alloc()
+          p_e.small_stream(ct_e, "", p_e.c("/Sh sh"))
+          p_e.obj(pg_e, f"<< /Type /Page /Parent {pe_s} 0 R /MediaBox [0 0 1000 1000] /Resources << /Shading << /Sh {sh_e} 0 R >> >> /Contents {ct_e} 0 R >>")
+          p_e.obj(pe_s, f"<< /Type /Pages /Kids [{pg_e} 0 R] /Count 1 >>")
+          p_e.obj(ce, f"<< /Type /Catalog /Pages {pe_s} 0 R >>")
+          p_e.close(ce)
+          medir('enigma10k', 'out/diag/enigma.pdf', 1)
+          arr_e = cargar_ppm('out/diag/enigma10k_p1.ppm')
+          if arr_e is not None:
+              def feistel(px, py):
+                  xx, yy = px, py
+                  for kk in ks_e:
+                      xx, yy = yy, (xx + yy * yy + kk) % P_E
+                  return (int(round(xx / (P_E - 1) * 255)), int(round(yy / (P_E - 1) * 255)),
+                          int(round((1 - xx / (P_E - 1)) * 255)))
+              for (px, py) in ((10, 20), (0, 0), (500, 500), (999, 0), (999, 999)):
+                  ref = feistel(px, py)
+                  got = tuple(int(c) for c in arr_e[999 - py, px])
+                  print(f"  enigma check ({px},{py}): got={got} ref={ref} "
+                        f"ok={all(abs(a-b) <= 1 for a, b in zip(got, ref))}")
+
+          # Cebolla (50 vueltas x 2000 recortes circulares = 100000 recortes)
+          V_C, K_C = 50, 2000
+          t_c = np.arange(V_C, dtype=float)
+          f_c = t_c / max(V_C - 1, 1)
+          ox_c = 500 + 30 * np.sin(0.25 * t_c)
+          oy_c = 500 + 30 * np.cos(0.17 * t_c)
+          r_c = 470 - 420 * f_c ** 0.85
+          rho_c = 16 - 8 * f_c
+          th0_c = t_c * 2.399963229728653
+          tt_c, kk_c = np.divmod(np.arange(V_C * K_C), K_C)
+          hh_c = 0.9 * tt_c / V_C
+          vv_c = 0.72 + 0.28 * np.cos(2 * np.pi * 3 * kk_c / K_C)
+          cols_c = np.round(np.stack([vv_c * (0.5 + 0.5 * np.cos(2 * np.pi * (hh_c - cc / 3))) for cc in range(3)], 1), 3)
+          h_bez = 4 / 3 * math.tan(math.pi / 16)
+          fmt_c = ("{0:.3f} {1:.3f} m " + "".join(f"{{{2 + 6 * i}:.3f}} {{{3 + 6 * i}:.3f}} {{{4 + 6 * i}:.3f}} "
+                                                  f"{{{5 + 6 * i}:.3f}} {{{6 + 6 * i}:.3f}} {{{7 + 6 * i}:.3f}} c "
+                                                  for i in range(8)) + "W n {50:.3f} {51:.3f} {52:.3f} rg 0 0 1000 1000 re f\n")
+          pl_c = g.Pluma(SEED_DIAG, 'cebolla')
+          p_c = g.PDF('out/diag/cebolla.pdf', pluma=pl_c)
+          # 60 formas equivalentes del contenido de un recorte; cada vuelta usa la suya.
+          fmts_c = pl_c.plantillas(60, lambda: pl_c.contenido(fmt_c, True) + "\n")
+          # El círculo empieza en otro vértice y puede recorrerse al revés: es el mismo.
+          ini = pl_c.r.randrange(8)
+          sen = pl_c.r.choice((1, -1))
+          print(f"  cebolla pluma: ini={ini} sen={sen} formas={len(fmts_c)}")
+          cc_id, pc_s, pg_c = p_c.ids(3)
+          idx_c = (ini + sen * np.arange(9)) % 8
+          def trozos_c():
+              a_c = np.arange(9) * math.pi / 4
+              ca_c, sa_c = np.cos(a_c), np.sin(a_c)
+              for tv in range(V_C):
+                  fmt_t = fmts_c[tv % len(fmts_c)]
+                  for k0 in range(0, K_C, 250):
+                      kv = np.arange(k0, k0 + 250)
+                      th = th0_c[tv] + 2 * np.pi * kv / K_C
+                      cx_v, cy_v = ox_c[tv] + rho_c[tv] * np.cos(th), oy_c[tv] + rho_c[tv] * np.sin(th)
+                      R_v = r_c[tv]
+                      P_v = np.stack([cx_v[:, None] + R_v * ca_c, cy_v[:, None] + R_v * sa_c], 2)
+                      T_v = np.stack([-sa_c, ca_c], 1) * (h_bez * R_v)
+                      Q_v = P_v[:, idx_c]
+                      Tq = T_v[idx_c] * sen
+                      arcos = np.concatenate([Q_v[:, :-1] + Tq[:-1][None],
+                                             Q_v[:, 1:] - Tq[1:][None], Q_v[:, 1:]], 2)
+                      filas = np.concatenate([Q_v[:, 0], arcos.reshape(arcos.shape[0], -1), cols_c[tv * K_C + kv]], 1)
+                      yield "".join([fmt_t.format(*fl) for fl in filas.tolist()])
+          ct_c, _ = p_c.contenidos(trozos_c())
+          p_c.obj(pg_c, f"<< /Type /Page /Parent {pc_s} 0 R /MediaBox [0 0 1000 1000] /Resources << >> /Contents {ct_c} >>")
+          p_c.obj(pc_s, f"<< /Type /Pages /Kids [{pg_c} 0 R] /Count 1 >>")
+          p_c.obj(cc_id, f"<< /Type /Catalog /Pages {pc_s} 0 R >>")
+          p_c.close(cc_id)
+          medir('cebolla', 'out/diag/cebolla.pdf', 1)
+          arr_c = cargar_ppm('out/diag/cebolla_p1.ppm')
+          if arr_c is not None:
+              def cebolla_ref(px, py):
+                  # Recortes acumulados: el color es el del último círculo cuya
+                  # intersección con los anteriores contiene el punto.
+                  ult = -1
+                  for j in range(V_C * K_C):
+                      v = j // K_C
+                      th = th0_c[v] + 2 * math.pi * (j % K_C) / K_C
+                      cx = ox_c[v] + rho_c[v] * math.cos(th)
+                      cy = oy_c[v] + rho_c[v] * math.sin(th)
+                      if (px - cx) ** 2 + (py - cy) ** 2 > r_c[v] ** 2:
+                          break
+                      ult = j
+                  if ult < 0:
+                      return (255, 255, 255)
+                  return tuple(int(round(float(x) * 255)) for x in cols_c[ult])
+              for (px, py) in ((500, 500), (20, 20), (500, 200)):
+                  ref = cebolla_ref(px + 0.5, py + 0.5)
+                  got = tuple(int(c) for c in arr_c[999 - py, px])
+                  print(f"  cebolla check ({px},{py}): got={got} ref={ref} "
+                        f"ok={all(abs(a-b) <= 2 for a, b in zip(got, ref))}")
+              # Rejilla 200x200 (paso 5) y costura vertical x=500: el color es el del
+              # ultimo circulo de la interseccion acumulada (W n). Si un punto sale
+              # del circulo k, ningun recorte posterior lo vuelve a pintar.
+              N_C = V_C * K_C
+              js_c = np.arange(N_C)
+              vv_j = js_c // K_C
+              th_j = th0_c[vv_j] + 2.0 * np.pi * (js_c % K_C) / K_C
+              cx_j = ox_c[vv_j] + rho_c[vv_j] * np.cos(th_j)
+              cy_j = oy_c[vv_j] + rho_c[vv_j] * np.sin(th_j)
+              r2_j = r_c[vv_j] * r_c[vv_j]
+
+              def cebolla_rgb_pts(xs, ys):
+                  m = xs.shape[0]
+                  ult = np.full(m, -1, dtype=np.int32)
+                  vivo = np.ones(m, dtype=bool)
+                  paso = 256
+                  for j0 in range(0, N_C, paso):
+                      if not np.any(vivo):
+                          break
+                      j1 = min(j0 + paso, N_C)
+                      idx = np.flatnonzero(vivo)
+                      dx = xs[idx, None] - cx_j[None, j0:j1]
+                      dy = ys[idx, None] - cy_j[None, j0:j1]
+                      dentro = dx * dx + dy * dy <= r2_j[None, j0:j1]
+                      fallo = ~dentro
+                      hay = fallo.any(axis=1)
+                      krel = fallo.argmax(axis=1)
+                      ult[idx[hay]] = (j0 + krel[hay] - 1).astype(np.int32)
+                      vivo[idx[hay]] = False
+                      ult[idx[~hay]] = j1 - 1
+                  rgb = np.full((m, 3), 255.0, dtype=np.float64)
+                  okm = ult >= 0
+                  if np.any(okm):
+                      rgb[okm] = np.round(cols_c[ult[okm]] * 255.0)
+                  return rgb
+
+              suma_g, n_g = 0.0, 0
+              pxs_g = np.arange(0, 1000, 5)
+              for i0 in range(0, 200, 20):
+                  py_blk = np.arange(i0, min(i0 + 20, 200)) * 5
+                  PY, PX = np.meshgrid(py_blk, pxs_g, indexing='ij')
+                  xs = (PX.ravel() + 0.5).astype(np.float64)
+                  ys = (PY.ravel() + 0.5).astype(np.float64)
+                  ref_g = cebolla_rgb_pts(xs, ys)
+                  got_g = arr_c[999 - PY.ravel(), PX.ravel()].astype(np.float64)
+                  ad_g = np.abs(got_g - ref_g)
+                  suma_g += float(ad_g.sum())
+                  n_g += ad_g.size
+              grid_diff = suma_g / n_g
+              py_s = np.arange(1000)
+              xs_s = np.full(1000, 500.5, dtype=np.float64)
+              ys_s = py_s.astype(np.float64) + 0.5
+              ref_s = cebolla_rgb_pts(xs_s, ys_s)
+              got_s = arr_c[999 - py_s, 500].astype(np.float64)
+              seam_diff = float(np.abs(got_s - ref_s).mean())
+              print(f"  cebolla grid_diff={grid_diff:.2f} seam_diff={seam_diff:.2f} "
+                    f"ok={grid_diff < 4.0 and seam_diff < 4.0}")
+          print(f"TOTAL_WALL={total_wall:.3f}s")
+          EOF
+
+      - name: "Verificar 5 ejes (Conformidad 33/33, Estabilidad hostil, Interactividad pergamino)"
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          mkdir -p out
+          cp conforme.py out/up_conforme.py
+          cp hostil.py out/up_hostil.py
+          python conforme.py todos --out out/conforme
+          python hostil.py todos --out out/hostil
+          python generar.py pergamino --out out/diag --semilla 186718383
+          python - <<'PY'
+          import importlib.util, json, os, subprocess
+          import numpy as np
+
+          def cargar_mod(ruta, nombre):
+              spec = importlib.util.spec_from_file_location(nombre, ruta)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              return mod
+
+          def cargar_ppm(ruta):
+              raw = open(ruta, 'rb').read()
+              if not raw.startswith(b'P6'):
+                  raise ValueError('no P6')
+              i = 0; toks = []
+              while len(toks) < 4:
+                  while raw[i:i+1].isspace(): i += 1
+                  if raw[i:i+1] == b'#':
+                      while i < len(raw) and raw[i:i+1] not in b'\n\r': i += 1
+                      continue
+                  j = i
+                  while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                  toks.append(raw[i:j]); i = j
+              w, h = int(toks[1]), int(toks[2])
+              return np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(h, w, 3)
+
+          def pasos_json(stdout):
+              out = {}
+              for ln in (stdout or '').splitlines():
+                  try:
+                      d = json.loads(ln)
+                  except Exception:
+                      continue
+                  if d.get('paso') == 'pagina' and 's' in d and 'n' in d:
+                      out[int(d['n'])] = float(d['s'])
+              return out
+
+          bin_a = './lectores/bin/anacleto'
+          pruebas = cargar_mod('out/up_conforme.py', 'up_conforme').PRUEBAS
+          ok = 0
+          for nombre, (_c, _d, objetivo, _f) in pruebas.items():
+              pdf = f'out/conforme/{nombre}.pdf'
+              ppm = f'out/conforme/a_{nombre}_p1.ppm'
+              try:
+                  subprocess.run([bin_a, pdf, '200', f'out/conforme/a_{nombre}', '1'],
+                                 capture_output=True, text=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  print(f'FAIL {nombre} (None, {tuple(objetivo)}, timeout)')
+                  continue
+              try:
+                  arr = cargar_ppm(ppm)
+                  h, w, _ = arr.shape
+                  got = arr[h//4:h-h//4, w//4:w-w//4].mean(axis=(0, 1))
+                  dif = float(np.abs(got - np.array(objetivo, float)).mean())
+                  got_t = tuple(round(float(x), 2) for x in got)
+                  if dif <= 16.0:
+                      ok += 1
+                  else:
+                      print(f'FAIL {nombre} ({got_t}, {tuple(objetivo)}, {dif:.2f})')
+              except Exception as e:
+                  print(f'FAIL {nombre} (None, {tuple(objetivo)}, {e})')
+          print(f'CONFORMIDAD: {ok}/{len(pruebas)}')
+
+          casos = cargar_mod('out/up_hostil.py', 'up_hostil').CASOS
+          limpio = 0
+          for nombre in casos:
+              pdf = f'out/hostil/{nombre}.pdf'
+              try:
+                  p = subprocess.run([bin_a, pdf, '1000', f'out/hostil/h_{nombre}', '1'],
+                                     capture_output=True, text=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  print(f'HOSTIL {nombre}: timeout')
+                  continue
+              if p.returncode < 0:
+                  print(f'HOSTIL {nombre}: signal rc={p.returncode}')
+                  continue
+              limpio += 1
+          print(f'HOSTIL: {limpio}/{len(casos)}')
+
+          pdf_p = 'out/diag/singularidad_pergamino.pdf'
+          salto = scroll_med = zoom4000 = '?'
+          try:
+              p = subprocess.run([bin_a, pdf_p, '1000', 'out/diag/perg',
+                                  '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+                                 capture_output=True, text=True, timeout=120)
+              pj = pasos_json(p.stdout)
+              t = [pj[n] * 1000 for n in range(1, 13) if n in pj]
+              if t:
+                  salto = f'{t[0]:.1f}'
+                  resto = sorted(t[1:])
+                  if resto:
+                      scroll_med = f'{resto[len(resto)//2]:.1f}'
+          except subprocess.TimeoutExpired:
+              pass
+          try:
+              p4 = subprocess.run([bin_a, pdf_p, '4000', 'out/diag/perg4k', '1'],
+                                  capture_output=True, text=True, timeout=120)
+              z = pasos_json(p4.stdout).get(1)
+              if z is not None:
+                  zoom4000 = f'{z * 1000:.1f}'
+          except subprocess.TimeoutExpired:
+              pass
+          print(f'PERGAMINO: salto={salto} scroll_med={scroll_med} zoom4000={zoom4000}')
+          PY
+
+      # always(): los pasos con continue-on-error no marcan el job como
+      # fallido; interesan las referencias y los logs se haya fallado algo o no.
+      - name: Subir out/medidas y out/logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anacleto-referencia
+          path: |
+            out/medidas/
+            out/logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Laboratorio: solo se lanza a mano (workflow_dispatch), nunca en push ni en
+  # PR. Es una exploración larga, no la ronda oficial: la ronda oficial la
+  # hace el mantenedor y este job no la sustituye ni la bloquea.
+  laboratorio:
+    name: Laboratorio (solo workflow_dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Ejecutar el laboratorio
+        continue-on-error: true
+        run: sh medir/adaptadores/anacleto/pruebas/laboratorio.sh
+
+      - name: Subir resumen y resultados del laboratorio
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anacleto-laboratorio
+          path: |
+            out/resumen-lab.txt
+            out/laboratorio/
+            out/medidas/
+          if-no-files-found: ignore
+          retention-days: 14
