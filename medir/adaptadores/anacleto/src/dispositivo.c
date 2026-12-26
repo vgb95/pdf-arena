@@ -132,6 +132,8 @@ typedef struct {
     unsigned usos;
 } Pendiente;
 
+typedef struct ClipMascara ClipMascara;
+
 // Un grupo de transparencia abierto.
 typedef struct {
     Lienzo *lienzo;   // lienzo aislado del grupo, o NULL si no se aisló
@@ -142,6 +144,7 @@ typedef struct {
     ModoFusion modo;
     MascaraSuave mascara;    // máscara suave del grupo, sobre lienzo_mascara
     Lienzo *lienzo_mascara;   // lienzo donde se pintó la /SMask, o NULL
+    ClipMascara *clip_mask;   // recorte externo del llamador si se aisló el Form
     Pintor *pincel_mascara;   // pintor aparcado de ese lienzo
     int tiene_mascara;
     int aislado;                  // 1 si el grupo es aislado (/I true)
@@ -312,7 +315,7 @@ typedef struct {
 // referencias para tolerar reentradas (patrones, SMask, Forms anidados).
 #define CLIP_TILE_MAX_PX 4194304       // 4M px por tesela (<= 16M px)
 #define CLIP_CACHE_MAX_SEG 65536       // tope de segmentos copiados para la caché
-typedef struct {
+struct ClipMascara {
     uint8_t *alfa;
     int x0, y0, w, h;
     Matriz m_dev;
@@ -325,7 +328,7 @@ typedef struct {
     int cacheable;
     int ultimo_acierto;
     int refs;
-} ClipMascara;
+};
 
 struct DispositivoAnacleto;
 
@@ -10050,6 +10053,40 @@ static void mascara_preparar(DispositivoAnacleto *d, const Grupo *grupo, Rect zo
     mascara_aplicar_tr(d, grupo->mascara, &g->mascara);
 }
 
+static void grupo_combinar_clip_mask(GrupoTrans *g, ClipMascara *cm,
+                                     int px, int py, int area_w, int area_h) {
+    if (!cm || !cm->alfa) {
+        clip_mascara_unref(cm);
+        return;
+    }
+    int ox = px - cm->x0, oy = py - cm->y0;
+    if (ox < 0 || oy < 0 || ox + area_w > cm->w || oy + area_h > cm->h) {
+        clip_mascara_unref(cm);
+        return;
+    }
+    if (g->tiene_mascara && g->mascara.datos) {
+        int mw = g->mascara.ancho < area_w ? g->mascara.ancho : area_w;
+        int mh = g->mascara.alto < area_h ? g->mascara.alto : area_h;
+        uint8_t *mbase = (uint8_t *)g->mascara.datos;
+        for (int y = 0; y < mh; y++) {
+            uint8_t *mr = mbase + (ptrdiff_t)y * g->mascara.zancada;
+            const uint8_t *cr = cm->alfa + (size_t)(oy + y) * (size_t)cm->w + (size_t)ox;
+            for (int x = 0; x < mw; x++) {
+                unsigned v = (unsigned)mr[x] * (unsigned)cr[x] + 128u;
+                mr[x] = (uint8_t)((v + (v >> 8)) >> 8);
+            }
+        }
+        clip_mascara_unref(cm);
+        return;
+    }
+    g->mascara.ancho = area_w;
+    g->mascara.alto = area_h;
+    g->mascara.zancada = (ptrdiff_t)cm->w;
+    g->mascara.datos = cm->alfa + (size_t)oy * (size_t)cm->w + (size_t)ox;
+    g->tiene_mascara = 1;
+    g->clip_mask = cm;
+}
+
 // ------------------------------------------------------------------ grupos
 
 static void grupo_inicio(void *base, const Grupo *grupo) {
@@ -10086,12 +10123,15 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
         zona = caja_transformada(grupo->caja, e->ctm);
         e->clip = rect_interseca(e->clip, zona);
     }
+    if (grupo->clip_externo && rect_finito(grupo->clip_externo->caja))
+        e->clip = rect_interseca(e->clip, caja_transformada(grupo->clip_externo->caja, e->ctm));
 
     ModoFusion modo = trans_modo_por_nombre(grupo->fusion);
     // Sin modo de fusión, máscara ni opacidad de grupo el grupo no aísla: se pinta sobre el
     // destino y sus pintadas ya ensucian la zona del padre.
     int aislar = grupo->aislado || knockout || modo != TRANS_NORMAL ||
-                 grupo->mascara != NULL || grupo->alfa < 0.999;
+                 grupo->mascara != NULL || grupo->alfa < 0.999 ||
+                 grupo->clip_externo != NULL;
     Rect area = rect_vacio();
     if (aislar && d->destino && !rect_vacio_p(e->clip))
         area = rect_pixeles(rect_interseca(e->clip, rect_destino(d)));
@@ -10199,6 +10239,31 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
     g.profundidad = (int)d->n_grupos;
     g.usos = usos;
 
+    ClipMascara *ext_cm = NULL;
+    int c_px = 0, c_py = 0, c_w = 0, c_h = 0;
+    if (grupo->clip_externo && !rect_vacio_p(area) && d->destino &&
+        lienzo_formato(d->destino) == LIENZO_U8 &&
+        !clip_todo_rect_alineado(grupo->clip_externo, e->ctm)) {
+        c_px = (int)floor(area.x0 - d->origen.x);
+        c_py = (int)floor(area.y0 - d->origen.y);
+        c_w = pixeles_de(area.x1 - area.x0);
+        c_h = pixeles_de(area.y1 - area.y0);
+        if (c_w > 0 && c_h > 0) {
+            Rect c_dst = {(double)c_px, (double)c_py,
+                          (double)(c_px + c_w), (double)(c_py + c_h)};
+            int c_vacio = 0;
+            ext_cm = clip_mascara_obtener(d, e, grupo->clip_externo, c_dst, &c_vacio);
+            if (c_vacio) {
+                clip_mascara_unref(ext_cm);
+                g.saltado = 1;
+                g.textura = NULL;
+                if (grupo_empujar(d, &g)) d->saltar = 1;
+                else dispositivo_restaurar(&d->base);
+                return;
+            }
+        }
+    }
+
     if (textura) {
         // Se omite el contenido y se compone la textura al cerrar, en el mismo
         // punto del flujo en que se habría pintado el grupo.
@@ -10211,12 +10276,17 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
             if (mask_w > 0 && mask_h > 0)
                 mascara_preparar(d, grupo, zona, area, e->ctm, mask_w, mask_h, &g);
         }
+        if (ext_cm) {
+            grupo_combinar_clip_mask(&g, ext_cm, c_px, c_py, c_w, c_h);
+            ext_cm = NULL;
+        }
         if (grupo_empujar(d, &g)) {
             d->saltar = 1;
 #ifdef ANACLETO_PRUEBAS
             d->texturas_reutilizadas++;
 #endif
         } else {
+            clip_mascara_unref(g.clip_mask);
             if (g.lienzo_mascara)
                 lienzo_devolver(d, g.lienzo_mascara,
                                 (Rect){0, 0, g.mascara.ancho, g.mascara.alto},
@@ -10308,9 +10378,15 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
                 // origen de `area` en espacio de destino (incluso si sin_rotar).
                 if (grupo->mascara && area_w > 0 && area_h > 0)
                     mascara_preparar(d, grupo, zona, area, ctm_orig, area_w, area_h, &g);
+                if (ext_cm) {
+                    grupo_combinar_clip_mask(&g, ext_cm, c_px, c_py, area_w, area_h);
+                    ext_cm = NULL;
+                }
             }
         }
     }
+    clip_mascara_unref(ext_cm);
+    ext_cm = NULL;
 
     if (!grupo_empujar(d, &g)) {
         if (g.lienzo) {
@@ -10324,6 +10400,7 @@ static void grupo_inicio(void *base, const Grupo *grupo) {
         }
         if (g.fondo_ko)
             lienzo_devolver(d, g.fondo_ko, (Rect){0, 0, (double)g.ko_w, (double)g.ko_h}, NULL);
+        clip_mascara_unref(g.clip_mask);
         if (g.lienzo_mascara)
             lienzo_devolver(d, g.lienzo_mascara,
                             (Rect){0, 0, g.mascara.ancho, g.mascara.alto},
@@ -10360,6 +10437,7 @@ static void grupo_fin(void *base) {
                     rect_lienzo(d->destino));
             d->sucio = rect_union(g.sucio_anterior, en_padre);
         }
+        clip_mascara_unref(g.clip_mask);
         if (g.lienzo_mascara)
             lienzo_devolver(d, g.lienzo_mascara,
                             (Rect){0, 0, g.mascara.ancho, g.mascara.alto},
@@ -10479,6 +10557,7 @@ static void grupo_fin(void *base) {
     }
     if (g.fondo_ko)
         lienzo_devolver(d, g.fondo_ko, (Rect){0, 0, (double)g.ko_w, (double)g.ko_h}, NULL);
+    clip_mascara_unref(g.clip_mask);
     if (g.lienzo_mascara)
         lienzo_devolver(d, g.lienzo_mascara,
                         (Rect){0, 0, g.mascara.ancho, g.mascara.alto}, g.pincel_mascara);

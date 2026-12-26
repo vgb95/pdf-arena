@@ -153,6 +153,7 @@ typedef struct {
     Matriz smask_ctm;         // CTM vigente al fijar /SMask (independiente de ctm_local)
     int hay_smask_ctm;
     int recortado;            // 1 si el /BBox quedó recortado significativamente por el clip padre
+    const Clip *clip_externo; // recorte arbitrario del llamador al aislar un Form
     int hay_estado_heredado;  // 1 si los campos siguientes vienen del Estado del intérprete
     Color relleno_heredado;
     Color trazo_heredado;

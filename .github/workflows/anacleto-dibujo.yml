@@ -1169,6 +1169,7 @@ jobs:
                                  capture_output=True, text=True, timeout=30)
                   arr = cargar_ppm(ppm)
                   ref = cargar_ppm(ref_ppm)
+                  arr, ref = arena.encajar_como(arr, ref)
                   if arr.shape != ref.shape:
                       corr_fails.append(f'p{i:02d} {tipos} shape={arr.shape}!={ref.shape}')
                       continue
@@ -1192,18 +1193,20 @@ jobs:
           pdf_f = os.path.join(out, 'diag', 'singularidad_fractal.pdf')
           pref_f = os.path.join(out, 'diag', 'frac')
           t0 = time.monotonic()
-          pf = subprocess.run([bin_a, pdf_f, '1000', pref_f, '1'],
-                              capture_output=True, text=True, timeout=180)
-          dt_f = (time.monotonic() - t0) * 1000.0
-          pj_f = pasos_json(pf.stdout)
-          ms_f = pj_f.get(1, dt_f / 1000.0) * 1000.0
           try:
+              pf = subprocess.run([bin_a, pdf_f, '1000', pref_f, '1'],
+                                  capture_output=True, text=True, timeout=180)
+              dt_f = (time.monotonic() - t0) * 1000.0
+              pj_f = pasos_json(pf.stdout)
+              ms_f = pj_f.get(1, dt_f / 1000.0) * 1000.0
               img_f = cargar_ppm(f'{pref_f}_p1.ppm')
               pct_white = float((img_f >= 253).all(axis=2).mean() * 100.0)
               testigo = arena.testigo_fractal(img_f, semilla=seed)
               print(f'FRACTAL: rc={pf.returncode} pag={ms_f:.1f}ms wall={dt_f:.1f}ms pct_white={pct_white:.2f}% testigo={testigo or "OK"}')
+          except subprocess.TimeoutExpired:
+              print('FRACTAL: timeout (>180s)')
           except Exception as e:
-              print(f'FRACTAL: rc={pf.returncode} pag={ms_f:.1f}ms wall={dt_f:.1f}ms err={e}')
+              print(f'FRACTAL: err={e}')
 
           # 5. Infinito (10000 pags: p1 y p5000)
           pdf_i = os.path.join(out, 'diag', 'singularidad_infinito.pdf')

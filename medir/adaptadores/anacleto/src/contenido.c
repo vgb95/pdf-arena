@@ -3420,6 +3420,9 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     Rect caja = {0, 0, 0, 0};
     int hay_caja = rect_de(dget(it, xo, "BBox"), &caja);
     int form_recortado = 0;
+    int hay_clip_ext = 0;
+    size_t ext_base = 0, ext_n = 0;
+    Rect ext_caja = rect_vacio();
     if (hay_caja) {
         Rect caja_pag = rect_transforma(e->ctm, caja);
         Rect inter = rect_interseca(it->caja_clip, caja_pag);
@@ -3458,19 +3461,31 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             break;
         }
         int de_form_bbox = 0;
-        if (es_form_aislado && !tiene_clip_externo) {
-            it->caja_clip = caja_pag;
-            it->clip_base = it->n_recortes;
-            form_recortado = 0;
+        if (es_form_aislado && it->disp->grupo_inicio) {
             double lw = caja.x1 - caja.x0, lh = caja.y1 - caja.y0;
             double esc_d = escala_disp_de(it);
             double px_w = lw * hypot(e->ctm.a, e->ctm.b) * esc_d;
             double px_h = lh * hypot(e->ctm.c, e->ctm.d) * esc_d;
             int eje_alin = fabs(e->ctm.b) < 1e-6 && fabs(e->ctm.c) < 1e-6;
-            if (eje_alin || (px_w <= 1024.0 && px_h <= 1024.0))
-                de_form_bbox = 1;
-        } else if (es_form_aislado && tiene_clip_externo) {
-            form_recortado = 1;
+            int aislar_clip = 0;
+            if (!tiene_clip_externo) {
+                aislar_clip = 1;
+            } else if (isfinite(px_w) && isfinite(px_h) && px_w * px_h <= 4194304.0) {
+                ext_base = it->clip_base;
+                ext_n = it->n_recortes - it->clip_base;
+                ext_caja = it->caja_clip;
+                hay_clip_ext = 1;
+                aislar_clip = 1;
+            } else {
+                form_recortado = 1;
+            }
+            if (aislar_clip) {
+                it->caja_clip = caja_pag;
+                it->clip_base = it->n_recortes;
+                form_recortado = 0;
+                if (eje_alin || (px_w <= 1024.0 && px_h <= 1024.0))
+                    de_form_bbox = 1;
+            }
         }
         RutaContenido ru;
         memset(&ru, 0, sizeof ru);
@@ -3522,6 +3537,13 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
         if (!st || !strcmp(st, "Transparency")) {
             Grupo gr;
             memset(&gr, 0, sizeof gr);
+            Clip clip_ext;
+            if (hay_clip_ext) {
+                clip_ext.recortes = it->recortes ? it->recortes + ext_base : NULL;
+                clip_ext.n = ext_n;
+                clip_ext.caja = ext_caja;
+                gr.clip_externo = &clip_ext;
+            }
             const char *bm = nombre_de(dget(it, g, "BM"));
             gr.fusion = (it->estado.fusion && it->estado.fusion[0])
                             ? it->estado.fusion
