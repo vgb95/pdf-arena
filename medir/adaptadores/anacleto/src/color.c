@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define COLOR_MAX 16  // componentes que se manejan en la pila
+#define COLOR_MAX 64  // componentes que se manejan en la pila
 #define CAL_TABLA 256 // entradas de las tablas de CalGray y CalRGB
 // Anidamiento máximo de funciones PDF (un tipo 3 dentro de otro): una función
 // hostil puede encadenarse o contenerse a sí misma, y la pila no es infinita.
@@ -119,6 +119,17 @@ static float cal_evalua(const float *tabla, float x) {
     return tabla[k] + f * (tabla[k + 1] - tabla[k]);
 }
 
+// Transferencia OETF de sRGB lineal a sRGB (IEC 61966-2-1).
+static void lineal_a_srgb(float *rgb) {
+    int i;
+    for (i = 0; i < 3; i++) {
+        float c = rgb[i];
+        if (!(c > 0.0f)) rgb[i] = 0.0f;
+        else if (c <= 0.0031308f) rgb[i] = 12.92f * c;
+        else rgb[i] = 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+    }
+}
+
 // Convierte un color a componentes RGB 0..1, recorriendo el espacio base si lo
 // hay. `profundidad` corta cadenas cíclicas construidas a mano.
 static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int profundidad) {
@@ -152,6 +163,7 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
         xyz[1] = cs->blanco[1] * a;
         xyz[2] = cs->blanco[2] * a;
         xyz_a_rgb_espacio(cs, xyz, rgb);
+        lineal_a_srgb(rgb);
         break;
     }
     case CE_CALRGB: {
@@ -170,13 +182,11 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
                 comp[i] = powf(v, cs->gamma[i]);
             }
         }
-        for (i = 0; i < 3; i++)
-            xyz[i] = cs->matriz[3 * i] * comp[0] + cs->matriz[3 * i + 1] * comp[1] +
-                     cs->matriz[3 * i + 2] * comp[2];
-        xyz[0] *= cs->blanco[0];
-        xyz[1] *= cs->blanco[1];
-        xyz[2] *= cs->blanco[2];
+        xyz[0] = cs->matriz[0] * comp[0] + cs->matriz[3] * comp[1] + cs->matriz[6] * comp[2];
+        xyz[1] = cs->matriz[1] * comp[0] + cs->matriz[4] * comp[1] + cs->matriz[7] * comp[2];
+        xyz[2] = cs->matriz[2] * comp[0] + cs->matriz[5] * comp[1] + cs->matriz[8] * comp[2];
         xyz_a_rgb_espacio(cs, xyz, rgb);
+        lineal_a_srgb(rgb);
         break;
     }
     case CE_LAB: {
@@ -203,14 +213,7 @@ static void convertir(const ColorEspacio *cs, const float *e, float *rgb, int pr
         xyz[1] = yr * cs->blanco[1];
         xyz[2] = zr * cs->blanco[2];
         xyz_a_rgb_espacio(cs, xyz, rgb);
-        // Transferencia sRGB (IEC 61966-2-1) solo para Lab: CalGray/CalRGB se
-        // contrastan lineales en test_color.c.
-        for (i = 0; i < 3; i++) {
-            float c = rgb[i];
-            if (c <= 0.0f) rgb[i] = 0.0f;
-            else if (c <= 0.0031308f) rgb[i] = 12.92f * c;
-            else rgb[i] = 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
-        }
+        lineal_a_srgb(rgb);
         break;
     }
     case CE_INDEXADO: {

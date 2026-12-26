@@ -549,11 +549,11 @@ void patron_pintar(PintorPatron *pp, const Patron *p, Matriz m, Rect region,
     double by0 = fmin(p->bbox.y0, p->bbox.y1);
     double by1 = fmax(p->bbox.y0, p->bbox.y1);
     double sx = fabs(p->xstep), sy = fabs(p->ystep);
-    // Celdas solapadas: una /BBox mayor que el paso se recorta a un periodo desde
-    // su esquina. La parte que sobra la pinta la celda vecina con el mismo
-    // contenido, así que la unión no cambia y el trabajo queda acotado.
-    if (sx > 1e-12 && bx1 - bx0 > sx) bx1 = bx0 + sx;
-    if (sy > 1e-12 && by1 - by0 > sy) by1 = by0 + sy;
+    // Celdas solapadas (ISO 32000-1 §8.7.3.1): conservar la /BBox completa
+    // cuando es algo mayor que el paso para no recortar lo que desborda en las
+    // celdas vecinas; solo acotar si es absurdamente mayor (mosaico_inmenso).
+    if (sx > 1e-12 && bx1 - bx0 > 8.0 * sx) bx1 = bx0 + 8.0 * sx;
+    if (sy > 1e-12 && by1 - by0 > 8.0 * sy) by1 = by0 + 8.0 * sy;
 
     double imin_d, imax_d, jmin_d, jmax_d;
     if (sx > 1e-12) {

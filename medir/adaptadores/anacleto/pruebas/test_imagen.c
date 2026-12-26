@@ -550,12 +550,13 @@ static void prueba_mask_clave(void) {
     imagen_reducida_liberar(&im);
 }
 
-// /Mask como imagen de 1 bit (/ImageMask implícita): multiplica el alfa.
+// /Mask como imagen de 1 bit (/ImageMask implícita, ISO 32000 §8.9.6.4):
+// la muestra 0 pinta y la 1 oculta, respetando /Decode.
 static void prueba_mask_imagen(void) {
     static const uint8_t blanco[12] = {
         255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     };
-    static const uint8_t bits[2] = {0x80, 0x80};  // 2x2: 10 / 10
+    static const uint8_t bits[2] = {0x40, 0x40};  // 2x2: 01 / 01 (0=visible, 1=oculta)
     FuenteImagen dura = fuente(2, 2, 1, IM_ESPACIO_GRAY, 1, bits, sizeof bits);
     dura.mascara = 1;  // el puente la rellena como /ImageMask
     FuenteImagen f = fuente(2, 2, 8, IM_ESPACIO_RGB, 3, blanco, sizeof blanco);
@@ -599,7 +600,7 @@ static void prueba_mask_imagen(void) {
 static void prueba_mask_y_smask(void) {
     static const uint8_t rgb[3] = {255, 255, 255};
     static const uint8_t gris[1] = {128};
-    static const uint8_t visible[1] = {0x80};
+    static const uint8_t visible[1] = {0x00};  // 0 = visible (§8.9.6.4)
     FuenteImagen suave = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, gris, 1);
     FuenteImagen dura = fuente(1, 1, 1, IM_ESPACIO_GRAY, 1, visible, 1);
     dura.mascara = 1;
@@ -922,7 +923,7 @@ static void prueba_dibujo_alfa(void) {
 static void prueba_dibujo_repetido(void) {
     static const uint8_t rgb[3] = {255, 0, 0};
     static const uint8_t gris[1] = {128};
-    static const uint8_t visible[1] = {0x80};
+    static const uint8_t visible[1] = {0x00};  // 0 = visible (§8.9.6.4)
     FuenteImagen mascara = fuente(1, 1, 8, IM_ESPACIO_GRAY, 1, gris, 1);
     FuenteImagen dura = fuente(1, 1, 1, IM_ESPACIO_GRAY, 1, visible, 1);
     dura.mascara = 1;
@@ -1064,18 +1065,191 @@ static void prueba_rechazos(void) {
     imagen_reducida_liberar(&im);
 }
 
+static void prueba_bpc16(void) {
+    // 16 bits big-endian gris: 0, 32768, 65535 -> 0, 128, 255.
+    static const uint8_t gris[6] = {0x00, 0x00, 0x80, 0x00, 0xFF, 0xFF};
+    FuenteImagen f = fuente(3, 1, 16, IM_ESPACIO_GRAY, 1, gris, sizeof gris);
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 3, 1, &im) == A_OK);
+    COMPROBAR_IGUAL(im.rgb[0], 0);
+    COMPROBAR_IGUAL(im.rgb[3], 128);
+    COMPROBAR_IGUAL(im.rgb[6], 255);
+    imagen_reducida_liberar(&im);
+
+    // 16 bits con PNG predictor Up (12) en 2 filas de 2 píxeles gris.
+    static const uint8_t png[10] = {
+        0x00, 0x10, 0x00, 0x20, 0x00,
+        0x02, 0x10, 0x00, 0x20, 0x00,
+    };
+    f = fuente(2, 2, 16, IM_ESPACIO_GRAY, 1, png, sizeof png);
+    f.predictor = 12;
+    COMPROBAR(imagen_decodificar(&f, 2, 2, &im) == A_OK);
+    COMPROBAR_IGUAL(im.rgb[0], 16);
+    COMPROBAR_IGUAL(im.rgb[3], 32);
+    COMPROBAR_IGUAL(im.rgb[6], 32);
+    COMPROBAR_IGUAL(im.rgb[9], 64);
+    imagen_reducida_liberar(&im);
+
+    // 16 bits con TIFF predictor 2 (diferencia horizontal por muestra BE).
+    static const uint8_t tiff[4] = {0x10, 0x00, 0x10, 0x00};  // -> 0x1000, 0x2000
+    f = fuente(2, 1, 16, IM_ESPACIO_GRAY, 1, tiff, sizeof tiff);
+    f.predictor = 2;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    COMPROBAR_IGUAL(im.rgb[0], 16);
+    COMPROBAR_IGUAL(im.rgb[3], 32);
+    imagen_reducida_liberar(&im);
+
+    // /SMask de 16 bits sobre RGB8.
+    static const uint8_t rgb[3] = {255, 0, 0};
+    static const uint8_t sm16[2] = {0x80, 0x00};
+    FuenteImagen sm = fuente(1, 1, 16, IM_ESPACIO_GRAY, 1, sm16, sizeof sm16);
+    f = fuente(1, 1, 8, IM_ESPACIO_RGB, 3, rgb, sizeof rgb);
+    f.smask = &sm;
+    COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+    COMPROBAR(im.alfa != NULL);
+    if (im.alfa) COMPROBAR_IGUAL(im.alfa[0], 128);
+    imagen_reducida_liberar(&im);
+}
+
+static void prueba_mascara_fina_y_cruzada(void) {
+    // Base 2x2 con máscara 256x256 (bandas en [72,120) y [136,184): 75 % del centro).
+    static const uint8_t base[12] = {50, 190, 210, 50, 190, 210, 50, 190, 210, 50, 190, 210};
+    uint8_t *suave = a_calloc(256 * 256, 1);
+    uint8_t *dura = a_malloc(32 * 256);
+    COMPROBAR(suave && dura);
+    if (!suave || !dura) {
+        free(suave);
+        free(dura);
+        return;
+    }
+    memset(dura, 0xFF, 32 * 256);
+    for (int y = 0; y < 256; y++) {
+        for (int x = 0; x < 256; x++) {
+            int ver = (x >= 72 && x < 120) || (x >= 136 && x < 184);
+            if (ver) {
+                suave[y * 256 + x] = 255;
+                dura[y * 32 + (x >> 3)] &= (uint8_t)~(1u << (7 - (x & 7)));
+            }
+        }
+    }
+    FuenteImagen sm = fuente(256, 256, 8, IM_ESPACIO_GRAY, 1, suave, 256 * 256);
+    FuenteImagen f = fuente(2, 2, 8, IM_ESPACIO_RGB, 3, base, sizeof base);
+    f.smask = &sm;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 200, 100, &im) == A_OK);
+    COMPROBAR_IGUAL(im.ancho, 200);
+    COMPROBAR_IGUAL(im.alto, 100);
+    if (im.alfa) {
+        uint64_t sum = 0, cnt = 0;
+        for (int y = 0; y < im.alto; y++)
+            for (int x = im.ancho / 4; x < im.ancho * 3 / 4; x++) {
+                sum += im.alfa[y * im.ancho + x];
+                cnt++;
+            }
+        int media = (int)(sum / cnt);
+        COMPROBAR(media >= 180 && media <= 202);  // ~191 (0.75 * 255)
+    }
+    imagen_reducida_liberar(&im);
+
+    FuenteImagen md = fuente(256, 256, 1, IM_ESPACIO_GRAY, 1, dura, 32 * 256);
+    md.mascara = 1;
+    f.smask = NULL;
+    f.mascara_dura = &md;
+    COMPROBAR(imagen_decodificar(&f, 200, 100, &im) == A_OK);
+    COMPROBAR_IGUAL(im.ancho, 200);
+    COMPROBAR_IGUAL(im.alto, 100);
+    if (im.alfa) {
+        uint64_t sum = 0, cnt = 0;
+        for (int y = 0; y < im.alto; y++)
+            for (int x = im.ancho / 4; x < im.ancho * 3 / 4; x++) {
+                sum += im.alfa[y * im.ancho + x];
+                cnt++;
+            }
+        int media = (int)(sum / cnt);
+        COMPROBAR(media >= 180 && media <= 202);
+    }
+    imagen_reducida_liberar(&im);
+    free(suave);
+    free(dura);
+
+    // Cruzada: 1x65536 con /SMask 65536x1 no expande a 65536x65536.
+    uint8_t *col = a_calloc(65536, 1);
+    uint8_t *row = a_malloc(65536);
+    COMPROBAR(col && row);
+    if (col && row) {
+        memset(row, 128, 65536);
+        FuenteImagen smc = fuente(65536, 1, 8, IM_ESPACIO_GRAY, 1, row, 65536);
+        FuenteImagen fc = fuente(1, 65536, 8, IM_ESPACIO_GRAY, 1, col, 65536);
+        fc.smask = &smc;
+        COMPROBAR(imagen_decodificar(&fc, 200, 200, &im) == A_OK);
+        COMPROBAR_IGUAL(im.ancho, 200);
+        COMPROBAR_IGUAL(im.alto, 200);
+        if (im.alfa) COMPROBAR_IGUAL(im.alfa[0], 128);
+        imagen_reducida_liberar(&im);
+    }
+    free(col);
+    free(row);
+}
+
+static void conv_dos_a_rgb(void *ctx, const float *e, int n, uint8_t *rgb) {
+    (void)ctx;
+    float a = n > 0 ? e[0] : 0.f;
+    float b = n > 1 ? e[1] : 0.f;
+    float c = a * (1.f - b);
+    rgb[0] = (uint8_t)(a * 255.f + 0.5f);
+    rgb[1] = (uint8_t)(b * 255.f + 0.5f);
+    rgb[2] = (uint8_t)(c * 255.f + 0.5f);
+}
+
+static void prueba_color_callback(void) {
+    static const uint8_t datos[4] = {255, 0, 128, 255};
+    FuenteImagen f = fuente(2, 1, 8, IM_ESPACIO_GRAY, 2, datos, sizeof datos);
+    f.color_convertir_fn = conv_dos_a_rgb;
+    ImagenReducida im;
+    COMPROBAR(imagen_decodificar(&f, 2, 1, &im) == A_OK);
+    COMPROBAR_IGUAL(im.rgb[0], 255);
+    COMPROBAR_IGUAL(im.rgb[1], 0);
+    COMPROBAR_IGUAL(im.rgb[2], 255);
+    COMPROBAR_IGUAL(im.rgb[3], 128);
+    COMPROBAR_IGUAL(im.rgb[4], 255);
+    COMPROBAR_IGUAL(im.rgb[5], 0);
+    imagen_reducida_liberar(&im);
+
+    // Indexed con base de 2 componentes y callback.
+    static const uint8_t pal[4] = {255, 0, 0, 255};
+    static const uint8_t idx[2] = {0, 1};
+    FuenteImagen fi = fuente(2, 1, 8, IM_ESPACIO_GRAY, 1, idx, sizeof idx);
+    fi.indexed = 1;
+    fi.n_entradas = 2;
+    fi.paleta = pal;
+    fi.n_paleta = sizeof pal;
+    fi.color_componentes = 2;
+    fi.color_convertir_fn = conv_dos_a_rgb;
+    COMPROBAR(imagen_decodificar(&fi, 2, 1, &im) == A_OK);
+    COMPROBAR_IGUAL(im.rgb[0], 255);
+    COMPROBAR_IGUAL(im.rgb[1], 0);
+    COMPROBAR_IGUAL(im.rgb[2], 255);
+    COMPROBAR_IGUAL(im.rgb[3], 0);
+    COMPROBAR_IGUAL(im.rgb[4], 255);
+    COMPROBAR_IGUAL(im.rgb[5], 0);
+    imagen_reducida_liberar(&im);
+}
+
 int main(void) {
     prueba_gris();
     prueba_bpc();
+    prueba_bpc16();
     prueba_rgb();
     prueba_cmyk();
     prueba_decode();
     prueba_indexed();
+    prueba_color_callback();
     prueba_mascara();
     prueba_smask();
     prueba_mask_clave();
     prueba_mask_imagen();
     prueba_mask_y_smask();
+    prueba_mascara_fina_y_cruzada();
     prueba_reduccion();
     prueba_cajas_46();
     prueba_rgb_reduccion();

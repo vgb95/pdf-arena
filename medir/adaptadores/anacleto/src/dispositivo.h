@@ -73,6 +73,10 @@ void dispositivo_reiniciar(Dispositivo *d, Lienzo *lienzo);
 // Concatena `m` a la matriz actual (cm).
 void dispositivo_matriz(Dispositivo *d, Matriz m);
 
+// Interseca el recorte actual del dispositivo con el rectángulo `r` (en
+// espacio de usuario actual). Usado p. ej. para aislar anotaciones /AP.
+void dispositivo_recortar_rect(Dispositivo *d, Rect r);
+
 // q y Q: guarda o restaura el estado, incluido el recorte del rasterizador.
 void dispositivo_guardar(Dispositivo *d);
 void dispositivo_restaurar(Dispositivo *d);
@@ -86,6 +90,8 @@ void dispositivo_guion(Dispositivo *d, const double *guion, int n, double fase);
 void dispositivo_opacidad(Dispositivo *d, double relleno, double trazo);
 void dispositivo_fuente(Dispositivo *d, Fuente *f, double tamano);
 void dispositivo_modo_render(Dispositivo *d, int modo);
+// Marca si el siguiente grupo_inicio() debe tratarse como grupo knockout (/K true).
+void dispositivo_siguiente_grupo_knockout(DispositivoAnacleto *d, int k);
 
 #ifdef ANACLETO_PRUEBAS
 // Veces que un grupo reutilizó una textura cacheada en vez de reinterpretar su

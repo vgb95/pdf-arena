@@ -141,6 +141,8 @@ static void prueba_aritmetica(void) {
     una("{ 60 cos }", 0.5);
     una("{ 1 1 atan }", 45.0);
     una("{ 3 4 atan }", atan2(3.0, 4.0) * (180.0 / 3.14159265358979323846));
+    una("{ -1 1 atan }", 315.0);
+    una("{ -1 -1 atan }", 225.0);
     una("{ 5 3 and }", 1.0);
     una("{ 5 3 or }", 7.0);
     una("{ 5 3 xor }", 6.0);
@@ -1124,6 +1126,163 @@ static void prueba_rondas_lote_grande(void) {
     probar_lote_pm16(1021, 137, 129, "lote PM16 P=1021 con tablas");
 }
 
+// ------------------------------------------------------------------ variantes OP_ABS y Feistel multisegmento
+
+static void probar_quad_variante(const char *p_expr, const char *q_expr, double k_xy,
+                                 int abs_tx, int abs_ty, int abs_zy, int con_trampa,
+                                 const char *etiqueta) {
+    if (!jit_disponible()) return;
+    Buf b = {0};
+    buf_anexa(&b, "{ 0 0 0 ");
+    char paso[512];
+    char paso_alt[512];
+    snprintf(paso, sizeof paso,
+             "2 copy dup mul exch dup mul add 4 lt { %s 3 1 roll dup mul exch dup mul %s "
+             "4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll } if ",
+             p_expr, q_expr);
+    snprintf(paso_alt, sizeof paso_alt,
+             "1 index 1 index dup mul exch dup mul add 4 ge not { %s 3 -2 roll dup mul exch dup mul %s "
+             "4 index add exch 3 index add 3 -1 roll -1 sub 3 1 roll } if ",
+             p_expr, q_expr);
+    const char *trampa_a = "2 copy 16000 mul sin exch 16000 mul sin mul 0.85 gt { exch pop 100 exch } if ";
+    const char *trampa_b = "1 index 1 index 16000 mul sin exch 16000 mul sin mul 0.85 le not { exch pop 100 exch } if ";
+    for (int i = 0; i < (con_trampa ? 12 : 40); i++)
+        buf_anexa(&b, (i & 1) ? paso_alt : paso);
+    if (con_trampa) {
+        for (int i = 0; i < 40; i++) {
+            buf_anexa(&b, (i & 1) ? paso_alt : paso);
+            buf_anexa(&b, (i & 1) ? trampa_b : trampa_a);
+        }
+    }
+    buf_anexa(&b, "pop pop 3 1 roll pop pop }");
+    (void)k_xy; (void)abs_tx; (void)abs_ty; (void)abs_zy;
+    EXIGIR(b.s != NULL, etiqueta);
+    if (!b.s) return;
+    size_t largo = strlen(b.s);
+    JitFunc *f = jit_compilar((const uint8_t *)b.s, largo);
+    EXIGIR(f != NULL, etiqueta);
+    if (f) {
+        EXIGIR(jit_bucles(f) == (con_trampa ? 2 : 1), etiqueta);
+        EXIGIR(jit_tiene_lote(f) == 1, etiqueta);
+        static const double pts[12][2] = {
+            {0.0, 0.0},    {-0.5, 0.1},   {-0.2, 0.3},   {1.5, 1.5},
+            {-0.8, -0.6},  {-0.35, 0.05}, {-1.0, 0.0},   {-0.65, 0.2},
+            {-0.12, 0.74}, {-0.6, 0.4},   {0.3, -0.5},   {-0.75, 0.11},
+        };
+        double ref[12] = {0}, ent[24], lot[12] = {0};
+        for (int i = 0; i < 12; i++) {
+            ent[2 * i] = pts[i][0];
+            ent[2 * i + 1] = pts[i][1];
+            EXIGIR(jit_interpretar((const uint8_t *)b.s, largo, pts[i], 2, &ref[i], 1) == 0, etiqueta);
+            double sal = 0.0;
+            EXIGIR(jit_eval(f, pts[i], 2, &sal, 1) == 0 && sal == ref[i], etiqueta);
+        }
+        EXIGIR(jit_eval_lote(f, ent, 2, lot, 1, 12) == 0, etiqueta);
+        for (int i = 0; i < 12; i++) EXIGIR(lot[i] == ref[i], etiqueta);
+        jit_libre(f);
+    }
+    free(b.s);
+}
+
+static void prueba_quad_abs_variantes(void) {
+    if (!jit_disponible()) return;
+    // barco (abs_ty=1), celta (abs_tx=1), perpendicular (abs_zy=1) con k en [1.90, 2.10]
+    probar_quad_variante("2 copy mul 1.96 mul abs", "exch sub", 1.96, 0, 1, 0, 0, "quad puro barco k=1.96");
+    probar_quad_variante("2 copy mul 2.04 mul", "exch sub abs", 2.04, 1, 0, 0, 0, "quad puro celta k=2.04");
+    probar_quad_variante("2 copy mul 2.04 mul", "sub neg abs", 2.04, 1, 0, 0, 0, "quad puro celta sub neg");
+    probar_quad_variante("2 copy abs mul 1.93 mul", "exch sub", 1.93, 0, 0, 1, 0, "quad puro perpendicular k=1.93");
+    probar_quad_variante("2 copy mul dup add", "exch sub abs", 2.0, 1, 0, 0, 0, "quad puro celta dup add");
+    probar_quad_variante("2 copy mul 1.96 mul abs", "exch sub", 1.96, 0, 1, 0, 1, "quad trig barco k=1.96");
+    probar_quad_variante("2 copy mul 2.07 mul", "exch sub abs", 2.07, 1, 0, 0, 1, "quad trig celta k=2.07");
+    probar_quad_variante("2 copy abs mul 2.09 mul", "exch sub", 2.09, 0, 0, 1, 1, "quad trig perpendicular k=2.09");
+}
+
+static void ronda_mixta(Buf *b, int is_lin, int is_xor, int use_and, unsigned c, unsigned k, unsigned P) {
+    char t[192];
+    const char *mix = is_xor ? "xor" : "add";
+    if (is_lin) {
+        if (use_and)
+            snprintf(t, sizeof t, "dup %u mul %u add 3 -1 roll %s %u and ", c, k, mix, P - 1u);
+        else
+            snprintf(t, sizeof t, "dup %u mul %u add 3 -1 roll %s %u mod ", c, k, mix, P);
+    } else {
+        if (use_and)
+            snprintf(t, sizeof t, "dup dup mul %u add 3 -1 roll %s %u and ", k, mix, P - 1u);
+        else
+            snprintf(t, sizeof t, "dup dup mul %u add 3 -1 roll %s %u mod ", k, mix, P);
+    }
+    buf_anexa(b, t);
+}
+
+static void probar_feistel_mixto(unsigned P0, int r0, unsigned P1, int r1, int solo_add_s0, const char *etiqueta) {
+    if (!jit_disponible()) return;
+    Buf b = {0};
+    buf_anexa(&b, "{ cvi exch cvi exch ");
+    for (int r = 0; r < r0; r++) {
+        int lin = (r % 3) != 0;
+        int xr = solo_add_s0 ? 0 : (r & 1);
+        unsigned c = lin ? (unsigned)((r * 131u + 2u) % P0) : 0u;
+        if (lin && c == 0) c = 2u;
+        unsigned k = (unsigned)((r * 73u + 17u) % P0);
+        ronda_mixta(&b, lin, xr, 0, c, k, P0);
+    }
+    for (int r = 0; r < r1; r++) {
+        int lin = (r & 1);
+        int xr = (r % 4) >= 2;
+        int use_and = (P1 & (P1 - 1u)) == 0 && (r % 2 == 1);
+        unsigned c = lin ? (unsigned)((r * 97u + 3u) % P1) : 0u;
+        if (lin && c == 0) c = 3u;
+        unsigned k = (unsigned)((r * 59u + 11u) % P1);
+        ronda_mixta(&b, lin, xr, use_and, c, k, P1);
+    }
+    unsigned norm = (P1 ? P1 : P0) - 1u;
+    char fin[96];
+    snprintf(fin, sizeof fin, "exch %u div exch %u div 1 2 index sub }", norm, norm);
+    buf_anexa(&b, fin);
+    EXIGIR(b.s != NULL, etiqueta);
+    if (!b.s) return;
+    size_t largo = strlen(b.s);
+    JitFunc *f = jit_compilar((const uint8_t *)b.s, largo);
+    EXIGIR(f != NULL && jit_tiene_lote(f) == 1, etiqueta);
+    if (f) {
+        enum { NPTS = 137 };
+        double ent[NPTS * 2], lot[NPTS * 3], ref[3], ev[3];
+        for (int i = 0; i < NPTS; i++) {
+            ent[2 * i] = (double)((i * 613 + 7) % (int)P0);
+            ent[2 * i + 1] = (double)((i * 977 + 3) % (int)P0);
+        }
+        ent[2 * 134] = 0.0; ent[2 * 134 + 1] = 0.0;
+        ent[2 * 135] = (double)(P0 - 1u); ent[2 * 135 + 1] = (double)(P0 - 1u);
+        ent[2 * 136] = (double)(P0 / 2u); ent[2 * 136 + 1] = (double)(P0 - 2u);
+        EXIGIR(jit_eval_lote(f, ent, 2, lot, 3, NPTS) == 0, etiqueta);
+        static const int ctrl[] = {0, 1, 7, 63, 64, 71, 72, 95, 96, 134, 135, 136};
+        for (size_t q = 0; q < sizeof ctrl / sizeof *ctrl; q++) {
+            int i = ctrl[q];
+            EXIGIR(jit_interpretar((const uint8_t *)b.s, largo, ent + 2 * i, 2, ref, 3) == 0, etiqueta);
+            EXIGIR(jit_eval(f, ent + 2 * i, 2, ev, 3) == 0, etiqueta);
+            for (int c = 0; c < 3; c++) {
+                EXIGIR(igual(ev[c], ref[c]), etiqueta);
+                EXIGIR(igual(lot[3 * i + c], ref[c]), etiqueta);
+            }
+        }
+        jit_libre(f);
+    }
+    free(b.s);
+}
+
+static void prueba_feistel_multisegmento(void) {
+    // 1 seg bar16_lazy (P=3583, mezcla quad+lin, par e impar)
+    probar_feistel_mixto(3583, 128, 0, 0, 1, "feistel bar16_lazy P=3583 par");
+    probar_feistel_mixto(3583, 129, 0, 0, 1, "feistel bar16_lazy P=3583 impar");
+    // 1 seg bar16 exacto (1025 <= P <= 2048)
+    probar_feistel_mixto(1511, 130, 0, 0, 1, "feistel bar16 P=1511");
+    // 2 seg: bar16_lazy (P=3583) -> pow2 4096 (mod/and, add/xor, quad/lin)
+    probar_feistel_mixto(3583, 100, 4096, 100, 1, "feistel 3583->4096 par/par");
+    probar_feistel_mixto(3001, 101, 4096, 101, 1, "feistel 3001->4096 impar/impar");
+    // 2 seg con reducción de módulo: 4096 -> 3001
+    probar_feistel_mixto(4096, 80, 3001, 81, 0, "feistel 4096->3001 xor/add");
+}
+
 // ------------------------------------------------------------------ main
 
 int main(void) {
@@ -1144,8 +1303,10 @@ int main(void) {
     prueba_errores_pila();
     prueba_rondas_modulares();
     prueba_rondas_lote_grande();
+    prueba_feistel_multisegmento();
     prueba_quad_trig_modo2();
     prueba_quad_puro();
+    prueba_quad_abs_variantes();
     if (jit_disponible()) prueba_aleatorias();
     if (fallos) {
         printf("%d fallo(s)\n", fallos);

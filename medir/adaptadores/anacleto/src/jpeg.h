@@ -28,6 +28,13 @@ int jpeg_componentes(const Jpeg *j);
 // ya entregada. Devuelve las filas escritas o -1 si hay error.
 int jpeg_filas(Jpeg *j, int y0, int y1, uint8_t *rgb);
 
+// Igual que jpeg_filas, pero para un JPEG de 4 componentes escribe filas crudas
+// CMYK (ancho*4 bytes) sin invertir la convención de Adobe, de modo que el
+// llamante pueda aplicar /Decode de PDF antes de convertir a RGB. En YCCK
+// (APP14 transformación 2) convierte YCbCr->RGB y emite (255-R, 255-G, 255-B, K).
+// Devuelve las filas escritas o -1 si no tiene 4 componentes o hay error.
+int jpeg_filas_cmyk(Jpeg *j, int y0, int y1, uint8_t *cmyk);
+
 // Igual que jpeg_filas, pero entregando cada fila al callback en orden.
 // Devuelve las filas entregadas o -1 si hay error.
 int jpeg_consumir(Jpeg *j, JpegConsumo consumo, void *contexto);

@@ -47,6 +47,9 @@ void jpeg_ruta_neon(int activo) {
 #define MAXQT 4    // tablas de cuantización
 #define MAXHT 4    // tablas Huffman de cada clase (DC o AC)
 #define MAXESCANEOS 512
+#define MAXTABLAS_HUFF 1024
+// Tope de memoria para el búfer de coeficientes en JPEG progresivo/multiescaneo.
+#define JPEG_MAX_COEF_BYTES ((size_t)256 << 20)
 
 // ------------------------------------------------------------------ tablas fijas
 
@@ -103,6 +106,7 @@ typedef struct {
     int ncomp;
     int comps[MAXC];        // índice de componente en el SOF
     int td[MAXC], ta[MAXC];  // tablas de esta pasada
+    int dc_idx[MAXC], ac_idx[MAXC];  // índices en Jpeg.tablas (-1 = ausente)
     int ss, se, ah, al;
 } Escaneo;
 
@@ -128,6 +132,9 @@ struct Jpeg {
     int mcu_x, mcu_y;
     TablaCuant cuant[MAXQT];
     TablaHuff huff_dc[MAXHT], huff_ac[MAXHT];
+    TablaHuff *tablas;
+    int ntablas, captablas;
+    int dc_idx[MAXHT], ac_idx[MAXHT];
     int dri;
     int progresivo;
     int precision;
@@ -655,9 +662,22 @@ static void bloque_dc_primera(BitLector *b, const TablaHuff *dc, int16_t *bloque
     bloque[0] = (int16_t)(*pred * (1 << al));
 }
 
+// Tabla vacía para escaneos sin DHT válida (evita desreferenciar NULL).
+static const TablaHuff tabla_huff_vacia;
+
+static const TablaHuff *escaneo_huff_dc(const Jpeg *j, const Escaneo *e, int si) {
+    int idx = e->dc_idx[si];
+    return (idx >= 0 && idx < j->ntablas) ? &j->tablas[idx] : &tabla_huff_vacia;
+}
+
+static const TablaHuff *escaneo_huff_ac(const Jpeg *j, const Escaneo *e, int si) {
+    int idx = e->ac_idx[si];
+    return (idx >= 0 && idx < j->ntablas) ? &j->tablas[idx] : &tabla_huff_vacia;
+}
+
 // DC de refinamiento: un bit por bloque que afina los bits bajos.
 static void bloque_dc_refina(BitLector *b, int16_t *bloque, int al) {
-    if (bit_lee(b, 1)) bloque[0] = (int16_t)(bloque[0] | (1 << al));
+    if (bit_lee(b, 1)) bloque[0] = (int16_t)((uint16_t)bloque[0] | (1u << al));
 }
 
 // AC de la primera pasada progresiva, con EOBRUN entre bloques.
@@ -698,7 +718,7 @@ static void bloque_ac_refina(BitLector *b, const TablaHuff *ac, int16_t *bloque,
     if (*eobrun > 0) {
         for (; k <= se; k++) {
             int16_t *c = &bloque[zigzag[k]];
-            if (*c != 0 && bit_lee(b, 1) && (*c & p1) == 0)
+            if (*c != 0 && bit_lee(b, 1) && (((*c < 0 ? -*c : *c) & p1) == 0))
                 *c = (int16_t)(*c + (*c > 0 ? p1 : -p1));
         }
         (*eobrun)--;
@@ -716,12 +736,12 @@ static void bloque_ac_refina(BitLector *b, const TablaHuff *ac, int16_t *bloque,
                 *eobrun = (1 << r) + (r ? (int)bit_lee(b, r) : 0) - 1;
                 for (; k <= se; k++) {
                     int16_t *c = &bloque[zigzag[k]];
-                    if (*c != 0 && bit_lee(b, 1) && (*c & p1) == 0)
+                    if (*c != 0 && bit_lee(b, 1) && (((*c < 0 ? -*c : *c) & p1) == 0))
                         *c = (int16_t)(*c + (*c > 0 ? p1 : -p1));
                 }
                 return;
             }
-            r = 16;  // ZRL: 16 ceros
+            r = 15;  // ZRL: 16 ceros (para en el 16.º y luego k++)
         } else {
             if (s != 1) return;  // corrupto: se abandona el bloque
             nuevo = bit_lee(b, 1) ? p1 : -p1;
@@ -731,7 +751,7 @@ static void bloque_ac_refina(BitLector *b, const TablaHuff *ac, int16_t *bloque,
         while (k <= se) {
             int16_t *c = &bloque[zigzag[k]];
             if (*c != 0) {
-                if (bit_lee(b, 1) && (*c & p1) == 0)
+                if (bit_lee(b, 1) && (((*c < 0 ? -*c : *c) & p1) == 0))
                     *c = (int16_t)(*c + (*c > 0 ? p1 : -p1));
             } else {
                 if (r == 0) break;
@@ -739,8 +759,8 @@ static void bloque_ac_refina(BitLector *b, const TablaHuff *ac, int16_t *bloque,
             }
             k++;
         }
-        if (s != 0 && k <= se) {
-            bloque[zigzag[k]] = (int16_t)nuevo;
+        if (k <= se) {
+            if (s != 0) bloque[zigzag[k]] = (int16_t)nuevo;
             k++;
         }
     }
@@ -749,15 +769,18 @@ static void bloque_ac_refina(BitLector *b, const TablaHuff *ac, int16_t *bloque,
 static void bloque_escaneo(Jpeg *j, BitLector *b, const Escaneo *e, int si, int ci,
                            int16_t *blq, int *pred, int *eobrun) {
     if (!j->progresivo) {
-        bloque_secuencial(b, &j->huff_dc[e->td[si]], &j->huff_ac[e->ta[si]], blq, &pred[ci]);
+        bloque_secuencial(b, escaneo_huff_dc(j, e, si), escaneo_huff_ac(j, e, si), blq,
+                          &pred[ci]);
         return;
     }
     if (e->ss == 0) {
-        if (e->ah == 0) bloque_dc_primera(b, &j->huff_dc[e->td[si]], blq, &pred[ci], e->al);
+        if (e->ah == 0) bloque_dc_primera(b, escaneo_huff_dc(j, e, si), blq, &pred[ci], e->al);
         else bloque_dc_refina(b, blq, e->al);
     } else {
-        if (e->ah == 0) bloque_ac_primera(b, &j->huff_ac[e->ta[si]], blq, e->ss, e->se, e->al, eobrun);
-        else bloque_ac_refina(b, &j->huff_ac[e->ta[si]], blq, e->ss, e->se, e->al, eobrun);
+        if (e->ah == 0)
+            bloque_ac_primera(b, escaneo_huff_ac(j, e, si), blq, e->ss, e->se, e->al, eobrun);
+        else
+            bloque_ac_refina(b, escaneo_huff_ac(j, e, si), blq, e->ss, e->se, e->al, eobrun);
     }
 }
 
@@ -848,14 +871,20 @@ static int decodifica_banda_flujo(Jpeg *j) {
         // no tiene por qué coincidir con el del SOF.
         for (i = 0; i < j->ncomp; i++) {
             int c = j->escaneos[0].comps[i];
+            int td = j->escaneos[0].td[i];
+            int ta = j->escaneos[0].ta[i];
             Componente *co = &j->comp[c];
             int by, bx;
+            if (td < 0 || td >= MAXHT || ta < 0 || ta >= MAXHT) return -1;
+            co->td = td;
+            co->ta = ta;
             for (by = 0; by < co->v; by++) {
                 for (bx = 0; bx < co->h; bx++) {
                     int16_t bloque[64];
                     uint8_t *dst = co->banda + (size_t)(by * 8) * (size_t)co->ancho_banda +
                                    (size_t)(mx * co->h + bx) * 8;
-                    bloque_secuencial(&j->bits, &j->huff_dc[co->td], &j->huff_ac[co->ta],
+                    bloque_secuencial(&j->bits, escaneo_huff_dc(j, &j->escaneos[0], i),
+                                      escaneo_huff_ac(j, &j->escaneos[0], i),
                                       bloque, &j->dc_pred[c]);
                     idct_bloque(bloque, &j->cuant[co->tq], dst, co->ancho_banda);
                 }
@@ -1059,8 +1088,9 @@ static void fila_componente(Jpeg *j, int c, int y) {
     }
 }
 
-// Convierte una fila de componentes a RGB de 8 bits.
-static void fila_rgb(Jpeg *j, int y, uint8_t *dst) {
+// Convierte una fila de componentes a RGB de 8 bits o, con cmyk_crudo=1 y 4
+// componentes, a CMYK crudo de 4 canales sin invertir la convención de Adobe.
+static void fila_salida(Jpeg *j, int y, uint8_t *dst, int cmyk_crudo) {
     int c, x;
     const uint8_t *f0, *f1, *f2, *f3;
 
@@ -1069,6 +1099,31 @@ static void fila_rgb(Jpeg *j, int y, uint8_t *dst) {
     f1 = j->ncomp > 1 ? j->fila_up[1] : f0;
     f2 = j->ncomp > 2 ? j->fila_up[2] : f0;
     f3 = j->ncomp > 3 ? j->fila_up[3] : f0;
+
+    if (cmyk_crudo) {
+        if (j->ycck) {
+            for (x = 0; x < j->ancho; x++) {
+                int yy = f0[x];
+                int cb = (int)f1[x] - 128;
+                int cr = (int)f2[x] - 128;
+                int r = limita8(yy + ((91881 * cr) >> 16));
+                int g = limita8(yy - ((22554 * cb + 46802 * cr) >> 16));
+                int b = limita8(yy + ((116130 * cb) >> 16));
+                dst[4 * x] = (uint8_t)(255 - r);
+                dst[4 * x + 1] = (uint8_t)(255 - g);
+                dst[4 * x + 2] = (uint8_t)(255 - b);
+                dst[4 * x + 3] = f3[x];
+            }
+        } else {
+            for (x = 0; x < j->ancho; x++) {
+                dst[4 * x] = f0[x];
+                dst[4 * x + 1] = f1[x];
+                dst[4 * x + 2] = f2[x];
+                dst[4 * x + 3] = f3[x];
+            }
+        }
+        return;
+    }
 
     if (j->ncomp <= 2) {  // gris (con 2 componentes se usa el primero)
         for (x = 0; x < j->ancho; x++) {
@@ -1185,6 +1240,8 @@ static int lee_dht(Jpeg *j, const uint8_t *seg, size_t n) {
         for (i = 0; i < 16; i++) total += cuentas[i];
         if (total > 256 || n < (size_t)(17 + total)) return -1;
         construye_huff(tc == 0 ? &j->huff_dc[th] : &j->huff_ac[th], cuentas, valores);
+        if (tc == 0) j->dc_idx[th] = -1;
+        else j->ac_idx[th] = -1;
         seg += 17 + total;
         n -= (size_t)(17 + total);
     }
@@ -1216,6 +1273,31 @@ static int lee_sof(Jpeg *j, const uint8_t *seg, size_t n, int progresivo) {
     return 0;
 }
 
+static int snapshot_huff(Jpeg *j, int es_ac, int th, int *fallo) {
+    int *cache = es_ac ? j->ac_idx : j->dc_idx;
+    const TablaHuff *t = es_ac ? &j->huff_ac[th] : &j->huff_dc[th];
+    if (!t->valida) return -1;
+    if (cache[th] >= 0) return cache[th];
+    if (j->ntablas >= MAXTABLAS_HUFF) {
+        *fallo = 1;
+        return -1;
+    }
+    if (j->ntablas == j->captablas) {
+        int nueva = j->captablas ? j->captablas * 2 : 8;
+        if (nueva > MAXTABLAS_HUFF) nueva = MAXTABLAS_HUFF;
+        TablaHuff *p = a_realloc(j->tablas, (size_t)nueva * sizeof(TablaHuff));
+        if (!p) {
+            *fallo = 1;
+            return -1;
+        }
+        j->tablas = p;
+        j->captablas = nueva;
+    }
+    j->tablas[j->ntablas] = *t;
+    cache[th] = j->ntablas++;
+    return cache[th];
+}
+
 static int lee_sos(Jpeg *j, const uint8_t *seg, size_t n, size_t inicio) {
     Escaneo e;
     int ns, i, k;
@@ -1224,6 +1306,10 @@ static int lee_sos(Jpeg *j, const uint8_t *seg, size_t n, size_t inicio) {
     ns = seg[0];
     if (ns < 1 || ns > j->ncomp || n < (size_t)(1 + 2 * ns + 3)) return -1;
     memset(&e, 0, sizeof e);
+    for (i = 0; i < MAXC; i++) {
+        e.dc_idx[i] = -1;
+        e.ac_idx[i] = -1;
+    }
     e.ncomp = ns;
     for (i = 0; i < ns; i++) {
         int cs = seg[1 + 2 * i];
@@ -1243,6 +1329,17 @@ static int lee_sos(Jpeg *j, const uint8_t *seg, size_t n, size_t inicio) {
     e.al = seg[3 + 2 * ns] & 15;
     if (e.ss > e.se || e.se > 63) return -1;
     if (j->progresivo && e.ss > 0 && ns != 1) return -1;
+    if (e.ah > 13 || e.al > 13) return -1;
+    {
+        int usa_dc = !j->progresivo || (e.ss == 0 && e.ah == 0);
+        int usa_ac = !j->progresivo || e.ss > 0;
+        int fallo = 0;
+        for (i = 0; i < ns; i++) {
+            if (usa_dc) e.dc_idx[i] = snapshot_huff(j, 0, e.td[i], &fallo);
+            if (usa_ac && !fallo) e.ac_idx[i] = snapshot_huff(j, 1, e.ta[i], &fallo);
+            if (fallo) return -1;
+        }
+    }
     e.inicio = inicio;
     e.fin = fin_de_escaneo(j, inicio);
 
@@ -1414,10 +1511,20 @@ static int inicia(Jpeg *j) {
         j->bits.marcador = 0;
         j->reinicios = j->dri;
     } else {
+        size_t total_coef = 0;
         for (c = 0; c < j->ncomp; c++) {
             Componente *co = &j->comp[c];
             size_t bloques = (size_t)co->bloques_x * (size_t)co->bloques_y;
+            size_t bytes;
             if (bloques > SIZE_MAX / 64 / sizeof(int16_t)) return j->fallo = -1;
+            bytes = bloques * 64 * sizeof(int16_t);
+            if (bytes > JPEG_MAX_COEF_BYTES || total_coef > JPEG_MAX_COEF_BYTES - bytes)
+                return j->fallo = -1;
+            total_coef += bytes;
+        }
+        for (c = 0; c < j->ncomp; c++) {
+            Componente *co = &j->comp[c];
+            size_t bloques = (size_t)co->bloques_x * (size_t)co->bloques_y;
             co->coef = a_calloc(bloques * 64, sizeof(int16_t));
             if (!co->coef) return j->fallo = -1;
         }
@@ -1437,6 +1544,10 @@ Jpeg *jpeg_abrir(const uint8_t *datos, size_t n) {
     j->n = n;
     j->transformacion = -1;
     j->banda_actual = -1;
+    for (int i = 0; i < MAXHT; i++) {
+        j->dc_idx[i] = -1;
+        j->ac_idx[i] = -1;
+    }
     if (analiza(j) != 0 || calcula_geometria(j) != 0) {
         jpeg_libre(j);
         return NULL;
@@ -1458,10 +1569,12 @@ int jpeg_componentes(const Jpeg *j) {
     return j ? j->ncomp : 0;
 }
 
-int jpeg_filas(Jpeg *j, int y0, int y1, uint8_t *rgb) {
+static int jpeg_filas_modo(Jpeg *j, int y0, int y1, uint8_t *dst, int cmyk_crudo) {
     int y;
+    size_t paso;
     if (!j || y0 < 0 || y0 > y1 || y1 > j->alto) return -1;
-    if (y1 > y0 && !rgb) return -1;
+    if (cmyk_crudo && j->ncomp != 4) return -1;
+    if (y1 > y0 && !dst) return -1;
     if (inicia(j) != 0) return -1;
     if (y0 < j->fila_actual) return -1;
 
@@ -1473,12 +1586,21 @@ int jpeg_filas(Jpeg *j, int y0, int y1, uint8_t *rgb) {
         if (asegura_fila(j, j->fila_actual) != 0) return -1;
         j->fila_actual++;
     }
+    paso = (size_t)j->ancho * (cmyk_crudo ? 4u : 3u);
     for (y = y0; y < y1; y++) {
         if (asegura_fila(j, y) != 0) return -1;
-        fila_rgb(j, y, rgb + (size_t)(y - y0) * (size_t)j->ancho * 3);
+        fila_salida(j, y, dst + (size_t)(y - y0) * paso, cmyk_crudo);
         j->fila_actual = y + 1;
     }
     return y1 - y0;
+}
+
+int jpeg_filas(Jpeg *j, int y0, int y1, uint8_t *rgb) {
+    return jpeg_filas_modo(j, y0, y1, rgb, 0);
+}
+
+int jpeg_filas_cmyk(Jpeg *j, int y0, int y1, uint8_t *cmyk) {
+    return jpeg_filas_modo(j, y0, y1, cmyk, 1);
 }
 
 int jpeg_consumir(Jpeg *j, JpegConsumo consumo, void *contexto) {
@@ -1487,7 +1609,7 @@ int jpeg_consumir(Jpeg *j, JpegConsumo consumo, void *contexto) {
     if (inicia(j) != 0) return -1;
     for (y = j->fila_actual; y < j->alto; y++) {
         if (asegura_fila(j, y) != 0) return -1;
-        fila_rgb(j, y, j->fila_rgb);
+        fila_salida(j, y, j->fila_rgb, 0);
         j->fila_actual = y + 1;
         total++;
         if (consumo(contexto, y, j->fila_rgb)) break;
@@ -1527,6 +1649,7 @@ void jpeg_libre(Jpeg *j) {
     free(j->mx_e2);
     free(j->mx_f);
     free(j->fila_rgb);
+    free(j->tablas);
     free(j->escaneos);
     free(j);
 }

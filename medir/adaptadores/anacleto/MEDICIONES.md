@@ -3,7 +3,7 @@
 > **Nota de la arena:** los dos workflows de GitHub Actions de los que habla este documento
 > (`anacleto.yml` y `anacleto-dibujo.yml`) no se incluyeron al fusionar el PR: el repositorio
 > no tiene CI. Siguen en el fork del autor. Los resultados oficiales están en la
-> [web de la arena](https://devruso-php-caca.github.io/pdf-arena/).
+> [web de la arena](https://pdf-arena.com/).
 
 Cómo se mide Anacleto en la arena del repositorio y cómo se repite el ciclo sin la máquina
 del autor. Todo lo que sigue sale de `medir/arena.py`, `medir/adaptadores/comun.h`,

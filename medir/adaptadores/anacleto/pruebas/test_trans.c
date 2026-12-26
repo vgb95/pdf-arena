@@ -1034,6 +1034,59 @@ static void prueba_neon(void) {
 }
 #endif
 
+static void prueba_knockout(void) {
+    // Knockout aislado: dos elementos con forma f=1 y opacidad q=0.5.
+    // El segundo sustituye al primero sobre el fondo transparente (no compone con él).
+    Lienzo g, e1, e2;
+    comprueba(lienzo_inicia(&g, 2, 1) && lienzo_inicia(&e1, 2, 1) &&
+                  lienzo_inicia(&e2, 2, 1),
+              "knockout: lienzos");
+    uint8_t p1[4] = {255, 255, 0, 255};
+    uint8_t p2[4] = {0, 200, 0, 255};
+    memcpy(e1.datos, p1, 4);
+    memcpy(e1.datos + 4, p1, 4);
+    memcpy(e2.datos, p2, 4);
+    memcpy(e2.datos + 4, p2, 4);
+    trans_knockout_mezcla(&g, NULL, &e1, NULL, 0, 0, TRANS_NORMAL, 0.5f, NULL);
+    trans_knockout_mezcla(&g, NULL, &e2, NULL, 0, 0, TRANS_NORMAL, 0.5f, NULL);
+    anota(abs((int)g.datos[0] - 0) <= 1, "knockout aislado r", 0, g.datos[0]);
+    anota(abs((int)g.datos[1] - 100) <= 1, "knockout aislado g", 100, g.datos[1]);
+    anota(abs((int)g.datos[3] - 128) <= 1, "knockout aislado a", 128, g.datos[3]);
+
+    // Con máscara de forma 128 en x=0, queda mitad p1 y mitad p2.
+    Lienzo g2;
+    comprueba(lienzo_inicia(&g2, 2, 1), "knockout: g2");
+    uint8_t fm[2] = {128, 255};
+    MascaraSuave mforma = {2, 1, 2, fm};
+    trans_knockout_mezcla(&g2, NULL, &e1, NULL, 0, 0, TRANS_NORMAL, 0.5f, NULL);
+    trans_knockout_mezcla(&g2, NULL, &e2, &mforma, 0, 0, TRANS_NORMAL, 0.5f, NULL);
+    anota(abs((int)g2.datos[0] - 64) <= 2, "knockout forma r", 64, g2.datos[0]);
+    anota(abs((int)g2.datos[1] - 114) <= 2, "knockout forma g", 114, g2.datos[1]);
+    anota(abs((int)g2.datos[3] - 128) <= 2, "knockout forma a", 128, g2.datos[3]);
+    anota(abs((int)g2.datos[4] - 0) <= 1 && abs((int)g2.datos[5] - 100) <= 1,
+          "knockout forma x=1", 100, g2.datos[5]);
+
+    // Knockout no aislado con Multiply contra B_0 (no contra p1).
+    Lienzo b0, gn;
+    comprueba(lienzo_inicia(&b0, 1, 1) && lienzo_inicia(&gn, 1, 1), "knockout: no aislado");
+    uint8_t bg[4] = {200, 100, 50, 255};
+    memcpy(b0.datos, bg, 4);
+    memcpy(gn.datos, bg, 4);
+    trans_knockout_mezcla(&gn, &b0, &e1, NULL, 0, 0, TRANS_NORMAL, 1.0f, NULL);
+    uint8_t rojo[4] = {255, 0, 0, 255};
+    Lienzo er = {1, 1, 4, rojo};
+    trans_knockout_mezcla(&gn, &b0, &er, NULL, 0, 0, TRANS_MULTIPLICAR, 1.0f, NULL);
+    anota(abs((int)gn.datos[0] - 200) <= 1, "knockout no aislado r", 200, gn.datos[0]);
+    anota(abs((int)gn.datos[1] - 0) <= 1, "knockout no aislado g", 0, gn.datos[1]);
+    anota(abs((int)gn.datos[2] - 0) <= 1, "knockout no aislado b", 0, gn.datos[2]);
+    lienzo_libera(&gn);
+    lienzo_libera(&b0);
+    lienzo_libera(&g2);
+    lienzo_libera(&g);
+    lienzo_libera(&e1);
+    lienzo_libera(&e2);
+}
+
 // ------------------------------------------------------------------ main
 
 int main(void) {
@@ -1046,6 +1099,7 @@ int main(void) {
     prueba_grupos();
     prueba_reutilizacion();
     prueba_utilidades();
+    prueba_knockout();
 #ifdef ANACLETO_PRUEBAS
     prueba_neon();
 #endif

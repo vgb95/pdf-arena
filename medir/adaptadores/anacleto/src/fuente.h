@@ -57,8 +57,22 @@ typedef struct Fuente Fuente;
 
 // Carga una fuente TrueType/OpenType. En las colecciones (TTC) usa la primera
 // cara. `datos` se toma prestado y debe seguir vivo hasta fuente_libre.
-// Devuelve NULL si el fichero no es una fuente válida o no tiene cmap.
+// Devuelve NULL si el fichero no es una fuente válida. Si no tiene cmap sigue
+// cargando para usar fuente_glifo_gid y fuente_avance_gid.
 Fuente *fuente_ttf(const uint8_t *datos, size_t n);
+
+// Igual que fuente_ttf, pero elige la cara `cara` (0..numFonts-1) dentro de
+// una colección TTC ('ttcf'). En un SFNT simple solo vale cara == 0.
+Fuente *fuente_ttf_cara(const uint8_t *datos, size_t n, int cara);
+
+// Marca la fuente como simbólica (/Flags & 4) para que la búsqueda de glifos
+// priorice la subtabla cmap (3, 0) Symbol de Microsoft.
+void fuente_establecer_simbolica(Fuente *f, int es_simbolica);
+
+// Resuelve el GID (> 0) de un código de fuente simbólica usando cmap (3, 0)
+// (probando 0xF000 + codigo y luego codigo); si no hay (3, 0) cae a la cmap
+// general. Devuelve 0 si no existe.
+int fuente_glifo_por_cod_simbolico(Fuente *f, int codigo);
 
 // CFF suelto (FontFile3 /Type1C o /CIDFontType0C sin envoltorio sfnt) y Type 1
 // (FontFile: PFA, PFB o el flujo claro+eexec del PDF). `datos` se toma prestado.
@@ -72,6 +86,12 @@ int fuente_glifo_gid(Fuente *f, int gid, RutaGlifo *salida, Rect *caja);
 double fuente_avance_gid(Fuente *f, int gid);
 int fuente_glifo_nombre(Fuente *f, const char *nombre, RutaGlifo *salida, Rect *caja);
 
+// CFF CID-keyed (CIDFontType0C con operador ROS 12 30): mapa CID -> GID vía
+// charset y FDArray/FDSelect (formatos 0 y 3).
+int fuente_es_cff_cid(const Fuente *f);
+int fuente_glifo_cid(Fuente *f, int cid, RutaGlifo *salida, Rect *caja);
+double fuente_avance_cid(Fuente *f, int cid);
+
 // Crea una de las 14 fuentes estándar de PDF por su nombre base ("Helvetica",
 // "Times-Bold", "Courier-Oblique", "Symbol", "ZapfDingbats"...). El nombre puede
 // llevar prefijo de subconjunto ("ABCDEF+Helvetica"): se busca la familia dentro
@@ -81,6 +101,10 @@ int fuente_glifo_nombre(Fuente *f, const char *nombre, RutaGlifo *salida, Rect *
 // encuentra, el glifo es una caja con el ancho correcto. Las fuentes
 // equivalentes (misma familia y estilo) comparten la sustituta cargada.
 Fuente *fuente_estandar14(const char *nombre_base);
+
+// Carga una fuente CJK del sistema (macOS o Linux) adecuada para el /Ordering
+// del CIDFont ("Japan1", "Korea1", "GB1", "CNS1"...), o NULL si no hay ninguna.
+Fuente *fuente_sistema_cjk(const char *ordering);
 
 void fuente_libre(Fuente *f);
 
@@ -113,6 +137,11 @@ double fuente_interlineado(Fuente *f);
 // "WinAnsiEncoding", "MacRomanEncoding" o "StandardEncoding". Devuelve -1 si el
 // código no tiene carácter asignado o la codificación es desconocida.
 int codificacion_a_unicode(const char *nombre, int codigo);
+
+// Unicode de un nombre de glifo según un subconjunto de la Adobe Glyph List
+// (latinos acentuados, griego, matemáticas, TeX, ZapfDingbats a1..a206),
+// sufijos tras '.', uniXXXX y uXXXX..uXXXXXX. Devuelve -1 si es desconocido.
+int nombre_glifo_a_unicode(const char *nombre);
 
 // ------------------------------------------------------------------ pruebas
 

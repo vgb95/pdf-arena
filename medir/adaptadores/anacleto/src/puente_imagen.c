@@ -25,20 +25,126 @@
 #include "imagen.h"
 
 #include "color.h"
+#include "jbig2.h"
+#include "jpx.h"
+#include "jit.h"
 #include "pdf.h"
+
+#include <math.h>
+#include <pthread.h>
 
 // Ranuras por hilo. La profundidad la marcan las máscaras anidadas (/SMask o
 // /Mask de imagen); más allá se ignora la máscara.
 #define PUENTE_PROFUNDIDAD 4
-#define PUENTE_DECODE 8  // 2 valores por componente, hasta 4 componentes
-#define PUENTE_PALETA (256 * 4)
+#define PUENTE_DECODE 16  // 2 valores por componente, hasta 8 componentes
+#define PUENTE_PALETA (256 * 8)
 
 static _Thread_local FuenteImagen puente_smask[PUENTE_PROFUNDIDAD];
 static _Thread_local FuenteImagen puente_mascara[PUENTE_PROFUNDIDAD];
 static _Thread_local double puente_decode[PUENTE_PROFUNDIDAD][PUENTE_DECODE];
 static _Thread_local double puente_clave[PUENTE_PROFUNDIDAD][PUENTE_DECODE];
 static _Thread_local uint8_t puente_paleta[PUENTE_PROFUNDIDAD][PUENTE_PALETA];
+static _Thread_local const PdfObj *puente_pila[PUENTE_PROFUNDIDAD];
 static _Thread_local int puente_profundidad;
+
+// Evaluador de respaldo de funciones tipo 4 para quienes llaman a
+// pdf_imagen_fuente / imagen_dibujar sin pasar por contenido.c.
+static int eval_func4_imagen(void *ctx, const PdfObj *funcion, int nin, const float *in,
+                             int nout, float *out) {
+    (void)ctx;
+    if (!funcion || nin < 0 || nout < 0 || nin > 64 || nout > 64) return 0;
+    size_t n = 0;
+    uint8_t *codigo = pdf_stream(funcion, &n);
+    if (!codigo) return 0;
+    double entrada[64] = {0.0}, salida[64] = {0.0};
+    for (int i = 0; i < nin; i++) entrada[i] = isfinite(in[i]) ? (double)in[i] : 0.0;
+    int ok = jit_interpretar(codigo, n, entrada, nin, salida, nout) == 0;
+    free(codigo);
+    if (!ok) return 0;
+    for (int i = 0; i < nout; i++) out[i] = isfinite(salida[i]) ? (float)salida[i] : 0.0f;
+    return 1;
+}
+
+static pthread_once_t puente_func4_once = PTHREAD_ONCE_INIT;
+
+static void puente_registrar_func4(void) {
+    color_funcion4(eval_func4_imagen, NULL);
+}
+
+typedef struct {
+    ColorEspacio *cs;
+    int lab_paleta;
+} PuenteColorCtx;
+
+static void puente_color_convertir(void *ctx, const float *entrada, int n, uint8_t *rgb) {
+    const PuenteColorCtx *pc = (const PuenteColorCtx *)ctx;
+    if (!pc || !pc->cs || !entrada || !rgb) {
+        if (rgb) rgb[0] = rgb[1] = rgb[2] = 0;
+        return;
+    }
+    if (pc->lab_paleta && pc->cs->tipo == CE_LAB && n >= 3) {
+        const float *r = pc->cs->rango;
+        float e[3] = {
+            entrada[0] * 100.0f,
+            r[0] + entrada[1] * (r[1] - r[0]),
+            r[2] + entrada[2] * (r[3] - r[2]),
+        };
+        color_convertir(pc->cs, e, 3, rgb);
+        return;
+    }
+    if (pc->cs->tabla1 && n >= 1) {
+        color_convertir_uno(pc->cs, entrada, rgb);
+        return;
+    }
+    color_convertir(pc->cs, entrada, n, rgb);
+}
+
+static void puente_color_liberar(void *ctx) {
+    PuenteColorCtx *pc = (PuenteColorCtx *)ctx;
+    if (!pc) return;
+    color_espacio_libre(pc->cs);
+    free(pc);
+}
+
+static const ColorEspacio *espacio_efectivo(const ColorEspacio *cs) {
+    int prof = 0;
+    while (cs && cs->tipo == CE_ICCBASED && cs->base && prof++ < 8) cs = cs->base;
+    return cs;
+}
+
+static int espacio_necesita_color(const ColorEspacio *cs) {
+    int prof = 0;
+    while (cs && prof++ < 8) {
+        switch (cs->tipo) {
+        case CE_GRAY:
+        case CE_RGB:
+        case CE_CMYK:
+            return 0;
+        case CE_ICCBASED:
+            if (!cs->base) return 0;
+            if (cs->base->n != cs->n) return 1;
+            cs = cs->base;
+            break;
+        case CE_INDEXADO:
+            cs = cs->base;
+            break;
+        default:
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int adjuntar_color(FuenteImagen *f, ColorEspacio *esp, int lab_paleta) {
+    PuenteColorCtx *pc = a_malloc(sizeof *pc);
+    if (!pc) return 0;
+    pc->cs = esp;
+    pc->lab_paleta = lab_paleta;
+    f->color_convertir_fn = puente_color_convertir;
+    f->color_liberar_fn = puente_color_liberar;
+    f->color_ctx = pc;
+    return 1;
+}
 
 // Número no negativo y entero (se trunca la parte decimal, como pdf_num).
 static int leer_entero(const PdfObj *o, int64_t *v) {
@@ -55,9 +161,9 @@ static ImEspacio espacio_por_componentes(int n) {
     return IM_ESPACIO_GRAY;
 }
 
-// Traduce un ColorEspacio ya creado a lo que entiende FuenteImagen. FuenteImagen
-// solo distingue gris, RGB y CMYK; los espacios ricos se reducen a su número de
-// componentes (el perfil ICC y las funciones de tinte no se evalúan aquí).
+// Traduce un ColorEspacio ya creado a lo que entiende FuenteImagen. Los
+// espacios ricos mantienen su ColorEspacio en f->color_ctx para evaluarse
+// píxel a píxel en imagen.c.
 static ImEspacio espacio_de_color(const ColorEspacio *cs, int *componentes) {
     int n = cs ? cs->n : 1;
     ImEspacio e = espacio_por_componentes(n);
@@ -106,10 +212,10 @@ static AEstado mirar_indexado(PdfDoc *d, const PdfObj *cs, FuenteImagen *f, int 
     const PdfObj *hi = pdf_array_get(cs, 2);
     const PdfObj *lookup = pdf_array_get(cs, 3);
 
+    pthread_once(&puente_func4_once, puente_registrar_func4);
     ColorEspacio *esp = color_espacio(d, base);
     int nb = 1;
     if (esp) espacio_de_color(esp, &nb);
-    color_espacio_libre(esp);
 
     int64_t hival = 0;
     if (!leer_entero(hi, &hival)) hival = 0;
@@ -118,7 +224,16 @@ static AEstado mirar_indexado(PdfDoc *d, const PdfObj *cs, FuenteImagen *f, int 
     f->indexed = 1;
     f->componentes = 1;
     f->espacio = espacio_por_componentes(nb);
+    f->color_componentes = nb;
     f->n_entradas = (int)hival + 1;
+
+    if (esp && espacio_necesita_color(esp)) {
+        const ColorEspacio *ef = espacio_efectivo(esp);
+        int lab_pal = ef && ef->tipo == CE_LAB;
+        if (!adjuntar_color(f, esp, lab_pal)) color_espacio_libre(esp);
+    } else {
+        color_espacio_libre(esp);
+    }
 
     if (lookup && pdf_tipo(lookup) == PDF_CADENA) {
         // La cadena vive en el documento: no se copia.
@@ -153,6 +268,7 @@ static AEstado mirar_color(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int pr
         const char *familia = pdf_nombre(pdf_array_get(cs, 0));
         if (familia && strcmp(familia, "Indexed") == 0) return mirar_indexado(d, cs, f, prof);
     }
+    pthread_once(&puente_func4_once, puente_registrar_func4);
     ColorEspacio *esp = color_espacio(d, cs);
     if (!esp) {
         // Pattern o un espacio que el módulo de color no dibuja: se queda en
@@ -162,7 +278,23 @@ static AEstado mirar_color(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int pr
         return A_OK;
     }
     f->espacio = espacio_de_color(esp, &f->componentes);
-    color_espacio_libre(esp);
+    if (espacio_necesita_color(esp) && f->componentes >= 1 && f->componentes <= 8) {
+        const ColorEspacio *ef = espacio_efectivo(esp);
+        // ISO 32000-1 §8.9.5.1 Table 90: /Lab sin /Decode usa [0 100 amin amax bmin bmax].
+        if (ef && ef->tipo == CE_LAB && !pdf_dict_get(obj, "Decode")) {
+            puente_decode[prof][0] = 0.0;
+            puente_decode[prof][1] = 100.0;
+            puente_decode[prof][2] = ef->rango[0];
+            puente_decode[prof][3] = ef->rango[1];
+            puente_decode[prof][4] = ef->rango[2];
+            puente_decode[prof][5] = ef->rango[3];
+            f->decodifica = puente_decode[prof];
+            f->n_decodifica = 6;
+        }
+        if (!adjuntar_color(f, esp, 0)) color_espacio_libre(esp);
+    } else {
+        color_espacio_libre(esp);
+    }
     return A_OK;
 }
 
@@ -186,6 +318,14 @@ static void mirar_decode(const PdfObj *obj, FuenteImagen *f, int prof) {
     }
 }
 
+static const PdfObj *parms_de_obj(const PdfObj *dic, int i) {
+    const PdfObj *p = pdf_dict_get(dic, "DecodeParms");
+    if (!p) p = pdf_dict_get(dic, "DP");
+    if (!p) return NULL;
+    if (pdf_tipo(p) == PDF_ARRAY) return pdf_array_get(p, i);
+    return i == 0 ? p : NULL;
+}
+
 static int filtro_ya_decodificado(const char *n) {
     return strcmp(n, "FlateDecode") == 0 || strcmp(n, "Fl") == 0 ||
            strcmp(n, "ASCIIHexDecode") == 0 || strcmp(n, "AHx") == 0 ||
@@ -201,9 +341,33 @@ static ImFiltro filtro_pendiente(const char *n) {
     return IM_FILTRO_OTRO;
 }
 
-// pdf_stream corta en el primer filtro que no entiende: los anteriores ya se
-// decodificaron y los que quedan (él y los siguientes) se declaran aquí para
-// que imagen.c no vuelva a decodificar los primeros.
+// Localiza el primer filtro pendiente; si es /JBIG2Decode devuelve su flujo
+// /JBIG2Globals (en /DecodeParms o /DP, simple o array paralelo a /Filter).
+static const PdfObj *jbig2_globals_de(const PdfObj *obj, int *es_jbig2) {
+    if (es_jbig2) *es_jbig2 = 0;
+    const PdfObj *fs = pdf_dict_get(obj, "Filter");
+    if (!fs) return NULL;
+    int total = pdf_tipo(fs) == PDF_ARRAY ? pdf_array_len(fs) : 1;
+    if (total > 8) total = 8;  // pdf.c decodifica hasta 8 filtros
+    for (int i = 0; i < total; i++) {
+        const PdfObj *e = pdf_tipo(fs) == PDF_ARRAY ? pdf_array_get(fs, i) : fs;
+        const char *n = pdf_nombre(e);
+        if (!n) continue;
+        if (i == 0 && strcmp(n, "Crypt") == 0) continue;
+        if (filtro_ya_decodificado(n)) continue;
+        if (strcmp(n, "JBIG2Decode") != 0) return NULL;
+        if (es_jbig2) *es_jbig2 = 1;
+        const PdfObj *parms = parms_de_obj(obj, i);
+        if (!parms || pdf_tipo(parms) != PDF_DICT) return NULL;
+        const PdfObj *glob = pdf_dict_get(parms, "JBIG2Globals");
+        return (glob && pdf_tipo(glob) == PDF_STREAM) ? glob : NULL;
+    }
+    return NULL;
+}
+
+// pdf_stream corta en el primer filtro que no entiende (o tras 8 filtros): los
+// anteriores ya se decodificaron y los que quedan (él y los siguientes) se
+// declaran aquí para que imagen.c no vuelva a decodificar los primeros.
 static void mirar_filtros(const PdfObj *obj, FuenteImagen *f) {
     const PdfObj *fs = pdf_dict_get(obj, "Filter");
     if (!fs) return;
@@ -213,25 +377,43 @@ static void mirar_filtros(const PdfObj *obj, FuenteImagen *f) {
         const PdfObj *e = pdf_tipo(fs) == PDF_ARRAY ? pdf_array_get(fs, i) : fs;
         const char *n = pdf_nombre(e);
         if (!n) continue;  // pdf_stream salta los elementos que no son nombres
+        if (i >= 8) pendiente = 1;
+        if (!pendiente && i == 0 && strcmp(n, "Crypt") == 0) continue;
         if (!pendiente && filtro_ya_decodificado(n)) continue;
         pendiente = 1;
         if (f->n_filtros < 4) f->filtros[f->n_filtros++] = filtro_pendiente(n);
     }
 }
 
-// /SMask suave: se rellena en la ranura de al lado, como mucho hasta la
-// profundidad máxima (más allá se ignora la máscara).
+static int objeto_en_pila(const PdfObj *obj, int prof) {
+    for (int i = 0; i <= prof && i < PUENTE_PROFUNDIDAD; i++)
+        if (puente_pila[i] == obj) return 1;
+    return 0;
+}
+
+static AEstado imagen_fuente_int(PdfDoc *d, const PdfObj *obj, FuenteImagen *f,
+                                 int permitir_mascaras, int es_mascara_dura);
+
+// /SMask suave: se rellena en la ranura de al lado, sin máscaras anidadas
+// (ISO 32000-1 §8.9.5 Table 89).
 static void mirar_smask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof) {
     const PdfObj *sm = pdf_dict_get(obj, "SMask");
     if (!sm || prof + 1 >= PUENTE_PROFUNDIDAD) return;
+    sm = pdf_resolver(d, sm);
+    if (!sm || objeto_en_pila(sm, prof)) return;
     FuenteImagen *hijo = &puente_smask[prof + 1];
     memset(hijo, 0, sizeof *hijo);
     int antes = puente_profundidad;
     puente_profundidad = prof + 1;
-    AEstado e = pdf_imagen_fuente(d, sm, hijo);
+    AEstado e = imagen_fuente_int(d, sm, hijo, 0, 0);
     puente_profundidad = antes;
-    if (e == A_OK) f->smask = hijo;
-    else memset(hijo, 0, sizeof *hijo);
+    if (e == A_OK) {
+        hijo->smask = NULL;
+        hijo->mascara_dura = NULL;
+        f->smask = hijo;
+    } else {
+        memset(hijo, 0, sizeof *hijo);
+    }
 }
 
 // /Mask de array (clave de color): [min max] por componente del flujo, o del
@@ -256,8 +438,8 @@ static void mirar_clave_color(const PdfObj *mask, FuenteImagen *f, int prof) {
 
 // /Mask, que es una cosa u otra: clave de color (array) o máscara dura (flujo).
 // La máscara dura es siempre un esténcil de 1 bit con /ImageMask implícita
-// (8.9.6.4), aunque el diccionario no lo declare; su /Decode se respeta. Se
-// rellena en la ranura de al lado, como el /SMask.
+// (8.9.6.4), aunque el diccionario no lo declare; su /Decode se respeta. No
+// admite /SMask ni /Mask anidados (una imagen hostil podría anidarlas).
 static void mirar_mask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof) {
     const PdfObj *mask = pdf_dict_get(obj, "Mask");
     if (!mask) return;
@@ -266,11 +448,13 @@ static void mirar_mask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof) 
         return;
     }
     if (pdf_tipo(mask) != PDF_STREAM || prof + 1 >= PUENTE_PROFUNDIDAD) return;
+    mask = pdf_resolver(d, mask);
+    if (!mask || objeto_en_pila(mask, prof)) return;
     FuenteImagen *hijo = &puente_mascara[prof + 1];
     memset(hijo, 0, sizeof *hijo);
     int antes = puente_profundidad;
     puente_profundidad = prof + 1;
-    AEstado e = pdf_imagen_fuente(d, mask, hijo);
+    AEstado e = imagen_fuente_int(d, mask, hijo, 0, 1);
     puente_profundidad = antes;
     if (e != A_OK) {
         memset(hijo, 0, sizeof *hijo);
@@ -286,12 +470,17 @@ static void mirar_mask(PdfDoc *d, const PdfObj *obj, FuenteImagen *f, int prof) 
     hijo->n_entradas = 0;
     hijo->paleta = NULL;
     hijo->n_paleta = 0;
+    hijo->smask = NULL;
+    hijo->mascara_dura = NULL;
+    hijo->clave_color = NULL;
+    hijo->n_clave_color = 0;
     if (hijo->n_decodifica > 2) hijo->n_decodifica = 2;
     if (hijo->relleno.a == 0.f) hijo->relleno = (Color){0.f, 0.f, 0.f, 1.f};
     f->mascara_dura = hijo;
 }
 
-AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
+static AEstado imagen_fuente_int(PdfDoc *d, const PdfObj *obj, FuenteImagen *f,
+                                 int permitir_mascaras, int es_mascara_dura) {
     if (!d || !obj || !f) return A_ERR_FORMATO;
     memset(f, 0, sizeof *f);
     int prof = puente_profundidad;
@@ -306,7 +495,7 @@ AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
     if (v > INT32_MAX) return A_ERR_LIMITE;
     f->alto = v;
 
-    f->mascara = pdf_bool(pdf_dict_get(obj, "ImageMask"), 0) ? 1 : 0;
+    f->mascara = es_mascara_dura || pdf_bool(pdf_dict_get(obj, "ImageMask"), 0) ? 1 : 0;
     if (f->mascara) {
         // Esténcil: 1 bit por muestra, sin espacio de color.
         f->bpc = 1;
@@ -332,11 +521,119 @@ AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
 
     size_t n = 0;
     uint8_t *datos = pdf_stream(obj, &n);
-    if (!datos) return A_ERR_FORMATO;
+    if (!datos) {
+        if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
+        f->color_convertir_fn = NULL;
+        f->color_liberar_fn = NULL;
+        f->color_ctx = NULL;
+        return A_ERR_FORMATO;
+    }
+
+    int es_jbig2 = 0;
+    const PdfObj *jbig2_glob = jbig2_globals_de(obj, &es_jbig2);
+    if (es_jbig2) {
+        size_t ng = 0;
+        uint8_t *glob = NULL;
+        if (jbig2_glob) {
+            glob = pdf_stream(jbig2_glob, &ng);
+            if (!glob) {
+                free(datos);
+                if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
+                f->color_convertir_fn = NULL;
+                f->color_liberar_fn = NULL;
+                f->color_ctx = NULL;
+                return A_ERR_FORMATO;
+            }
+        }
+        uint8_t *dec = NULL;
+        int jw = 0, jh = 0, jstride = 0;
+        AEstado je = jbig2_decodificar(datos, n, glob, ng, &dec, &jw, &jh, &jstride);
+        free(glob);
+        free(datos);
+        if (je != A_OK || !dec || jw <= 0 || jh <= 0 || jstride <= 0) {
+            free(dec);
+            if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
+            f->color_convertir_fn = NULL;
+            f->color_liberar_fn = NULL;
+            f->color_ctx = NULL;
+            return je != A_OK ? je : A_ERR_FORMATO;
+        }
+        size_t total_jb = (size_t)jstride * (size_t)jh;
+        // T.88 usa 1 = negro; PDF /DeviceGray y /ImageMask con /Decode [0 1] esperan 0 = negro.
+        for (size_t k = 0; k < total_jb; k++) dec[k] ^= 0xFFu;
+        datos = dec;
+        n = total_jb;
+        f->bpc = 1;
+        f->ancho = jw;
+        f->alto = jh;
+        if (f->n_filtros > 0) {
+            for (int k = 1; k < f->n_filtros; k++) f->filtros[k - 1] = f->filtros[k];
+            f->n_filtros--;
+        }
+    }
+
+    if (f->n_filtros > 0 && f->filtros[0] == IM_FILTRO_JPX) {
+        uint8_t *dec = NULL;
+        int jw = 0, jh = 0, jcomp = 0;
+        AEstado je = jpx_decodificar(datos, n, &dec, &jw, &jh, &jcomp);
+        free(datos);
+        if (je != A_OK || !dec || jw <= 0 || jh <= 0 ||
+            (jcomp != 1 && jcomp != 3 && jcomp != 4)) {
+            free(dec);
+            if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
+            f->color_convertir_fn = NULL;
+            f->color_liberar_fn = NULL;
+            f->color_ctx = NULL;
+            return je != A_OK ? je : A_ERR_FORMATO;
+        }
+        datos = dec;
+        n = (size_t)jw * (size_t)jh * (size_t)jcomp;
+        f->bpc = 8;
+        f->ancho = jw;
+        f->alto = jh;
+        if (!f->mascara) {
+            int tiene_cs = pdf_dict_get(obj, "ColorSpace") != NULL;
+            if (!tiene_cs) {
+                f->componentes = jcomp;
+                f->espacio = espacio_por_componentes(jcomp);
+            } else if (f->indexed) {
+                if (jcomp != 1) {
+                    f->indexed = 0;
+                    f->paleta = NULL;
+                    f->n_paleta = 0;
+                    f->n_entradas = 0;
+                    if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
+                    f->color_convertir_fn = NULL;
+                    f->color_liberar_fn = NULL;
+                    f->color_ctx = NULL;
+                    f->componentes = jcomp;
+                    f->espacio = espacio_por_componentes(jcomp);
+                }
+            } else if (f->componentes != jcomp) {
+                if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
+                f->color_convertir_fn = NULL;
+                f->color_liberar_fn = NULL;
+                f->color_ctx = NULL;
+                f->componentes = jcomp;
+                f->espacio = espacio_por_componentes(jcomp);
+            }
+        }
+        for (int k = 1; k < f->n_filtros; k++) f->filtros[k - 1] = f->filtros[k];
+        f->n_filtros--;
+    }
+
     f->datos = datos;
     f->n_datos = n;
 
-    mirar_smask(d, obj, f, prof);
-    mirar_mask(d, obj, f, prof);
+    if (permitir_mascaras) {
+        if (prof < PUENTE_PROFUNDIDAD) puente_pila[prof] = obj;
+        mirar_smask(d, obj, f, prof);
+        mirar_mask(d, obj, f, prof);
+        if (prof < PUENTE_PROFUNDIDAD) puente_pila[prof] = NULL;
+    }
     return A_OK;
+}
+
+AEstado pdf_imagen_fuente(PdfDoc *d, const PdfObj *obj, FuenteImagen *f) {
+    return imagen_fuente_int(d, obj, f, 1, 0);
 }

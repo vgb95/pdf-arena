@@ -156,6 +156,7 @@ static void escribe_pdf(Buf *b, size_t *off) {
     static const char mascara[] = "0.5 g 0 0 100 100 re f";
     off[6] = b->n;
     b_printf(b, "6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+                "/Matrix [0.5 0 0 0.5 0 0] "
                 "/Group << /S /Transparency /CS /DeviceGray >> /Resources << >> "
                 "/Length %zu >>\nstream\n%s\nendstream\nendobj\n",
              sizeof mascara - 1, mascara);
@@ -351,10 +352,451 @@ static void prueba_patron_hueco_y_rect_y_guion(void) {
     if (lz) lienzo_libre(lz);
 }
 
+static Lienzo *renderizar_pdf(const Buf *b, int w, int h) {
+    char ruta[4096];
+    if (escribe_temporal(b, ruta, sizeof ruta) != 0) return NULL;
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);
+    if (e != A_OK || !doc) return NULL;
+    PdfPagina *pag = pdf_pagina(doc, 1);
+    Lienzo *lz = pag ? lienzo_nuevo(w, h) : NULL;
+    Dispositivo *disp = lz ? dispositivo_nuevo(lz, NULL) : NULL;
+    if (pag && lz && disp) {
+        dispositivo_documento(disp, doc);
+        dispositivo_matriz(disp, (Matriz){1, 0, 0, -1, 0, (double)h});
+        e = contenido_ejecutar(doc, pag, disp, disp);
+        dispositivo_reiniciar(disp, NULL);
+        COMPROBAR(e == A_OK, "renderizar_pdf: estado %d", (int)e);
+    }
+    if (disp) dispositivo_libre(disp);
+    if (pag) pdf_pagina_libre(pag);
+    pdf_cerrar(doc);
+    return lz;
+}
+
+static void pdf_con_objetos(Buf *b, const char *media, const char *recursos,
+                            const char *cont, const char *extra_objs[], int n_extra) {
+    size_t off[16] = {0};
+    int n_obj = 4 + n_extra;
+    b_texto(b, "%PDF-1.4\n");
+    off[1] = b->n;
+    b_texto(b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b->n;
+    b_texto(b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = b->n;
+    b_printf(b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [%s] "
+                "/Resources << %s >> /Contents 4 0 R >>\nendobj\n",
+             media, recursos);
+    off[4] = b->n;
+    b_printf(b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+             strlen(cont), cont);
+    for (int i = 0; i < n_extra; i++) {
+        off[5 + i] = b->n;
+        b_printf(b, "%d 0 obj\n%s\nendobj\n", 5 + i, extra_objs[i]);
+    }
+    size_t xref = b->n;
+    b_printf(b, "xref\n0 %d\n0000000000 65535 f \n", n_obj + 1);
+    for (int i = 1; i <= n_obj; i++) b_printf(b, "%010zu 00000 n \n", off[i]);
+    b_printf(b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+             n_obj + 1, xref);
+}
+
+static void prueba_recorte_arbitrario(void) {
+    // Recorte par-impar con agujero central + trazo, patrón y sombreado recortados.
+    Buf b = {0};
+    const char *cont =
+        "0 0 1 rg 0 0 100 100 re f "
+        "q 0 0 100 100 re 30 30 40 40 re W* n "
+        "1 0 0 rg 0 0 100 100 re f "
+        "0 1 0 RG 10 w 0 50 m 100 50 l S "
+        "Q";
+    pdf_con_objetos(&b, "0 0 100 100", "", cont, NULL, 0);
+    Lienzo *lz = renderizar_pdf(&b, 100, 100);
+    free(b.p);
+    COMPROBAR(lz != NULL, "recorte hueco: lienzo");
+    if (lz) {
+        const uint8_t *px = lienzo_datos_const(lz);
+        const uint8_t *centro = px + ((size_t)50 * 100 + 50) * 4;
+        const uint8_t *fuera = px + ((size_t)50 * 100 + 15) * 4;
+        const uint8_t *esq = px + ((size_t)10 * 100 + 10) * 4;
+        COMPROBAR(centro[2] > 240 && centro[0] < 10 && centro[1] < 10,
+                  "recorte hueco: centro azul (%d %d %d)", centro[0], centro[1], centro[2]);
+        COMPROBAR(fuera[1] > 240 && fuera[0] < 10,
+                  "recorte hueco: trazo verde fuera (%d %d %d)", fuera[0], fuera[1], fuera[2]);
+        COMPROBAR(esq[0] > 240 && esq[1] < 10 && esq[2] < 10,
+                  "recorte hueco: esquina roja (%d %d %d)", esq[0], esq[1], esq[2]);
+        lienzo_libre(lz);
+    }
+
+    // Recorte triangular con sombreado axial y patron Type 1.
+    Buf b2 = {0};
+    const char *extras[3] = {
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] /Function 6 0 R >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >>",
+        ("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+         "/XStep 10 /YStep 10 /Resources << >> /Length 23 >>\nstream\n0 1 0 rg 0 0 10 10 re f\nendstream"),
+    };
+    const char *cont2 =
+        "0 0 1 rg 0 0 100 100 re f "
+        "q 10 10 m 90 10 l 50 90 l h W n /S sh Q "
+        "q 0 60 m 40 60 l 20 100 l h W n /Pattern cs /P scn 0 60 40 40 re f Q";
+    pdf_con_objetos(&b2, "0 0 100 100",
+                    "/Shading << /S 5 0 R >> /Pattern << /P 7 0 R >>",
+                    cont2, extras, 3);
+    Lienzo *lz2 = renderizar_pdf(&b2, 100, 100);
+    free(b2.p);
+    COMPROBAR(lz2 != NULL, "recorte triangulo: lienzo");
+    if (lz2) {
+        const uint8_t *px = lienzo_datos_const(lz2);
+        const uint8_t *in_sh = px + ((size_t)70 * 100 + 50) * 4;
+        const uint8_t *out_sh = px + ((size_t)20 * 100 + 85) * 4;
+        const uint8_t *in_pat = px + ((size_t)25 * 100 + 20) * 4;
+        const uint8_t *out_pat = px + ((size_t)5 * 100 + 5) * 4;
+        COMPROBAR(in_sh[0] > 240 && in_sh[2] < 10, "recorte sh dentro (%d %d %d)",
+                  in_sh[0], in_sh[1], in_sh[2]);
+        COMPROBAR(out_sh[2] > 240 && out_sh[0] < 10, "recorte sh fuera (%d %d %d)",
+                  out_sh[0], out_sh[1], out_sh[2]);
+        COMPROBAR(in_pat[1] > 240 && in_pat[2] < 10, "recorte pat dentro (%d %d %d)",
+                  in_pat[0], in_pat[1], in_pat[2]);
+        COMPROBAR(out_pat[2] > 240 && out_pat[1] < 10, "recorte pat fuera (%d %d %d)",
+                  out_pat[0], out_pat[1], out_pat[2]);
+        lienzo_libre(lz2);
+    }
+
+    // Recorte sobre imagen inline (RGB 2x2 rojo).
+    Buf b3 = {0};
+    const char *cont3 =
+        "0 0 1 rg 0 0 100 100 re f "
+        "q 50 10 m 90 90 l 10 90 l h W n "
+        "q 100 0 0 100 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID FF0000> EI Q Q";
+    pdf_con_objetos(&b3, "0 0 100 100", "", cont3, NULL, 0);
+    Lienzo *lz3 = renderizar_pdf(&b3, 100, 100);
+    free(b3.p);
+    COMPROBAR(lz3 != NULL, "recorte imagen: lienzo");
+    if (lz3) {
+        const uint8_t *px = lienzo_datos_const(lz3);
+        const uint8_t *in_im = px + ((size_t)30 * 100 + 50) * 4;
+        const uint8_t *out_im = px + ((size_t)80 * 100 + 10) * 4;
+        COMPROBAR(in_im[0] > 240 && in_im[2] < 10, "recorte img dentro (%d %d %d)",
+                  in_im[0], in_im[1], in_im[2]);
+        COMPROBAR(out_im[2] > 240 && out_im[0] < 10, "recorte img fuera (%d %d %d)",
+                  out_im[0], out_im[1], out_im[2]);
+        lienzo_libre(lz3);
+    }
+}
+
+static void prueba_punto_guion_y_dominio_ancho(void) {
+    // Regresión punto_guion (UAF en trazar_guion_micro) bajo ASan.
+    Buf b = {0};
+    const char *cont =
+        "0 G "
+        "[] 0 d 1 J 4 w 20 20 m 20 20 l S "
+        "0 J 2 w [0.0002 0.0002] 0 d 30 20 m 90 20 l S "
+        "[] 0 d 1 J 4 w 80 60 m 80 60 l S "
+        "0 J 2 w [0.0002 0.0002] 0 d 30 60 m 90 60 l S "
+        "[] 0 d 1 J 4 w 20 80 m 20 80 l S";
+    pdf_con_objetos(&b, "0 0 100 100", "", cont, NULL, 0);
+    Lienzo *lz = renderizar_pdf(&b, 100, 100);
+    free(b.p);
+    COMPROBAR(lz != NULL, "punto_guion: lienzo");
+    if (lz) lienzo_libre(lz);
+
+    // Regresión dominio_ancho (stack-buffer-overflow) + e_tramo (Type 2 y Type 3).
+    Buf b2 = {0};
+    const char *dom32 =
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] "
+        "/Function << /FunctionType 2 /Domain ["
+        "0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 "
+        "0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1"
+        "] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    pdf_con_objetos(&b2, "0 0 100 100", "/Shading << /S 5 0 R >>", "/S sh", &dom32, 1);
+    Lienzo *lz2 = renderizar_pdf(&b2, 100, 100);
+    free(b2.p);
+    COMPROBAR(lz2 != NULL, "dominio_ancho: lienzo");
+    if (lz2) {
+        const uint8_t *px = lienzo_datos_const(lz2);
+        const uint8_t *der = px + ((size_t)50 * 100 + 99) * 4;
+        COMPROBAR(der[2] > 240 && der[0] < 10, "dominio_ancho: extremo azul (%d %d %d)",
+                  der[0], der[1], der[2]);
+        lienzo_libre(lz2);
+    }
+
+    // e_tramo: Type 2 con /Domain [0 2.5] -> en x=1 debe valer C1 (azul), no 0.4.
+    Buf b3 = {0};
+    const char *sh_dom =
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] "
+        "/Function << /FunctionType 2 /Domain [0 2.5] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    pdf_con_objetos(&b3, "0 0 100 100", "/Shading << /S 5 0 R >>", "/S sh", &sh_dom, 1);
+    Lienzo *lz3 = renderizar_pdf(&b3, 100, 100);
+    free(b3.p);
+    COMPROBAR(lz3 != NULL, "e_tramo type2: lienzo");
+    if (lz3) {
+        const uint8_t *px = lienzo_datos_const(lz3);
+        const uint8_t *der = px + ((size_t)50 * 100 + 99) * 4;
+        COMPROBAR(der[2] > 245 && der[0] < 10, "e_tramo type2: x=1 -> C1 (%d %d %d)",
+                  der[0], der[1], der[2]);
+        lienzo_libre(lz3);
+    }
+
+    // e_tramo: Type 3 stitching con shading /Domain [2 6].
+    Buf b4 = {0};
+    const char *sh_st =
+        "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Domain [2 6] "
+        "/Extend [true true] /Function << /FunctionType 3 /Domain [0 10] "
+        "/Functions [<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 1 0] /N 1 >> "
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 0 1] /N 1 >>] "
+        "/Bounds [4] /Encode [0 1 0 1] >> >>";
+    pdf_con_objetos(&b4, "0 0 100 100", "/Shading << /S 5 0 R >>", "/S sh", &sh_st, 1);
+    Lienzo *lz4 = renderizar_pdf(&b4, 100, 100);
+    free(b4.p);
+    COMPROBAR(lz4 != NULL, "e_tramo type3: lienzo");
+    if (lz4) {
+        const uint8_t *px = lienzo_datos_const(lz4);
+        const uint8_t *mid = px + ((size_t)50 * 100 + 50) * 4;  // t=0.5 -> u=4 -> verde
+        COMPROBAR(mid[1] > 240 && mid[0] < 15 && mid[2] < 15,
+                  "e_tramo type3: u=4 verde (%d %d %d)", mid[0], mid[1], mid[2]);
+        lienzo_libre(lz4);
+    }
+}
+
+static void prueba_fondo_inglete_smask_knockout(void) {
+    // fondo_patron: /Background visible en PatternType 2, ignorado en `sh`.
+    Buf bf = {0};
+    const char *extras_f[2] = {
+        "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>",
+        ("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 20 0] /Background [0.8 0.5 0.1] "
+         "/Function << /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >> >>"),
+    };
+    const char *cont_f =
+        "0 0 1 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f";
+    pdf_con_objetos(&bf, "0 0 100 100", "/Pattern << /P 5 0 R >>", cont_f, extras_f, 2);
+    Lienzo *lzf = renderizar_pdf(&bf, 100, 100);
+    free(bf.p);
+    COMPROBAR(lzf != NULL, "fondo_patron: lienzo");
+    if (lzf) {
+        const uint8_t *px = lienzo_datos_const(lzf);
+        const uint8_t *banda = px + ((size_t)50 * 100 + 10) * 4;
+        const uint8_t *fuera = px + ((size_t)50 * 100 + 60) * 4;
+        COMPROBAR(banda[1] > 240 && banda[0] < 10, "fondo_patron: banda verde (%d %d %d)",
+                  banda[0], banda[1], banda[2]);
+        COMPROBAR(abs((int)fuera[0] - 204) <= 2 && abs((int)fuera[1] - 128) <= 2 &&
+                      abs((int)fuera[2] - 26) <= 2,
+                  "fondo_patron: /Background naranja (%d %d %d)",
+                  fuera[0], fuera[1], fuera[2]);
+        lienzo_libre(lzf);
+    }
+
+    // inglete_largo: punta de inglete largo M=600 llena el centro; M=150 bisela fuera.
+    Buf bi = {0};
+    const char *cont_i =
+        "0.9 0.9 0.3 rg 0 0 200 200 re f "
+        "160 w 0 j 0 J 600 M 0.6 0.1 0.5 RG -2060 106.6667 m -60 100 l -2060 93.3333 l S "
+        "150 M 0.1 0.5 0.9 RG -2060 106.6667 m -60 100 l -2060 93.3333 l S";
+    pdf_con_objetos(&bi, "0 0 200 200", "", cont_i, NULL, 0);
+    Lienzo *lzi = renderizar_pdf(&bi, 200, 200);
+    free(bi.p);
+    COMPROBAR(lzi != NULL, "inglete_largo: lienzo");
+    if (lzi) {
+        const uint8_t *px = lienzo_datos_const(lzi);
+        const uint8_t *c = px + ((size_t)100 * 200 + 100) * 4;
+        COMPROBAR(abs((int)c[0] - 153) <= 3 && abs((int)c[1] - 26) <= 3 &&
+                      abs((int)c[2] - 128) <= 3,
+                  "inglete_largo: centro morado (%d %d %d)", c[0], c[1], c[2]);
+        lienzo_libre(lzi);
+    }
+
+    // smask_bc: /BC [1] deja la mitad derecha visible y la izquierda oculta (negro).
+    Buf bbc = {0};
+    const char *extras_bc[2] = {
+        "<< /Type /ExtGState /SMask << /S /Luminosity /G 6 0 R /BC [1] >> >>",
+        ("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+         "/Group << /S /Transparency /CS /DeviceGray >> /Resources << >> /Length 19 >>\n"
+         "stream\n0 g 0 0 50 100 re f\nendstream"),
+    };
+    const char *cont_bc = "0 0 1 rg 0 0 100 100 re f /GS gs 1 0 0 rg 0 0 100 100 re f";
+    pdf_con_objetos(&bbc, "0 0 100 100", "/ExtGState << /GS 5 0 R >>",
+                    cont_bc, extras_bc, 2);
+    Lienzo *lzbc = renderizar_pdf(&bbc, 100, 100);
+    free(bbc.p);
+    COMPROBAR(lzbc != NULL, "smask_bc: lienzo");
+    if (lzbc) {
+        const uint8_t *px = lienzo_datos_const(lzbc);
+        const uint8_t *izq = px + ((size_t)50 * 100 + 25) * 4;
+        const uint8_t *der = px + ((size_t)50 * 100 + 75) * 4;
+        COMPROBAR(izq[2] > 240 && izq[0] < 10, "smask_bc: izq azul (%d %d %d)",
+                  izq[0], izq[1], izq[2]);
+        COMPROBAR(der[0] > 240 && der[2] < 10, "smask_bc: der rojo (%d %d %d)",
+                  der[0], der[1], der[2]);
+        lienzo_libre(lzbc);
+    }
+
+    // smask_tr: gris 0.3 invertido por /TR (1 - x) -> mascara ~0.7.
+    Buf btr = {0};
+    const char *extras_tr[3] = {
+        "<< /Type /ExtGState /SMask << /S /Luminosity /G 6 0 R /TR 7 0 R >> >>",
+        ("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+         "/Group << /S /Transparency /CS /DeviceGray >> /Resources << >> /Length 22 >>\n"
+         "stream\n0.3 g 0 0 100 100 re f\nendstream"),
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>",
+    };
+    const char *cont_tr = "0 0 1 rg 0 0 100 100 re f /GS gs 1 0 0 rg 0 0 100 100 re f";
+    pdf_con_objetos(&btr, "0 0 100 100", "/ExtGState << /GS 5 0 R >>",
+                    cont_tr, extras_tr, 3);
+    Lienzo *lztr = renderizar_pdf(&btr, 100, 100);
+    free(btr.p);
+    COMPROBAR(lztr != NULL, "smask_tr: lienzo");
+    if (lztr) {
+        const uint8_t *px = lienzo_datos_const(lztr);
+        const uint8_t *c = px + ((size_t)50 * 100 + 50) * 4;
+        // 0.7 * (255, 0, 0) + 0.3 * (0, 0, 255) = (178, 0, 77)
+        COMPROBAR(abs((int)c[0] - 178) <= 4 && abs((int)c[2] - 77) <= 4,
+                  "smask_tr: mezcla 0.7 (%d %d %d)", c[0], c[1], c[2]);
+        lienzo_libre(lztr);
+    }
+
+    // grupo_knockout aislado (/I true /K true) y gancho dispositivo_siguiente_grupo_knockout.
+    Buf bko = {0};
+    const char *extras_ko[1] = {
+        ("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+         "/Group << /S /Transparency /I true /K true >> "
+         "/Resources << /ExtGState << /A << /ca 0.5 >> >> >> /Length 57 >>\n"
+         "stream\n/A gs 1 1 0 rg 0 0 100 100 re f 0 1 0 rg 0 0 100 100 re f\nendstream"),
+    };
+    const char *cont_ko = "0 0 1 rg 0 0 100 100 re f q /Fm Do Q";
+    pdf_con_objetos(&bko, "0 0 100 100", "/XObject << /Fm 5 0 R >>",
+                    cont_ko, extras_ko, 1);
+    Lienzo *lzko = renderizar_pdf(&bko, 100, 100);
+    free(bko.p);
+    COMPROBAR(lzko != NULL, "grupo_knockout: lienzo");
+    if (lzko) {
+        const uint8_t *px = lienzo_datos_const(lzko);
+        const uint8_t *c = px + ((size_t)50 * 100 + 50) * 4;
+        // 0.5 * (0, 255, 0) + 0.5 * (0, 0, 255) = (0, 128, 128)
+        COMPROBAR(c[0] <= 2 && abs((int)c[1] - 128) <= 3 && abs((int)c[2] - 128) <= 3,
+                  "grupo_knockout: 0.5 verde + 0.5 azul (%d %d %d)", c[0], c[1], c[2]);
+        lienzo_libre(lzko);
+    }
+
+    // Gancho directo dispositivo_siguiente_grupo_knockout (para Wave 1 contenido.c).
+    Lienzo *lzh = lienzo_nuevo(10, 10);
+    Dispositivo *dh = lzh ? dispositivo_nuevo(lzh, NULL) : NULL;
+    if (lzh && dh) {
+        Segmento rs[5] = {
+            {SEG_MOVER, {0, 0}, {0, 0}, {0, 0}},
+            {SEG_LINEA, {10, 0}, {10, 0}, {10, 0}},
+            {SEG_LINEA, {10, 10}, {10, 10}, {10, 10}},
+            {SEG_LINEA, {0, 10}, {0, 10}, {0, 10}},
+            {SEG_CERRAR, {0, 0}, {0, 0}, {0, 0}},
+        };
+        RutaContenido rr = {rs, 5, 5, {0, 0, 10, 10}};
+        dh->rellenar(dh, &rr, REGLA_NO_CERO, (Color){0, 0, 1, 1}, 1.0, NULL);
+        dispositivo_siguiente_grupo_knockout((DispositivoAnacleto *)dh, 1);
+        Grupo gr = {0};
+        gr.aislado = 1;
+        gr.fusion = "Normal";
+        gr.alfa = 1.0;
+        gr.caja = (Rect){0, 0, 10, 10};
+        dh->grupo_inicio(dh, &gr);
+        dh->rellenar(dh, &rr, REGLA_NO_CERO, (Color){1, 1, 0, 1}, 0.5, NULL);
+        dh->rellenar(dh, &rr, REGLA_NO_CERO, (Color){0, 1, 0, 1}, 0.5, NULL);
+        dh->grupo_fin(dh);
+        const uint8_t *px = lienzo_datos_const(lzh) + ((size_t)5 * 10 + 5) * 4;
+        COMPROBAR(px[0] <= 2 && abs((int)px[1] - 128) <= 3 && abs((int)px[2] - 128) <= 3,
+                  "hook knockout: (%d %d %d)", px[0], px[1], px[2]);
+    }
+    if (dh) dispositivo_libre(dh);
+    if (lzh) lienzo_libre(lzh);
+}
+
+static void prueba_wt25b_regresiones(void) {
+    // 1. Tr 1 usa color_trazo y grosor_trazo (no color de relleno).
+    {
+        Buf b = {0};
+        const char *cont =
+            "1 0 0 rg 0 1 0 RG 2 w 1 j "
+            "BT /F1 40 Tf 1 Tr 10 30 Td (A) Tj ET";
+        const char *extras[] = {"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"};
+        pdf_con_objetos(&b, "0 0 80 80", "/Font << /F1 5 0 R >>", cont, extras, 1);
+        Lienzo *lz = renderizar_pdf(&b, 80, 80);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt25b tr1: lienzo");
+        if (lz) {
+            const uint8_t *px = lienzo_datos_const(lz);
+            int verdes = 0, rojos = 0;
+            for (int i = 0; i < 80 * 80; i++) {
+                if (px[i * 4 + 1] > 180 && px[i * 4 + 0] < 80) verdes++;
+                if (px[i * 4 + 0] > 180 && px[i * 4 + 1] < 80) rojos++;
+            }
+            COMPROBAR(verdes > 20 && rojos == 0, "wt25b tr1: v=%d r=%d", verdes, rojos);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 2. Form con /Group /I true que hereda color: no reutiliza textura de otro color.
+    {
+        Buf b = {0};
+        const char *f_body = "0 0 30 30 re f";
+        char f_obj[256];
+        snprintf(f_obj, sizeof f_obj,
+                 "<< /Type /XObject /Subtype /Form /BBox [0 0 30 30] "
+                 "/Group << /S /Transparency /CS /DeviceRGB /I true >> "
+                 "/Length %zu >>\nstream\n%s\nendstream",
+                 strlen(f_body), f_body);
+        const char *extras[] = {f_obj};
+        const char *cont =
+            "q 1 0 0 rg 1 0 0 1 5 5 cm /Fm Do Q "
+            "q 0 0 1 rg 1 0 0 1 45 5 cm /Fm Do Q";
+        pdf_con_objetos(&b, "0 0 80 40", "/XObject << /Fm 5 0 R >>", cont, extras, 1);
+        Lienzo *lz = renderizar_pdf(&b, 80, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt25b heredado: lienzo");
+        if (lz) {
+            const uint8_t *px = lienzo_datos_const(lz);
+            const uint8_t *p1 = px + ((size_t)20 * 80 + 20) * 4;
+            const uint8_t *p2 = px + ((size_t)20 * 80 + 60) * 4;
+            COMPROBAR(p1[0] > 240 && p1[2] < 10, "wt25b heredado rojo: %d %d %d", p1[0], p1[1], p1[2]);
+            COMPROBAR(p2[2] > 240 && p2[0] < 10, "wt25b heredado azul: %d %d %d", p2[0], p2[1], p2[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 3. Rectángulo rotado dentro de Form /I true sin_rotar no infla a su BBox.
+    {
+        Buf b = {0};
+        const char *f_body = "-20 -20 40 40 re f";
+        char f_obj[256];
+        snprintf(f_obj, sizeof f_obj,
+                 "<< /Type /XObject /Subtype /Form /BBox [-30 -30 30 30] "
+                 "/Group << /S /Transparency /CS /DeviceRGB /I true >> "
+                 "/Length %zu >>\nstream\n%s\nendstream",
+                 strlen(f_body), f_body);
+        const char *extras[] = {f_obj};
+        const char *cont = "q 1 0 0 rg 0.7071 0.7071 -0.7071 0.7071 50 50 cm /Fm Do Q";
+        pdf_con_objetos(&b, "0 0 100 100", "/XObject << /Fm 5 0 R >>", cont, extras, 1);
+        Lienzo *lz = renderizar_pdf(&b, 100, 100);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt25b sin_rotar: lienzo");
+        if (lz) {
+            const uint8_t *px = lienzo_datos_const(lz);
+            int rojos = 0;
+            for (int i = 0; i < 100 * 100; i++)
+                if (px[i * 4 + 0] > 200 && px[i * 4 + 3] > 200) rojos++;
+            // Área real = 40*40 = 1600 px (no la BBox rotada ~3200 px).
+            COMPROBAR(rojos >= 1500 && rojos <= 1700, "wt25b sin_rotar area=%d", rojos);
+            lienzo_libre(lz);
+        }
+    }
+}
+
 int main(void) {
     prueba_conversion();
     prueba_mascara_de_grupo();
     prueba_patron_hueco_y_rect_y_guion();
+    prueba_recorte_arbitrario();
+    prueba_punto_guion_y_dominio_ancho();
+    prueba_fondo_inglete_smask_knockout();
+    prueba_wt25b_regresiones();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

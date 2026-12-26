@@ -837,6 +837,136 @@ void trans_mezcla(LienzoTrans *destino, const LienzoTrans *fuente, int x, int y,
     }
 }
 
+void trans_knockout_mezcla(LienzoTrans *destino, const LienzoTrans *fondo_inicial,
+                           const LienzoTrans *elemento, const MascaraSuave *forma,
+                           int x, int y, ModoFusion modo, float opacidad,
+                           const MascaraSuave *mascara) {
+    if (!lienzo_valido(destino) || !lienzo_valido(elemento)) return;
+    if (fondo_inicial && !lienzo_valido(fondo_inicial)) return;
+    if ((unsigned)modo >= (unsigned)TRANS_MODO_N) modo = TRANS_NORMAL;
+    if (!(opacidad >= 0.f)) opacidad = 0.f;
+    if (opacidad > 1.f) opacidad = 1.f;
+
+    int x0 = x < 0 ? 0 : x;
+    int y0 = y < 0 ? 0 : y;
+    long long x1ll = (long long)x + elemento->ancho;
+    long long y1ll = (long long)y + elemento->alto;
+    int x1 = x1ll > destino->ancho ? destino->ancho : (int)x1ll;
+    int y1 = y1ll > destino->alto ? destino->alto : (int)y1ll;
+    if (fondo_inicial) {
+        if (x1 > fondo_inicial->ancho) x1 = fondo_inicial->ancho;
+        if (y1 > fondo_inicial->alto) y1 = fondo_inicial->alto;
+    }
+    if (x0 >= x1 || y0 >= y1) return;
+
+    if (modo != TRANS_NORMAL) prepara_tablas();
+    int separable = modo < TRANS_TONO;
+    const uint8_t *tabla = (modo != TRANS_NORMAL && separable) ? lut_fusion[modo] : NULL;
+    float q = opacidad;
+    float iq = 1.f - q;
+    int ancho_fila = x1 - x0;
+
+    for (int fy = y0; fy < y1; fy++) {
+        uint8_t *df = destino->datos + (ptrdiff_t)fy * destino->zancada +
+                      (ptrdiff_t)x0 * 4;
+        const uint8_t *b0f = fondo_inicial
+                                 ? fondo_inicial->datos +
+                                       (ptrdiff_t)fy * fondo_inicial->zancada +
+                                       (ptrdiff_t)x0 * 4
+                                 : NULL;
+        const uint8_t *sf = elemento->datos + ((ptrdiff_t)fy - y) * elemento->zancada +
+                            ((ptrdiff_t)x0 - x) * 4;
+        int i0, i1;
+        const uint8_t *mf;
+        tramo_mascara(mascara, (ptrdiff_t)x0 - x, (ptrdiff_t)fy - y, ancho_fila,
+                      &i0, &i1, &mf);
+        if (i0 >= i1) continue;
+        const uint8_t *ff = NULL;
+        if (forma && forma->datos) {
+            ptrdiff_t my = (ptrdiff_t)fy - y;
+            if (my < 0 || my >= forma->alto) continue;
+            ptrdiff_t mx = (ptrdiff_t)x0 - x + i0;
+            if (mx < 0 || mx + (i1 - i0) > forma->ancho) continue;
+            ff = forma->datos + my * forma->zancada + mx;
+        }
+        uint8_t *d = df + (size_t)i0 * 4;
+        const uint8_t *b0 = b0f ? b0f + (size_t)i0 * 4 : NULL;
+        const uint8_t *s = sf + (size_t)i0 * 4;
+        for (int i = 0; i < i1 - i0; i++, d += 4, s += 4) {
+            unsigned fb = ff ? ff[i] : s[3];
+            if (mf) fb = div255(fb * mf[i]);
+            if (fb == 0u) {
+                if (b0) b0 += 4;
+                continue;
+            }
+            unsigned sa = s[3];
+            float cs[3] = {0.f, 0.f, 0.f};
+            if (sa > 0u) {
+                float inv_sa = 1.f / (float)sa;
+                cs[0] = (float)s[0] * inv_sa;
+                cs[1] = (float)s[1] * inv_sa;
+                cs[2] = (float)s[2] * inv_sa;
+                for (int c = 0; c < 3; c++) {
+                    if (cs[c] > 1.f) cs[c] = 1.f;
+                }
+            }
+            float tpx[4];
+            if (!b0 || b0[3] == 0u) {
+                tpx[0] = cs[0] * q * 255.f;
+                tpx[1] = cs[1] * q * 255.f;
+                tpx[2] = cs[2] * q * 255.f;
+                tpx[3] = q * 255.f;
+            } else {
+                float a0 = (float)b0[3] * (1.f / 255.f);
+                float p0[3] = {(float)b0[0] * (1.f / 255.f),
+                               (float)b0[1] * (1.f / 255.f),
+                               (float)b0[2] * (1.f / 255.f)};
+                float bcol[3];
+                if (modo == TRANS_NORMAL) {
+                    bcol[0] = cs[0];
+                    bcol[1] = cs[1];
+                    bcol[2] = cs[2];
+                } else if (separable) {
+                    for (int c = 0; c < 3; c++) {
+                        unsigned cb = desmultiplica(b0[c], b0[3]);
+                        unsigned csu = (unsigned)(cs[c] * 255.f + 0.5f);
+                        bcol[c] = (float)tabla[cb * 256 + csu] * (1.f / 255.f);
+                    }
+                } else {
+                    float cb[3];
+                    for (int c = 0; c < 3; c++) {
+                        cb[c] = (float)desmultiplica(b0[c], b0[3]) * (1.f / 255.f);
+                    }
+                    fusion_color(modo, cb, cs, bcol);
+                    for (int c = 0; c < 3; c++) {
+                        if (bcol[c] < 0.f) bcol[c] = 0.f;
+                        else if (bcol[c] > 1.f) bcol[c] = 1.f;
+                    }
+                }
+                for (int c = 0; c < 3; c++) {
+                    float v = q * (1.f - a0) * cs[c] + p0[c] * iq + q * a0 * bcol[c];
+                    tpx[c] = v * 255.f;
+                }
+                tpx[3] = (q + a0 * iq) * 255.f;
+            }
+            if (fb == 255u) {
+                for (int c = 0; c < 4; c++) {
+                    float v = tpx[c] + 0.5f;
+                    d[c] = v < 0.f ? 0 : (v > 255.f ? 255 : (uint8_t)v);
+                }
+            } else {
+                float f = (float)fb * (1.f / 255.f);
+                float inv_f = 1.f - f;
+                for (int c = 0; c < 4; c++) {
+                    float v = inv_f * (float)d[c] + f * tpx[c] + 0.5f;
+                    d[c] = v < 0.f ? 0 : (v > 255.f ? 255 : (uint8_t)v);
+                }
+            }
+            if (b0) b0 += 4;
+        }
+    }
+}
+
 // ------------------------------------------------------------------ composición float
 
 // Multiplica una fila premultiplicada por k (0..1) y por la máscara, si hay.

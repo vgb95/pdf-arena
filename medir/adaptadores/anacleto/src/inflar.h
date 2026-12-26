@@ -23,6 +23,14 @@ int inflar_paralelo_rgb8_reducir(const uint8_t *src, size_t n, int crudo, int hi
                                  int64_t src_w, int64_t src_h,
                                  int dst_w, int dst_h, uint8_t *out_rgb);
 
+// Igual que inflar_paralelo_rgb8_reducir, añadiendo el predictor del PDF:
+// 0/1 (ninguno), 2 (TIFF horizontal, 3 canales 8 bits) o 10..15 (PNG fila a fila).
+// Descomprime por oleadas en paralelo y desfiltra secuencialmente con solo dos
+// búferes de fila (sin reservar nunca la imagen completa). Devuelve 0 o -1.
+int inflar_paralelo_rgb8_pred_reducir(const uint8_t *src, size_t n, int crudo, int hilos,
+                                      int64_t src_w, int64_t src_h, int predictor,
+                                      int dst_w, int dst_h, uint8_t *out_rgb);
+
 #ifdef ANACLETO_PRUEBAS
 // Solo para las pruebas: copia una repetición LZ77 con el camino rápido del
 // inflador. 'd' ya tiene 'dist' bytes válidos delante; 'pos' es la posición de

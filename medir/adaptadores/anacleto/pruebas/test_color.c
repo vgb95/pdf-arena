@@ -103,7 +103,7 @@ static void prueba_calgray(void) {
     ColorEspacio *cs = color_calgray(d65, negro, 1.0f);
     comprueba(color_componentes(cs) == 1, "CalGray tiene 1 componente");
     espera_rgb("CalGray 0", cs, cero, 1, 0, 0, 0, 1);
-    espera_rgb("CalGray 0.5", cs, medio, 1, 128, 128, 128, 1);
+    espera_rgb("CalGray 0.5", cs, medio, 1, 188, 188, 188, 1);
     espera_rgb("CalGray 1", cs, uno, 1, 255, 255, 255, 1);
     color_espacio_libre(cs);
 }
@@ -112,12 +112,12 @@ static void prueba_calrgb(void) {
     const float d65[3] = {0.9505f, 1.0f, 1.089f};
     const float negro[3] = {0.0f, 0.0f, 0.0f};
     const float gamma[3] = {1.0f, 1.0f, 1.0f};
-    const float matriz[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    const float matriz[9] = {0.9505f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.089f};
     const float medio[3] = {0.5f, 0.5f, 0.5f};
     const float blanco[3] = {1.0f, 1.0f, 1.0f};
     ColorEspacio *cs = color_calrgb(d65, negro, gamma, matriz);
     comprueba(color_componentes(cs) == 3, "CalRGB tiene 3 componentes");
-    espera_rgb("CalRGB 0.5", cs, medio, 3, 128, 128, 128, 1);
+    espera_rgb("CalRGB 0.5", cs, medio, 3, 188, 188, 188, 1);
     espera_rgb("CalRGB blanco", cs, blanco, 3, 255, 255, 255, 1);
     color_espacio_libre(cs);
 }
@@ -224,14 +224,20 @@ static int byte_directo(double x) {
     return (int)(x * 255.0 + 0.5);
 }
 
+static double lineal_a_srgb_d(double c) {
+    if (!(c > 0.0)) return 0.0;
+    if (c <= 0.0031308) return 12.92 * c;
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
 static void xyz_a_rgb_directo(const double xyz[3], int rgb[3]) {
     double r[3];
     r[0] = 3.2406 * xyz[0] - 1.5372 * xyz[1] - 0.4986 * xyz[2];
     r[1] = -0.9689 * xyz[0] + 1.8758 * xyz[1] + 0.0415 * xyz[2];
     r[2] = 0.0557 * xyz[0] - 0.2040 * xyz[1] + 1.0570 * xyz[2];
-    rgb[0] = byte_directo(r[0]);
-    rgb[1] = byte_directo(r[1]);
-    rgb[2] = byte_directo(r[2]);
+    rgb[0] = byte_directo(lineal_a_srgb_d(r[0]));
+    rgb[1] = byte_directo(lineal_a_srgb_d(r[1]));
+    rgb[2] = byte_directo(lineal_a_srgb_d(r[2]));
 }
 
 static void calgray_directo(const float blanco[3], const float negro[3], float gamma, float x,
@@ -252,6 +258,7 @@ static void calrgb_directo(const float blanco[3], const float negro[3], const fl
     double comp[3];
     double xyz[3];
     int i;
+    (void)blanco;
     for (i = 0; i < 3; i++) {
         double v = entrada[i];
         double n = negro[i];
@@ -261,10 +268,9 @@ static void calrgb_directo(const float blanco[3], const float negro[3], const fl
         else if (n < 1.0) v = (v - n) / (1.0 - n);
         comp[i] = pow(v, gamma[i]);
     }
-    for (i = 0; i < 3; i++)
-        xyz[i] = matriz[3 * i] * comp[0] + matriz[3 * i + 1] * comp[1] +
-                 matriz[3 * i + 2] * comp[2];
-    for (i = 0; i < 3; i++) xyz[i] *= blanco[i];
+    xyz[0] = matriz[0] * comp[0] + matriz[3] * comp[1] + matriz[6] * comp[2];
+    xyz[1] = matriz[1] * comp[0] + matriz[4] * comp[1] + matriz[7] * comp[2];
+    xyz[2] = matriz[2] * comp[0] + matriz[5] * comp[1] + matriz[8] * comp[2];
     xyz_a_rgb_directo(xyz, rgb);
 }
 
@@ -305,9 +311,9 @@ static void prueba_tabla_calrgb(void) {
     const float d65[3] = {0.9505f, 1.0f, 1.089f};
     const float negro[3] = {0.05f, 0.1f, 0.2f};
     const float gamma[3] = {1.8f, 2.2f, 2.6f};
-    const float matriz[9] = {0.4124f, 0.3576f, 0.1805f,
-                            0.2126f, 0.7152f, 0.0722f,
-                            0.0193f, 0.1192f, 0.9505f};
+    const float matriz[9] = {0.4124f, 0.2126f, 0.0193f,
+                            0.3576f, 0.7152f, 0.1192f,
+                            0.1805f, 0.0722f, 0.9505f};
     ColorEspacio *cs = color_calrgb(d65, negro, gamma, matriz);
     int r, g, b;
     comprueba(cs != NULL, "CalRGB con tabla se crea");
@@ -341,7 +347,7 @@ static void prueba_adaptacion(void) {
     const float d50[3] = {0.9642f, 1.0f, 0.8249f};
     const float negro[3] = {0.0f, 0.0f, 0.0f};
     const float gamma[3] = {1.0f, 1.0f, 1.0f};
-    const float matriz[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    const float matriz[9] = {0.9642f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.8249f};
     const float blanco[3] = {1.0f, 1.0f, 1.0f};
     const float uno[1] = {1.0f};
     ColorEspacio *cs = color_calrgb(d50, negro, gamma, matriz);

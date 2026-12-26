@@ -615,6 +615,122 @@ static void prueba_periodos(void) {
     free(sal);
 }
 
+static uint8_t paeth_ref(int a, int b, int c) {
+    int p = a + b - c;
+    int pa = p > a ? p - a : a - p;
+    int pb = p > b ? p - b : b - p;
+    int pc = p > c ? p - c : c - p;
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    if (pb <= pc) return (uint8_t)b;
+    return (uint8_t)c;
+}
+
+static void reducir_ref(const uint8_t *img, int w, int h, int dw, int dh, uint8_t *out) {
+    for (int dy = 0; dy < dh; dy++) {
+        for (int dx = 0; dx < dw; dx++) {
+            uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int y = 0; y < h; y++) {
+                if ((int)((uint64_t)y * (uint64_t)dh / (uint64_t)h) != dy) continue;
+                for (int x = 0; x < w; x++) {
+                    if ((int)((uint64_t)x * (uint64_t)dw / (uint64_t)w) != dx) continue;
+                    const uint8_t *p = img + ((size_t)y * (size_t)w + (size_t)x) * 3u;
+                    sr += p[0];
+                    sg += p[1];
+                    sb += p[2];
+                    cnt++;
+                }
+            }
+            uint8_t *q = out + ((size_t)dy * (size_t)dw + (size_t)dx) * 3u;
+            q[0] = (uint8_t)((sr + cnt / 2) / cnt);
+            q[1] = (uint8_t)((sg + cnt / 2) / cnt);
+            q[2] = (uint8_t)((sb + cnt / 2) / cnt);
+        }
+    }
+}
+
+static void prueba_rgb8_pred(void) {
+    const int w = 137, h = 89, dw = 17, dh = 11;
+    size_t row_b = (size_t)w * 3u;
+    size_t img_b = row_b * (size_t)h;
+    uint8_t *img = malloc(img_b);
+    uint8_t *ref = malloc((size_t)dw * (size_t)dh * 3u);
+    uint8_t *got = malloc((size_t)dw * (size_t)dh * 3u);
+    uint8_t *raw = malloc((row_b + 1u) * (size_t)h);
+    uint8_t *comp = malloc((row_b + 1u) * (size_t)h + 1024u);
+    uint8_t *prev = calloc(row_b, 1);
+    if (!img || !ref || !got || !raw || !comp || !prev) {
+        COMPROBAR(0, "sin memoria (rgb8_pred)");
+        goto fin;
+    }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *p = img + ((size_t)y * (size_t)w + (size_t)x) * 3u;
+            p[0] = (uint8_t)((x * 17 + y * 31) & 0xFF);
+            p[1] = (uint8_t)((x * 5 + y * 73 + 19) & 0xFF);
+            p[2] = (uint8_t)((x * 41 ^ y * 13) & 0xFF);
+        }
+    reducir_ref(img, w, h, dw, dh, ref);
+
+    // Predictor 1 (sin predictor), 2 (TIFF), 12 (PNG Up) y 15 (filtros 0..4 mezclados).
+    int preds[4] = {1, 2, 12, 15};
+    for (int pi = 0; pi < 4; pi++) {
+        int pred = preds[pi];
+        size_t rn = 0;
+        memset(prev, 0, row_b);
+        for (int y = 0; y < h; y++) {
+            const uint8_t *src = img + (size_t)y * row_b;
+            if (pred == 1) {
+                memcpy(raw + rn, src, row_b);
+                rn += row_b;
+            } else if (pred == 2) {
+                for (size_t i = 0; i < row_b; i++)
+                    raw[rn + i] = (uint8_t)(src[i] - (i >= 3 ? src[i - 3] : 0));
+                rn += row_b;
+            } else {
+                int f = (pred == 12) ? 2 : (y % 5);
+                raw[rn++] = (uint8_t)f;
+                for (size_t i = 0; i < row_b; i++) {
+                    uint8_t a = i >= 3 ? src[i - 3] : 0;
+                    uint8_t b = prev[i];
+                    uint8_t c = i >= 3 ? prev[i - 3] : 0;
+                    uint8_t pr = 0;
+                    if (f == 1) pr = a;
+                    else if (f == 2) pr = b;
+                    else if (f == 3) pr = (uint8_t)(((unsigned)a + b) >> 1);
+                    else if (f == 4) pr = paeth_ref(a, b, c);
+                    raw[rn + i] = (uint8_t)(src[i] - pr);
+                }
+                rn += row_b;
+                memcpy(prev, src, row_b);
+            }
+        }
+        size_t nc = comprimir_almacenado(raw, rn, comp, (row_b + 1u) * (size_t)h + 1024u);
+        COMPROBAR(nc > 0, "rgb8_pred %d compress", pred);
+        memset(got, 0xAA, (size_t)dw * (size_t)dh * 3u);
+        COMPROBAR(inflar_paralelo_rgb8_pred_reducir(comp, nc, 1, 4, w, h, pred, dw, dh, got) == 0 &&
+                      memcmp(got, ref, (size_t)dw * (size_t)dh * 3u) == 0,
+                  "rgb8_pred %d mismatch", pred);
+    }
+
+    // Filtro PNG inválido (5) debe fallar limpiamente.
+    memset(raw, 0, (row_b + 1u) * (size_t)h);
+    raw[0] = 5;
+    {
+        size_t nc = comprimir_almacenado(raw, (row_b + 1u) * (size_t)h, comp,
+                                         (row_b + 1u) * (size_t)h + 1024u);
+        COMPROBAR(inflar_paralelo_rgb8_pred_reducir(comp, nc, 1, 2, w, h, 15, dw, dh, got) == -1,
+                  "rgb8_pred invalid filter accepted");
+    }
+
+fin:
+    free(prev);
+    free(comp);
+    free(raw);
+    free(got);
+    free(ref);
+    free(img);
+}
+
 int main(void) {
     prueba_vectores();
     prueba_errores();
@@ -623,6 +739,7 @@ int main(void) {
     prueba_almacenado_grande();
     prueba_almacenado_entre_bloques();
     prueba_periodos();
+    prueba_rgb8_pred();
     if (fallos) {
         printf("%d fallos\n", fallos);
         return 1;

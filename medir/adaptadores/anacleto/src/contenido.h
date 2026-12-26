@@ -77,6 +77,14 @@ typedef struct {
     size_t n;
     Color color;
     int modo_render;          // Tr
+    Color color_trazo;        // si a > 0, color de trazo; si no, usa color
+    double grosor_trazo;      // si > 0, grosor en espacio de usuario
+    int extremo_trazo;        // line cap (0..2)
+    int union_trazo;          // line join (0..2)
+    double inglete_trazo;     // miter limit (si > 0)
+    double interletra;        // Tc
+    double interpalabra;      // Tw
+    double escala_h;          // Tz/100 (si != 0)
 } Texto;
 
 typedef struct {
@@ -87,7 +95,24 @@ typedef struct {
     int bpc;
     int componentes;
     const char *filtro;       // filtro inline ("Fl", "AHx"...) o NULL
+    const char *filtros[4];   // cadena de filtros inline (si n_filtros > 0)
+    int n_filtros;
     int con_mascara;          // /IM true
+    int hay_decode;
+    double decode[8];
+    int n_decode;
+    int hay_dp;
+    int ccitt_k;
+    int ccitt_cols;
+    int ccitt_rows;
+    int ccitt_align;
+    int ccitt_black1;
+    int ccitt_eol;
+    int ccitt_eob;
+    int predictor;
+    int dp_colors;
+    int dp_bpc;
+    int dp_cols;
     Matriz matriz;            // cuadrado unidad -> página
     Color color;              // color de relleno para /ImageMask
     double opacidad;          // opacidad de relleno (/ca) para /ImageMask
@@ -125,7 +150,17 @@ typedef struct {
     Rect bbox_local;          // /BBox del Form en su espacio local
     int hay_bbox_local;
     Matriz ctm_local;         // espacio local del Form -> espacio de página
+    Matriz smask_ctm;         // CTM vigente al fijar /SMask (independiente de ctm_local)
+    int hay_smask_ctm;
     int recortado;            // 1 si el /BBox quedó recortado significativamente por el clip padre
+    int hay_estado_heredado;  // 1 si los campos siguientes vienen del Estado del intérprete
+    Color relleno_heredado;
+    Color trazo_heredado;
+    double grosor_heredado;
+    int extremo_heredado;
+    int union_heredado;
+    double inglete_heredado;
+    double opacidad_t_heredada;
 } Grupo;
 
 // Destino de las operaciones. Todos los callbacks son opcionales (NULL).
@@ -154,6 +189,21 @@ typedef struct Dispositivo {
     // Opcional: escala máxima del dispositivo (píxeles / unidad de página),
     // para que el salto rápido de texto subpíxel conozca el tamaño real en px.
     double (*escala_dispositivo)(void *ctx);
+    // Opcional: activa (k != 0) o desactiva (k == 0) el modo knockout para el
+    // grupo de relleno+trazo (B/B*/b/b*) con transparencia (ISO 32000-1 §11.7.4.4).
+    void (*grupo_knockout)(void *ctx, int k);
+    // Opcional: trazo con CTM anisotrópica o inclinada (ISO 32000-1 §8.4.3.2);
+    // recibe grosor y guiones en espacio de usuario junto con la CTM vigente.
+    void (*trazar_ctm)(void *ctx, const RutaContenido *ruta, Color color,
+                       double opacidad, double grosor_u, int extremo, int union_,
+                       double inglete, const double *guion_u, int n_guion,
+                       double fase_u, Matriz ctm, const Clip *clip);
+    // Opcional: trazo con patrón de sombreado (/Pattern CS /P scn|SCN).
+    void (*trazar_patron)(void *ctx, const RutaContenido *ruta,
+                          const PatronRelleno *patron, double opacidad,
+                          double grosor_u, int extremo, int union_,
+                          double inglete, const double *guion_u, int n_guion,
+                          double fase_u, Matriz ctm, const Clip *clip);
 } Dispositivo;
 
 // ------------------------------------------------------------------ límites

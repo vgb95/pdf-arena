@@ -261,11 +261,22 @@ static void zlib_almacenado(Buf *b, const uint8_t *p, size_t n) {
 
 static void liberar_fuente(FuenteImagen *f) {
     free((void *)f->datos);
-    if (f->smask) free((void *)f->smask->datos);
-    if (f->mascara_dura) free((void *)f->mascara_dura->datos);
+    if (f->smask) {
+        free((void *)f->smask->datos);
+        if (f->smask->color_liberar_fn) f->smask->color_liberar_fn(f->smask->color_ctx);
+    }
+    if (f->mascara_dura) {
+        free((void *)f->mascara_dura->datos);
+        if (f->mascara_dura->color_liberar_fn)
+            f->mascara_dura->color_liberar_fn(f->mascara_dura->color_ctx);
+    }
+    if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
     f->datos = NULL;
     f->smask = NULL;
     f->mascara_dura = NULL;
+    f->color_convertir_fn = NULL;
+    f->color_liberar_fn = NULL;
+    f->color_ctx = NULL;
 }
 
 // ------------------------------------------------------------------ pruebas
@@ -603,6 +614,107 @@ static void prueba_rechazos(void) {
     pdf_cerrar(d);
 }
 
+static void prueba_colores_y_mask_anidada(void) {
+    static const uint8_t dos[2] = {255, 0};
+    static const uint8_t labpx[3] = {255, 128, 128};
+    static const uint8_t uno[1] = {0x80};
+    Buf b = {0};
+    size_t offs[10] = {0};
+    b_texto(&b, "%PDF-1.4\n");
+    offs[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offs[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offs[3] = b.n;
+    b_texto(&b,
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] "
+            "/Resources << /XObject << /Im1 4 0 R /Im2 6 0 R /Im3 7 0 R >> >> >>\nendobj\n");
+    // /DeviceN 2 componentes con FunctionType 4: (a,b) -> (a, b, 1-a).
+    const char *fn = "{ exch dup 1 exch sub 3 1 roll exch }";
+    offs[5] = b.n;
+    b_printf(&b,
+             "5 0 obj\n<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] "
+             "/Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+             strlen(fn), fn);
+    offs[4] = b.n;
+    b_printf(&b,
+             "4 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+             "/BitsPerComponent 8 /ColorSpace [/DeviceN [/A /B] /DeviceRGB 5 0 R] "
+             "/Length %zu >>\nstream\n",
+             sizeof dos);
+    b_datos(&b, dos, sizeof dos);
+    b_texto(&b, "\nendstream\nendobj\n");
+    // /Lab sin /Decode debe sintetizar [0 100 amin amax bmin bmax].
+    offs[6] = b.n;
+    b_printf(&b,
+             "6 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+             "/BitsPerComponent 8 /ColorSpace [/Lab << /WhitePoint [0.9505 1 1.089] "
+             "/Range [-50 50 -80 80] >>] /Length %zu >>\nstream\n",
+             sizeof labpx);
+    b_datos(&b, labpx, sizeof labpx);
+    b_texto(&b, "\nendstream\nendobj\n");
+    // /Mask con /SMask anidado hostil -> el /SMask interno se descarta.
+    offs[8] = b.n;
+    b_printf(&b,
+             "8 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+             "/BitsPerComponent 1 /ImageMask true /SMask 8 0 R /Length %zu >>\nstream\n",
+             sizeof uno);
+    b_datos(&b, uno, sizeof uno);
+    b_texto(&b, "\nendstream\nendobj\n");
+    offs[7] = b.n;
+    b_printf(&b,
+             "7 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+             "/BitsPerComponent 8 /ColorSpace /DeviceGray /Mask 8 0 R /Length %zu >>\nstream\n",
+             sizeof uno);
+    b_datos(&b, uno, sizeof uno);
+    b_texto(&b, "\nendstream\nendobj\n");
+    size_t xr = b.n;
+    b_texto(&b, "xref\n0 9\n0000000000 65535 f \n");
+    for (int i = 1; i <= 8; i++) b_printf(&b, "%010zu 00000 n \n", offs[i]);
+    b_printf(&b, "trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", xr);
+
+    Temporal t;
+    COMPROBAR(temporal_crear(&t, &b));
+    b_liberar(&b);
+    PdfDoc *d = NULL;
+    COMPROBAR(pdf_abrir(t.ruta, &d) == A_OK && d != NULL);
+    temporal_borrar(&t);
+    if (!d) return;
+
+    FuenteImagen f = {0};
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR_IGUAL(f.componentes, 2);
+    COMPROBAR(f.color_convertir_fn != NULL);
+    if (f.color_convertir_fn) {
+        ImagenReducida im = {0};
+        COMPROBAR(imagen_decodificar(&f, 1, 1, &im) == A_OK);
+        if (im.rgb) {
+            COMPROBAR_IGUAL(im.rgb[0], 0);
+            COMPROBAR_IGUAL(im.rgb[1], 255);
+            COMPROBAR_IGUAL(im.rgb[2], 0);
+        }
+        imagen_reducida_liberar(&im);
+    }
+    liberar_fuente(&f);
+
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 2), &f) == A_OK);
+    COMPROBAR(f.color_convertir_fn != NULL);
+    COMPROBAR_IGUAL(f.n_decodifica, 6);
+    if (f.decodifica && f.n_decodifica == 6) {
+        COMPROBAR(f.decodifica[0] == 0.0 && f.decodifica[1] == 100.0);
+        COMPROBAR(f.decodifica[2] == -50.0 && f.decodifica[3] == 50.0);
+        COMPROBAR(f.decodifica[4] == -80.0 && f.decodifica[5] == 80.0);
+    }
+    liberar_fuente(&f);
+
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 3), &f) == A_OK);
+    COMPROBAR(f.mascara_dura != NULL);
+    if (f.mascara_dura) COMPROBAR(f.mascara_dura->smask == NULL);
+    liberar_fuente(&f);
+
+    pdf_cerrar(d);
+}
+
 int main(void) {
     prueba_rgb_decode();
     prueba_indexed();
@@ -614,6 +726,7 @@ int main(void) {
     prueba_filtros();
     prueba_longitudes();
     prueba_rechazos();
+    prueba_colores_y_mask_anidada();
     printf("%d comprobaciones, %d fallos\n", comprobaciones, fallos);
     return fallos ? 1 : 0;
 }

@@ -1120,6 +1120,62 @@ static void prueba_errores(void) {
     lienzo_libre(l);
 }
 
+static void fn_dom_2_6(void *ctx, const double *in, double *out) {
+    (void)ctx;
+    double u = (in[0] - 2.0) / 4.0;
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+    out[0] = u;
+    out[1] = 1.0 - u;
+    out[2] = 0.0;
+}
+
+static void prueba_dominio_y_fondo(void) {
+    // Tipo 2 con /Domain [2, 6] y /Background azul sin /Extend.
+    Lienzo *l = lienzo_nuevo(100, 20, 4);
+    SombraDef def = {0};
+    def.tipo = SOMBRA_AXIAL;
+    def.dominio[0] = 2.0;
+    def.dominio[1] = 6.0;
+    def.coords[0] = 20.0;
+    def.coords[2] = 80.0;
+    def.ncomp = 3;
+    def.hay_fondo = 1;
+    def.fondo[0] = 0.0f;
+    def.fondo[1] = 0.0f;
+    def.fondo[2] = 1.0f;
+    COMPROBAR(sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 20},
+                             fn_dom_2_6, NULL) == A_OK,
+              "dominio/fondo tipo 2 falló");
+    comprobar_pixel(l, 5, 10, 0, 0, 255, 0);      // fuera de Extend -> /Background
+    comprobar_pixel(l, 95, 10, 0, 0, 255, 0);     // fuera de Extend -> /Background
+    comprobar_pixel(l, 50, 10, 129, 126, 0, 2);   // t ~ 0.5 -> u ~ 4.0 -> (0.5, 0.5, 0)
+    lienzo_libre(l);
+
+    // Tipo 3 con /Domain [2, 6] y /Background verde sin /Extend.
+    Lienzo *l3 = lienzo_nuevo(100, 100, 4);
+    SombraDef d3 = {0};
+    d3.tipo = SOMBRA_RADIAL;
+    d3.dominio[0] = 2.0;
+    d3.dominio[1] = 6.0;
+    d3.coords[0] = 50.0;
+    d3.coords[1] = 50.0;
+    d3.coords[2] = 10.0;
+    d3.coords[3] = 50.0;
+    d3.coords[4] = 50.0;
+    d3.coords[5] = 40.0;
+    d3.ncomp = 3;
+    d3.hay_fondo = 1;
+    d3.fondo[1] = 1.0f;
+    COMPROBAR(sombra_dibujar(l3, &d3, matriz_identidad(), (Rect){0, 0, 100, 100},
+                             fn_dom_2_6, NULL) == A_OK,
+              "dominio/fondo tipo 3 falló");
+    comprobar_pixel(l3, 5, 5, 0, 255, 0, 0);      // fuera -> /Background
+    comprobar_pixel(l3, 50, 50, 0, 255, 0, 0);    // r < r0 -> /Background
+    comprobar_pixel(l3, 75, 50, 129, 126, 0, 4);  // r ~ 25.5 -> t ~ 0.5 -> u ~ 4.0
+    lienzo_libre(l3);
+}
+
 int main(void) {
     prueba_tipo1();
     prueba_tipo1_dominio();
@@ -1148,6 +1204,7 @@ int main(void) {
     prueba_recorte();
     prueba_preparado();
     prueba_errores();
+    prueba_dominio_y_fondo();
     if (fallos) {
         printf("%d fallos\n", fallos);
         return 1;

@@ -167,11 +167,15 @@ static void prueba_bbox_mayor_que_paso(void) {
     PintorPatron *pp = pintor_patron_nuevo(8);
     patron_pintar(pp, p, matriz_identidad(), (Rect){0, 0, 60, 60}, anota_celda, &r);
 
-    // Celdas solapadas: la /BBox se recorta a un periodo por celda (3×3 de 20 px).
-    COMPRUEBA(r.nceldas == 9);
+    // Celdas solapadas (ISO 32000-1 §8.7.3.1): se conserva la /BBox completa
+    // (hasta 8x el paso), así que en [0,60]×[0,60] con paso 20 y BBox 30 se
+    // emiten 4×4 = 16 celdas recortadas a la región, cada una de lado <= 30.
+    COMPRUEBA(r.nceldas == 16);
     for (int k = 0; k < r.nceldas && k < MAX_MUESTRAS; k++) {
-        COMPRUEBA(cerca(r.regiones[k].x1 - r.regiones[k].x0, 20));
-        COMPRUEBA(cerca(r.regiones[k].y1 - r.regiones[k].y0, 20));
+        double w = r.regiones[k].x1 - r.regiones[k].x0;
+        double h = r.regiones[k].y1 - r.regiones[k].y0;
+        COMPRUEBA(w > 0 && w <= 30.001);
+        COMPRUEBA(h > 0 && h <= 30.001);
     }
 
     pintor_patron_libre(pp);

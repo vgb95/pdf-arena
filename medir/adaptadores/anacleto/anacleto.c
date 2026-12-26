@@ -147,6 +147,277 @@ static void dimensiones_lienzo(double w, double h, int lado, int *wpx, int *hpx)
     if (*hpx < 1) *hpx = 1;
 }
 
+static int rect_de_array_pdf(const PdfObj *o, Rect *out) {
+    if (!o || pdf_tipo(o) != PDF_ARRAY || pdf_array_len(o) < 4) return 0;
+    double v[4];
+    for (int i = 0; i < 4; i++) {
+        const PdfObj *x = pdf_array_get(o, i);
+        if (!x || pdf_tipo(x) != PDF_NUM) return 0;
+        v[i] = pdf_num(x, NAN);
+        if (!isfinite(v[i])) return 0;
+    }
+    *out = (Rect){fmin(v[0], v[2]), fmin(v[1], v[3]), fmax(v[0], v[2]), fmax(v[1], v[3])};
+    return out->x1 > out->x0 && out->y1 > out->y0;
+}
+
+static Matriz matriz_de_array_pdf(const PdfObj *o) {
+    if (!o || pdf_tipo(o) != PDF_ARRAY || pdf_array_len(o) < 6) return matriz_identidad();
+    double v[6];
+    for (int i = 0; i < 6; i++) {
+        const PdfObj *x = pdf_array_get(o, i);
+        if (!x || pdf_tipo(x) != PDF_NUM) return matriz_identidad();
+        v[i] = pdf_num(x, NAN);
+        if (!isfinite(v[i])) return matriz_identidad();
+    }
+    return (Matriz){v[0], v[1], v[2], v[3], v[4], v[5]};
+}
+
+// Estado mínimo de /OCProperties /D, cargado solo si una anotación tiene /OC.
+typedef struct {
+    int cargado, base_off;
+    const PdfObj **ocultos;
+    int n_ocultos, cap_ocultos;
+    const PdfObj **visibles;
+    int n_visibles, cap_visibles;
+} OcgAnot;
+
+static int ocg_en_lista(const PdfObj *const *lista, int n, const PdfObj *o) {
+    for (int i = 0; i < n; i++)
+        if (lista[i] == o) return 1;
+    return 0;
+}
+
+static void ocg_agregar(const PdfObj ***lista, int *n, int *cap, const PdfObj *o) {
+    if (!o || ocg_en_lista(*lista, *n, o)) return;
+    if (*n == *cap) {
+        int ncap = *cap ? *cap * 2 : 8;
+        const PdfObj **nl = a_realloc((void *)*lista, (size_t)ncap * sizeof *nl);
+        if (!nl) return;
+        *lista = nl;
+        *cap = ncap;
+    }
+    (*lista)[(*n)++] = o;
+}
+
+static void ocg_anot_cargar(OcgAnot *oc, const PdfDoc *doc) {
+    if (oc->cargado) return;
+    oc->cargado = 1;
+    const PdfObj *ocp = pdf_dict_get(pdf_catalogo(doc), "OCProperties");
+    const PdfObj *d = ocp ? pdf_dict_get(ocp, "D") : NULL;
+    if (!d) return;
+    const char *base = pdf_nombre(pdf_dict_get(d, "BaseState"));
+    oc->base_off = base && strcmp(base, "OFF") == 0;
+    const PdfObj *off = pdf_dict_get(d, "OFF");
+    if (off && pdf_tipo(off) == PDF_ARRAY)
+        for (int i = 0, n = pdf_array_len(off); i < n; i++)
+            ocg_agregar(&oc->ocultos, &oc->n_ocultos, &oc->cap_ocultos,
+                        pdf_resolver(doc, pdf_array_get(off, i)));
+    const PdfObj *on = pdf_dict_get(d, "ON");
+    if (on && pdf_tipo(on) == PDF_ARRAY)
+        for (int i = 0, n = pdf_array_len(on); i < n; i++)
+            ocg_agregar(&oc->visibles, &oc->n_visibles, &oc->cap_visibles,
+                        pdf_resolver(doc, pdf_array_get(on, i)));
+}
+
+static int ocg_anot_oculto(const OcgAnot *oc, const PdfObj *o) {
+    if (!o) return 0;
+    if (ocg_en_lista(oc->ocultos, oc->n_ocultos, o)) return 1;
+    if (oc->base_off) return !ocg_en_lista(oc->visibles, oc->n_visibles, o);
+    return 0;
+}
+
+static int ocmd_anot_politica(const char *p, int n_on, int n_off) {
+    if (n_on == 0 && n_off == 0) return 0;
+    if (p && strcmp(p, "AllOn") == 0) return n_off != 0;
+    if (p && strcmp(p, "AnyOff") == 0) return n_off == 0;
+    if (p && strcmp(p, "AllOff") == 0) return n_on != 0;
+    return n_on == 0;  // /AnyOn por defecto
+}
+
+static int ve_anot_visible(const OcgAnot *oc, const PdfDoc *doc, const PdfObj *o, int prof,
+                           const PdfObj *pila[33], int *visitas) {
+    if (!o || prof > 32 || !visitas || *visitas >= 4096) return -1;
+    o = pdf_resolver(doc, o);
+    if (!o) return -1;
+    for (int i = 0; i < prof; i++)
+        if (pila[i] == o) return -1;
+    (*visitas)++;
+    int t = pdf_tipo(o);
+    if (t == PDF_DICT) return !ocg_anot_oculto(oc, o);
+    if (t != PDF_ARRAY) return -1;
+    int n = pdf_array_len(o);
+    if (n < 1) return -1;
+    const char *op = pdf_nombre(pdf_array_get(o, 0));
+    if (!op) return -1;
+    pila[prof] = o;
+    if (strcmp(op, "And") == 0) {
+        int visto = 0, res = 1;
+        for (int i = 1; i < n; i++) {
+            int v = ve_anot_visible(oc, doc, pdf_array_get(o, i), prof + 1, pila, visitas);
+            if (v < 0) continue;
+            visto = 1;
+            if (!v) res = 0;
+        }
+        return visto ? res : -1;
+    }
+    if (strcmp(op, "Or") == 0) {
+        int visto = 0, res = 0;
+        for (int i = 1; i < n; i++) {
+            int v = ve_anot_visible(oc, doc, pdf_array_get(o, i), prof + 1, pila, visitas);
+            if (v < 0) continue;
+            visto = 1;
+            if (v) res = 1;
+        }
+        return visto ? res : -1;
+    }
+    if (strcmp(op, "Not") == 0 && n >= 2) {
+        int v = ve_anot_visible(oc, doc, pdf_array_get(o, 1), prof + 1, pila, visitas);
+        return v < 0 ? -1 : !v;
+    }
+    return -1;
+}
+
+static int oc_anot_oculto(OcgAnot *oc, const PdfDoc *doc, const PdfObj *o) {
+    o = pdf_resolver(doc, o);
+    if (!o) return 0;
+    ocg_anot_cargar(oc, doc);
+    const PdfObj *ve = pdf_dict_get(o, "VE");
+    if (ve && pdf_tipo(ve) == PDF_ARRAY) {
+        const PdfObj *pila[33];
+        int visitas = 0;
+        return ve_anot_visible(oc, doc, ve, 0, pila, &visitas) == 0;
+    }
+    const PdfObj *ocgs = pdf_dict_get(o, "OCGs");
+    if (ocgs) {
+        const char *pol = pdf_nombre(pdf_dict_get(o, "P"));
+        int n_on = 0, n_off = 0;
+        if (pdf_tipo(ocgs) == PDF_ARRAY) {
+            for (int i = 0, n = pdf_array_len(ocgs); i < n; i++) {
+                const PdfObj *g = pdf_resolver(doc, pdf_array_get(ocgs, i));
+                if (!g || pdf_tipo(g) != PDF_DICT) continue;
+                if (ocg_anot_oculto(oc, g)) n_off++;
+                else n_on++;
+            }
+            return ocmd_anot_politica(pol, n_on, n_off);
+        }
+        if (pdf_tipo(ocgs) == PDF_DICT) {
+            if (ocg_anot_oculto(oc, ocgs)) n_off = 1;
+            else n_on = 1;
+            return ocmd_anot_politica(pol, n_on, n_off);
+        }
+        return 0;
+    }
+    return ocg_anot_oculto(oc, o);
+}
+
+// Dibuja las apariencias normales (/AP /N) de /Annots aplicando el
+// Algoritmo 8.1 de ISO 32000-1 §12.5.5 (/BBox·/Matrix -> /Rect).
+static void dibujar_anotaciones(PdfDoc *doc, const PdfObj *pag_dict, Dispositivo *disp) {
+    if (!doc || !pag_dict || !disp) return;
+    const PdfObj *annots = pdf_dict_get(pag_dict, "Annots");
+    if (!annots || pdf_tipo(annots) != PDF_ARRAY) return;
+    int n_ann = pdf_array_len(annots);
+    if (n_ann <= 0) return;
+    if (n_ann > 4096) n_ann = 4096;
+
+    OcgAnot ocg;
+    memset(&ocg, 0, sizeof ocg);
+    for (int i = 0; i < n_ann; i++) {
+        if (senal_recibida) break;
+        const PdfObj *annot = pdf_array_get(annots, i);
+        if (!annot || pdf_tipo(annot) != PDF_DICT) continue;
+        double f_num = pdf_num(pdf_dict_get(annot, "F"), 0.0);
+        uint32_t f_bits = (isfinite(f_num) && f_num >= 0.0 && f_num <= 4294967295.0)
+                              ? (uint32_t)f_num
+                              : 0u;
+        if (f_bits & (2u | 32u)) continue;  // Hidden (2) o NoView (32)
+        const PdfObj *oc = pdf_dict_get(annot, "OC");
+        if (oc && oc_anot_oculto(&ocg, doc, oc)) continue;
+
+        const PdfObj *ap_dict = pdf_dict_get(annot, "AP");
+        if (!ap_dict || pdf_tipo(ap_dict) != PDF_DICT) continue;
+        const PdfObj *n_obj = pdf_dict_get(ap_dict, "N");
+        if (!n_obj) continue;
+        const PdfObj *ap = NULL;
+        if (pdf_tipo(n_obj) == PDF_STREAM) {
+            ap = n_obj;
+        } else if (pdf_tipo(n_obj) == PDF_DICT) {
+            const char *as = pdf_nombre(pdf_dict_get(annot, "AS"));
+            if (as) ap = pdf_dict_get(n_obj, as);
+            if (!ap || pdf_tipo(ap) != PDF_STREAM) continue;
+        } else {
+            continue;
+        }
+        const PdfObj *ap_oc = pdf_dict_get(ap, "OC");
+        if (ap_oc && oc_anot_oculto(&ocg, doc, ap_oc)) continue;
+
+        Rect r, bbox;
+        if (!rect_de_array_pdf(pdf_dict_get(annot, "Rect"), &r)) continue;
+        if (!rect_de_array_pdf(pdf_dict_get(ap, "BBox"), &bbox)) continue;
+        Matriz fm = matriz_de_array_pdf(pdf_dict_get(ap, "Matrix"));
+        Punto esq[4] = {{bbox.x0, bbox.y0}, {bbox.x1, bbox.y0},
+                        {bbox.x1, bbox.y1}, {bbox.x0, bbox.y1}};
+        Rect tb = rect_vacio();
+        for (int k = 0; k < 4; k++) {
+            Punto pt = matriz_aplica(fm, esq[k]);
+            tb = rect_union(tb, (Rect){pt.x, pt.y, pt.x, pt.y});
+        }
+        if (rect_vacio_p(tb) || !isfinite(tb.x0) || !isfinite(tb.y0) ||
+            !isfinite(tb.x1) || !isfinite(tb.y1) ||
+            !(tb.x1 > tb.x0 && tb.y1 > tb.y0))
+            continue;
+
+        double sx = (r.x1 - r.x0) / (tb.x1 - tb.x0);
+        double sy = (r.y1 - r.y0) / (tb.y1 - tb.y0);
+        Matriz A = {sx, 0.0, 0.0, sy, r.x0 - tb.x0 * sx, r.y0 - tb.y0 * sy};
+        Matriz M = matriz_mul(fm, A);
+        if (!isfinite(M.a) || !isfinite(M.b) || !isfinite(M.c) || !isfinite(M.d) ||
+            !isfinite(M.e) || !isfinite(M.f))
+            continue;
+
+        size_t n_ap = 0;
+        uint8_t *ap_bytes = pdf_stream(ap, &n_ap);
+        if (!ap_bytes || n_ap == 0) {
+            free(ap_bytes);
+            continue;
+        }
+
+        dispositivo_guardar(disp);
+        dispositivo_recortar_rect(disp, r);
+        dispositivo_matriz(disp, M);
+        dispositivo_recortar_rect(disp, bbox);
+        int en_grupo = 0;
+        const PdfObj *grp = pdf_dict_get(ap, "Group");
+        if (grp && pdf_tipo(grp) == PDF_DICT && disp->grupo_inicio && disp->grupo_fin) {
+            const char *st = pdf_nombre(pdf_dict_get(grp, "S"));
+            if (!st || strcmp(st, "Transparency") == 0) {
+                const char *bm = pdf_nombre(pdf_dict_get(grp, "BM"));
+                Grupo gr;
+                memset(&gr, 0, sizeof gr);
+                gr.fusion = bm ? bm : "Normal";
+                gr.alfa = 1.0;
+                gr.aislado = pdf_bool(pdf_dict_get(grp, "I"), 0);
+                gr.knockout = pdf_bool(pdf_dict_get(grp, "K"), 0);
+                gr.caja = bbox;
+                gr.objeto = ap;
+                gr.bbox_local = bbox;
+                gr.hay_bbox_local = 1;
+                gr.ctm_local = matriz_identidad();
+                disp->grupo_inicio(disp, &gr);
+                en_grupo = 1;
+            }
+        }
+        AEstado ae = contenido_ejecutar_bytes(doc, ap_bytes, n_ap, pdf_dict_get(ap, "Resources"),
+                                              disp, disp, NULL);
+        if (en_grupo) disp->grupo_fin(disp);
+        dispositivo_restaurar(disp);
+        free(ap_bytes);
+        if (ae == A_ERR_MEMORIA) break;
+    }
+    free((void *)ocg.ocultos);
+    free((void *)ocg.visibles);
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "uso: %s FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]\n", argv[0]);
@@ -222,6 +493,7 @@ int main(int argc, char **argv) {
         int rotacion = 0;
         double userunit = 1;
         PdfPagina *pag = NULL;
+        const PdfObj *pag_dict = NULL;
         if (arbol) {
             Hoja hoja;
             memset(&hoja, 0, sizeof hoja);
@@ -231,6 +503,7 @@ int main(int argc, char **argv) {
                 fallos++;
                 continue;
             }
+            pag_dict = hoja.pagina;
             Rect u = hoja.crop;  // /CropBox ∩ /MediaBox, en unidades de usuario
             if (rect_vacio_p(u)) u = hoja.caja;
             rotacion = hoja.rotacion;
@@ -330,6 +603,10 @@ int main(int argc, char **argv) {
         dispositivo_matriz(disp, matriz_pagina(caja, rotacion, (double)lado / (w > h ? w : h),
                                               userunit));
         AEstado dibujo = contenido_ejecutar(doc, pag, disp, disp);
+        if (dibujo == A_OK && !senal_recibida) {
+            if (!pag_dict) pag_dict = pdf_pagina_dict(pag);
+            dibujar_anotaciones(doc, pag_dict, disp);
+        }
         int conservar = (dibujo == A_OK && !senal_recibida &&
                          (size_t)wpx * (size_t)hpx <= 4194304u);
         // Vuelca los acumuladores sobre `lienzo`; si se conserva para la

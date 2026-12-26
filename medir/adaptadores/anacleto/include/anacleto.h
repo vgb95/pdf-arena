@@ -14,7 +14,7 @@
 #include <string.h>
 #include <time.h>
 
-#define ANACLETO_VERSION "0.3.0"
+#define ANACLETO_VERSION "0.5.0"
 
 // ------------------------------------------------------------------ números y geometría
 

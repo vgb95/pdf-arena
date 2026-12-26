@@ -1810,6 +1810,175 @@ static void prueba_bandas_roseta(void) {
     ruta_libre(r);
 }
 
+static void prueba_union_enorme(void) {
+    Escena e = escena_u8(64, 64);
+    pintor_color_trazo(e.p, (Color){0, 0, 1, 1});
+    pintor_union(e.p, UNION_REDONDA);
+    pintor_grosor(e.p, 1e24);
+    ruta_mover(e.r, 10, 10);
+    ruta_linea(e.r, 50, 10);
+    ruta_linea(e.r, 50, 50);
+    pintor_trazar(e.p, e.r);
+    // Con extremo recto (butt cap), quedan libres tres esquinas fuera del ancho
+    // de cada segmento y fuera del cuadrante de la unión redonda en (50,10).
+    espera_alfa(e.l, 30, 5, 255, 0, "union_enorme: tramo horizontal 1e24");
+    espera_alfa(e.l, 5, 30, 255, 0, "union_enorme: tramo vertical 1e24");
+    espera_alfa(e.l, 58, 4, 255, 0, "union_enorme: cuadrante de unión redonda");
+    espera_alfa(e.l, 5, 5, 0, 0, "union_enorme: esquina exterior vacía");
+    espera_alfa(e.l, 5, 55, 0, 0, "union_enorme: esquina inferior izquierda vacía");
+    espera_alfa(e.l, 58, 55, 0, 0, "union_enorme: esquina inferior derecha vacía");
+
+    // Rectángulo con coordenadas enormes (±1e24): rect_subcamino debe rechazarlo
+    // antes del cast a int y caer al relleno general sin UBSan.
+    lienzo_borrar(e.l);
+    ruta_reiniciar(e.r);
+    ruta_mover(e.r, -1e24, -1e24);
+    ruta_linea(e.r, 1e24, -1e24);
+    ruta_linea(e.r, 1e24, 1e24);
+    ruta_linea(e.r, -1e24, 1e24);
+    ruta_cerrar(e.r);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    comprueba(suma_alfa(e.l) == 64 * 64 * 255,
+              "union_enorme: rect 1e24 no desborda en rect_subcamino");
+    escena_libre(e);
+}
+
+static void prueba_guion_lejano(void) {
+    const double patron[2] = {3, 2};
+    Escena e = escena_u8(128, 64);
+    pintor_grosor(e.p, 1);
+    pintor_guion(e.p, patron, 2, 0);
+    for (int k = 0; k < 8; k++) {
+        double y = 8.0 + 7.0 * k;
+        ruta_mover(e.r, 10, y);
+        ruta_linea(e.r, 1e9, y);
+    }
+    double t0 = ahora();
+    pintor_trazar(e.p, e.r);
+    double dt = ahora() - t0;
+    comprueba(dt < 0.05, "guion_lejano: 8 líneas a 1e9 terminan al momento");
+    comprueba(suma_alfa(e.l) > 0, "guion_lejano: dibuja el tramo visible");
+    // Con [3 2] fase 0 empezando en x=10, x=11 está encendido y x=14 apagado.
+    comprueba(pixel(e.l, 11, 8)[3] > 0 && pixel(e.l, 14, 8)[3] == 0,
+              "guion_lejano: respeta el patrón en el tramo visible");
+
+    // Línea que entra desde lejos por la izquierda: el salto de fase O(1)
+    // debe mantener el patrón exacto en la parte visible.
+    Lienzo *ref = lienzo_nuevo(128, 32);
+    Pintor *pr = pintor_nuevo(ref);
+    Ruta *rr = ruta_nueva();
+    pintor_grosor(pr, 2);
+    pintor_guion(pr, patron, 2, 0);
+    ruta_mover(rr, -100, 16);
+    ruta_linea(rr, 100, 16);
+    pintor_trazar(pr, rr);
+
+    Lienzo *far = lienzo_nuevo(128, 32);
+    Pintor *pf = pintor_nuevo(far);
+    Ruta *rf = ruta_nueva();
+    pintor_grosor(pf, 2);
+    pintor_guion(pf, patron, 2, 0);
+    ruta_mover(rf, -100000000, 16);
+    ruta_linea(rf, 100, 16);
+    t0 = ahora();
+    pintor_trazar(pf, rf);
+    dt = ahora() - t0;
+    comprueba(dt < 0.05, "guion_lejano: entrada desde -1e8 termina al momento");
+    comprueba(lienzos_iguales(ref, far),
+              "guion_lejano: fase preservada al entrar desde lejos (1e8 es múltiplo de 5)");
+    ruta_libre(rr);
+    pintor_libre(pr);
+    lienzo_libre(ref);
+    ruta_libre(rf);
+    pintor_libre(pf);
+    lienzo_libre(far);
+    escena_libre(e);
+}
+
+static void prueba_deforme(void) {
+    // Escala anisótropa (2, 0, 0, 0.5): un punto con extremo redondo y grosor 10
+    // en usuario debe producir una elipse de semiejes 10 (en X) y 2.5 (en Y).
+    Escena e = escena_u8(64, 64);
+    pintor_matriz(e.p, (Matriz){2.0, 0, 0, 0.5, 32, 32});
+    pintor_grosor(e.p, 10.0);
+    pintor_extremo(e.p, EXTREMO_REDONDO);
+    ruta_mover(e.r, 0, 0);
+    ruta_linea(e.r, 0, 0);
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 32, 32, 255, 0, "deforme elipse: centro lleno");
+    espera_alfa(e.l, 40, 32, 255, 0, "deforme elipse: dentro en X (semieje 10)");
+    espera_alfa(e.l, 44, 32, 0, 0, "deforme elipse: fuera en X");
+    espera_alfa(e.l, 32, 36, 0, 0, "deforme elipse: fuera en Y (semieje 2.5)");
+    escena_libre(e);
+
+    // Trazo horizontal bajo escala (2, 0, 0, 0.5): grosor en Y debe ser 10*0.5 = 5,
+    // no 10*sqrt(det) = 10.
+    Escena h = escena_u8(64, 64);
+    pintor_matriz(h.p, (Matriz){2.0, 0, 0, 0.5, 0, 32});
+    pintor_grosor(h.p, 10.0);
+    ruta_mover(h.r, 5, 0);
+    ruta_linea(h.r, 25, 0);
+    pintor_trazar(h.p, h.r);
+    espera_alfa(h.l, 30, 32, 255, 0, "deforme horizontal: centro lleno");
+    espera_alfa(h.l, 30, 36, 0, 0, "deforme horizontal: alto Y = 5, no 10");
+    escena_libre(h);
+
+    // Inclinación (1, 0, 1.5, 1): un trazo vertical en usuario se inclina y
+    // su extremo recto sigue siendo horizontal.
+    Escena s = escena_u8(64, 64);
+    pintor_matriz(s.p, (Matriz){1.0, 0, 1.5, 1.0, 16, 32});
+    pintor_grosor(s.p, 10.0);
+    pintor_extremo(s.p, EXTREMO_RECTO);
+    ruta_mover(s.r, 0, -10);
+    ruta_linea(s.r, 0, 10);
+    pintor_trazar(s.p, s.r);
+    espera_alfa(s.l, 16, 32, 255, 0, "deforme shear: centro lleno");
+    espera_alfa(s.l, 31, 41, 255, 0, "deforme shear: desplazado en X por inclinación");
+    espera_alfa(s.l, 16, 41, 0, 0, "deforme shear: no queda recto en X=16");
+    escena_libre(s);
+}
+
+static void prueba_roseta_trazo_sin_franjas(void) {
+    // Roseta de 300 curvas trazada con grosor 0.8 (n_act > 128 en filas centrales):
+    // fuera del radio máximo no puede quedar ninguna franja horizontal fugada.
+    Ruta *r = ruta_nueva();
+    const int n = 300;
+    const double tau = 6.28318530717958647692;
+    for (int i = 0; i < n; i++) {
+        double t0 = tau * (double)i / (double)n;
+        double t1 = tau * (double)(i + 1) / (double)n;
+        double rm = 70.0 * cos(7.0 * 0.5 * (t0 + t1));
+        double r0 = 70.0 * cos(7.0 * t0);
+        double r1 = 70.0 * cos(7.0 * t1);
+        double x0 = 100.0 + r0 * cos(t0), y0 = 100.0 + r0 * sin(t0);
+        double x1 = 100.0 + r1 * cos(t1), y1 = 100.0 + r1 * sin(t1);
+        double cx1 = 100.0 + rm * cos(t0 + (t1 - t0) * 0.33);
+        double cy1 = 100.0 + rm * sin(t0 + (t1 - t0) * 0.33);
+        double cx2 = 100.0 + rm * cos(t0 + (t1 - t0) * 0.67);
+        double cy2 = 100.0 + rm * sin(t0 + (t1 - t0) * 0.67);
+        if (i == 0) ruta_mover(r, x0, y0);
+        ruta_curva(r, cx1, cy1, cx2, cy2, x1, y1);
+    }
+    ruta_cerrar(r);
+
+    Escena e = escena_u8(200, 200);
+    pintor_grosor(e.p, 0.8);
+    pintor_color_trazo(e.p, (Color){0.12f, 0.05f, 0.25f, 1.0f});
+    pintor_trazar(e.p, r);
+
+    int fugas = 0;
+    for (int y = 0; y < 200; y++) {
+        for (int x = 175; x < 200; x++)
+            if (pixel(e.l, x, y)[3] != 0) fugas++;
+        for (int x = 0; x < 25; x++)
+            if (pixel(e.l, x, y)[3] != 0) fugas++;
+    }
+    comprueba(suma_alfa(e.l) > 0, "roseta trazo 300: dibuja la roseta");
+    comprueba(fugas == 0, "roseta trazo 300: cero franjas horizontales fuera del radio");
+    escena_libre(e);
+    ruta_libre(r);
+}
+
 int main(void) {
     prueba_diag();
     prueba_nulos();
@@ -1855,6 +2024,10 @@ int main(void) {
     prueba_bandas_camino_grande();
     prueba_memoria_reutilizada();
     prueba_bandas_trazo();
+    prueba_union_enorme();
+    prueba_guion_lejano();
+    prueba_deforme();
+    prueba_roseta_trazo_sin_franjas();
     if (fallos == 0) {
         printf("raster: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;

@@ -995,3 +995,254 @@ jobs:
             out/medidas/
           if-no-files-found: ignore
           retention-days: 14
+
+  verificar-050:
+    name: Verificar 0.5.0 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            cc: clang
+          - os: ubuntu-latest
+            cc: gcc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar numpy
+        run: python -m pip install --quiet numpy
+
+      - name: Compilar Anacleto (-O3 -Werror)
+        run: |
+          mkdir -p lectores/bin "$RUNNER_TEMP/v050"
+          "$CC" -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          ./lectores/bin/anacleto --version || true
+
+      - name: Descargar arnes upstream (main)
+        run: |
+          rm -rf "$RUNNER_TEMP/up"
+          git clone --depth 1 https://github.com/devruso-php-caca/pdf-arena.git "$RUNNER_TEMP/up"
+          python - <<'PY'
+          import os, subprocess, sys
+          up = os.path.join(os.environ['RUNNER_TEMP'], 'up')
+          out = os.path.join(os.environ['RUNNER_TEMP'], 'v050')
+          os.makedirs(out, exist_ok=True)
+          seed = '186718383'
+          subprocess.check_call([sys.executable, os.path.join(up, 'conforme.py'), 'todos', '--out', os.path.join(out, 'conforme')])
+          subprocess.check_call([sys.executable, os.path.join(up, 'hostil.py'), 'todos', '--out', os.path.join(out, 'hostil')])
+          subprocess.check_call([sys.executable, os.path.join(up, 'corrientes.py'), '--out', os.path.join(out, 'corr'), '--semilla', seed])
+          subprocess.check_call([sys.executable, os.path.join(up, 'generar.py'), 'fractal', '--out', os.path.join(out, 'diag'), '--semilla', seed])
+          subprocess.check_call([sys.executable, os.path.join(up, 'generar.py'), 'infinito', '--out', os.path.join(out, 'diag'), '--paginas', '10000', '--semilla', seed])
+          subprocess.check_call([sys.executable, os.path.join(up, 'generar.py'), 'pergamino', '--out', os.path.join(out, 'diag'), '--semilla', seed])
+          PY
+
+      - name: Verificar conformidad, hostil, corrientes, fractal, infinito y pergamino
+        run: |
+          python - <<'PY'
+          import collections, importlib.util, json, os, subprocess, sys, time
+          import numpy as np
+
+          up = os.path.join(os.environ['RUNNER_TEMP'], 'up')
+          out = os.path.join(os.environ['RUNNER_TEMP'], 'v050')
+          bin_a = os.path.abspath('./lectores/bin/anacleto')
+          seed = 186718383
+
+          sys.path.insert(0, up)
+          sys.path.insert(0, os.path.join(up, 'medir'))
+          import arena
+
+          def cargar_mod(ruta, nombre):
+              spec = importlib.util.spec_from_file_location(nombre, ruta)
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              return mod
+
+          def cargar_ppm(ruta):
+              raw = open(ruta, 'rb').read()
+              if not raw.startswith(b'P6'):
+                  raise ValueError('no P6')
+              i = 0; toks = []
+              while len(toks) < 4:
+                  while raw[i:i+1].isspace(): i += 1
+                  if raw[i:i+1] == b'#':
+                      while i < len(raw) and raw[i:i+1] not in b'\n\r': i += 1
+                      continue
+                  j = i
+                  while j < len(raw) and not raw[j:j+1].isspace(): j += 1
+                  toks.append(raw[i:j]); i = j
+              w, h = int(toks[1]), int(toks[2])
+              return np.frombuffer(raw[i+1:], dtype=np.uint8).reshape(h, w, 3)
+
+          def pasos_json(stdout):
+              out_j = {}
+              for ln in (stdout or '').splitlines():
+                  try:
+                      d = json.loads(ln)
+                  except Exception:
+                      continue
+                  if d.get('paso') == 'pagina' and 's' in d and 'n' in d:
+                      out_j[int(d['n'])] = float(d['s'])
+              return out_j
+
+          # 1. Conformidad
+          pruebas = cargar_mod(os.path.join(up, 'conforme.py'), 'up_conforme').PRUEBAS
+          c_ok = 0
+          c_tot = 0
+          c_skip = 0
+          for nombre, (_c, _d, objetivo, _f) in pruebas.items():
+              if objetivo is None:
+                  c_skip += 1
+                  continue
+              c_tot += 1
+              pdf = os.path.join(out, 'conforme', f'{nombre}.pdf')
+              pref = os.path.join(out, 'conforme', f'a_{nombre}')
+              ppm = f'{pref}_p1.ppm'
+              try:
+                  subprocess.run([bin_a, pdf, '200', pref, '1'],
+                                 capture_output=True, text=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  print(f'CONF FAIL {nombre}: timeout')
+                  continue
+              try:
+                  arr = cargar_ppm(ppm)
+                  h, w, _ = arr.shape
+                  got = arr[h//4:h-h//4, w//4:w-w//4].mean(axis=(0, 1))
+                  dif = float(np.abs(got - np.array(objetivo, float)).mean())
+                  if dif <= 16.0:
+                      c_ok += 1
+                  else:
+                      got_t = tuple(round(float(x), 2) for x in got)
+                      print(f'CONF FAIL {nombre}: got={got_t} obj={tuple(objetivo)} dif={dif:.2f}')
+              except Exception as e:
+                  print(f'CONF FAIL {nombre}: {e}')
+          print(f'CONFORMIDAD (color): {c_ok}/{c_tot} (rejilla omitidas={c_skip})')
+
+          # 2. Hostil
+          casos = cargar_mod(os.path.join(up, 'hostil.py'), 'up_hostil').CASOS
+          h_ok = 0
+          for nombre in casos:
+              pdf = os.path.join(out, 'hostil', f'{nombre}.pdf')
+              pref = os.path.join(out, 'hostil', f'h_{nombre}')
+              try:
+                  p = subprocess.run([bin_a, pdf, '1000', pref, '1'],
+                                     capture_output=True, text=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  print(f'HOSTIL FAIL {nombre}: timeout')
+                  continue
+              if p.returncode < 0:
+                  print(f'HOSTIL FAIL {nombre}: signal rc={p.returncode}')
+                  continue
+              h_ok += 1
+          print(f'HOSTIL: {h_ok}/{len(casos)}')
+
+          # 3. Corrientes
+          idx_path = os.path.join(out, 'corr', 'indice.json')
+          idx = json.load(open(idx_path))
+          lado_c = int(idx['lado'])
+          corr_ok = 0
+          corr_tot_t = collections.Counter()
+          corr_ok_t = collections.Counter()
+          corr_fails = []
+          for i, pg in enumerate(idx['paginas']):
+              pdf = os.path.join(out, 'corr', f'p{i:02d}.pdf')
+              ref_ppm = os.path.join(out, 'corr', f'p{i:02d}.ppm')
+              pref = os.path.join(out, 'corr', f'a_{i:02d}')
+              ppm = f'{pref}_p1.ppm'
+              tipos = pg['tipos']
+              umbral = float(pg['umbral'])
+              for t in tipos:
+                  corr_tot_t[t] += 1
+              try:
+                  subprocess.run([bin_a, pdf, str(lado_c), pref, '1'],
+                                 capture_output=True, text=True, timeout=30)
+                  arr = cargar_ppm(ppm)
+                  ref = cargar_ppm(ref_ppm)
+                  if arr.shape != ref.shape:
+                      corr_fails.append(f'p{i:02d} {tipos} shape={arr.shape}!={ref.shape}')
+                      continue
+                  dif = float(np.abs(arr.astype(np.float32) - ref.astype(np.float32)).mean())
+                  if dif <= umbral:
+                      corr_ok += 1
+                      for t in tipos:
+                          corr_ok_t[t] += 1
+                  else:
+                      corr_fails.append(f'p{i:02d} {tipos} dif={dif:.2f}>{umbral:.2f}')
+              except Exception as e:
+                  corr_fails.append(f'p{i:02d} {tipos} err={e}')
+          print(f'CORRIENTES: {corr_ok}/{len(idx["paginas"])} lado={lado_c}')
+          for t in sorted(corr_tot_t):
+              if corr_ok_t[t] != corr_tot_t[t]:
+                  print(f'  CORR TIPO {t}: {corr_ok_t[t]}/{corr_tot_t[t]}')
+          for ln in corr_fails[:25]:
+              print(f'  CORR FAIL {ln}')
+
+          # 4. Fractal + testigo_fractal
+          pdf_f = os.path.join(out, 'diag', 'singularidad_fractal.pdf')
+          pref_f = os.path.join(out, 'diag', 'frac')
+          t0 = time.monotonic()
+          pf = subprocess.run([bin_a, pdf_f, '1000', pref_f, '1'],
+                              capture_output=True, text=True, timeout=180)
+          dt_f = (time.monotonic() - t0) * 1000.0
+          pj_f = pasos_json(pf.stdout)
+          ms_f = pj_f.get(1, dt_f / 1000.0) * 1000.0
+          try:
+              img_f = cargar_ppm(f'{pref_f}_p1.ppm')
+              pct_white = float((img_f >= 253).all(axis=2).mean() * 100.0)
+              testigo = arena.testigo_fractal(img_f, semilla=seed)
+              print(f'FRACTAL: rc={pf.returncode} pag={ms_f:.1f}ms wall={dt_f:.1f}ms pct_white={pct_white:.2f}% testigo={testigo or "OK"}')
+          except Exception as e:
+              print(f'FRACTAL: rc={pf.returncode} pag={ms_f:.1f}ms wall={dt_f:.1f}ms err={e}')
+
+          # 5. Infinito (10000 pags: p1 y p5000)
+          pdf_i = os.path.join(out, 'diag', 'singularidad_infinito.pdf')
+          pref_i = os.path.join(out, 'diag', 'inf')
+          t0 = time.monotonic()
+          pi = subprocess.run([bin_a, pdf_i, '1000', pref_i, '1', '5000'],
+                              capture_output=True, text=True, timeout=120)
+          dt_i = (time.monotonic() - t0) * 1000.0
+          pj_i = pasos_json(pi.stdout)
+          p1_ms = f'{pj_i[1]*1000:.1f}' if 1 in pj_i else '?'
+          p5k_ms = f'{pj_i[5000]*1000:.1f}' if 5000 in pj_i else '?'
+          print(f'INFINITO: rc={pi.returncode} p1={p1_ms}ms p5000={p5k_ms}ms wall={dt_i:.1f}ms')
+          if pi.stderr.strip():
+              print(f'  INFINITO stderr: {pi.stderr.strip()[:300]}')
+
+          # 6. Pergamino
+          pdf_p = os.path.join(out, 'diag', 'singularidad_pergamino.pdf')
+          salto = scroll_med = zoom4000 = '?'
+          try:
+              pp = subprocess.run([bin_a, pdf_p, '1000', os.path.join(out, 'diag', 'perg'),
+                                   '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'],
+                                  capture_output=True, text=True, timeout=120)
+              pj_p = pasos_json(pp.stdout)
+              t = [pj_p[n] * 1000 for n in range(1, 13) if n in pj_p]
+              if t:
+                  salto = f'{t[0]:.1f}'
+                  resto = sorted(t[1:])
+                  if resto:
+                      scroll_med = f'{resto[len(resto)//2]:.1f}'
+          except subprocess.TimeoutExpired:
+              pass
+          try:
+              p4 = subprocess.run([bin_a, pdf_p, '4000', os.path.join(out, 'diag', 'perg4k'), '1'],
+                                  capture_output=True, text=True, timeout=120)
+              z = pasos_json(p4.stdout).get(1)
+              if z is not None:
+                  zoom4000 = f'{z * 1000:.1f}'
+          except subprocess.TimeoutExpired:
+              pass
+          print(f'PERGAMINO: salto={salto}ms scroll_med={scroll_med}ms zoom4000={zoom4000}ms')
+          PY

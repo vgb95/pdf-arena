@@ -3956,6 +3956,928 @@ fin:
     return res;
 }
 
+// ------------------------------------------------ predictor PNG/TIFF en streaming (RGB8)
+
+// Tope de fila cruda para inflar_paralelo_rgb8_pred_reducir (64 MiB), evita
+// reservar filas descomunales con un src_w hostil.
+#define PRED_MAX_FILA ((uint64_t)64u << 20)
+// Máximo prefijo simbólico pre-resuelto en paralelo por tramo antes de caer al
+// resuelto en bloque pequeño durante el consumo en serie.
+#define PRED_PRE_PAR_MAX ((size_t)8u << 20)
+
+static inline uint8_t paeth_pred_rgb8(int a, int b, int c) {
+    // p - a = b - c (sin depender de a, acorta la cadena crítica horizontal).
+    int pb_s = b - c;
+    int pa_s = a - c;
+    int pa = pb_s < 0 ? -pb_s : pb_s;
+    int pb = pa_s < 0 ? -pa_s : pa_s;
+    int pc_s = pa_s + pb_s;
+    int pc = pc_s < 0 ? -pc_s : pc_s;
+    if (pa <= pb && pa <= pc) return (uint8_t)a;
+    if (pb <= pc) return (uint8_t)b;
+    return (uint8_t)c;
+}
+
+// Desfiltra una fila RGB8 (n = src_w * 3 bytes) de src hacia dst usando prev.
+// Admite aliasing dst == src; prev no debe solaparse con dst.
+static int png_desfiltrar_fila_rgb8(uint8_t *dst, const uint8_t *src, const uint8_t *prev,
+                                    int64_t n, int filtro) {
+    switch (filtro) {
+    case 0:
+        if (dst != src) memcpy(dst, src, (size_t)n);
+        return 0;
+    case 1: {  // Sub (y TIFF predictor 2 con bpp=3)
+        uint8_t ar = 0, ag = 0, ab = 0;
+        for (int64_t i = 0; i < n; i += 3) {
+            ar = (uint8_t)(src[i] + ar);
+            ag = (uint8_t)(src[i + 1] + ag);
+            ab = (uint8_t)(src[i + 2] + ab);
+            dst[i] = ar;
+            dst[i + 1] = ag;
+            dst[i + 2] = ab;
+        }
+        return 0;
+    }
+    case 2: {  // Up
+        int64_t i = 0;
+#if defined(ANACLETO_NEON) && defined(__aarch64__)
+        for (; i + 16 <= n; i += 16)
+            vst1q_u8(dst + i, vaddq_u8(vld1q_u8(src + i), vld1q_u8(prev + i)));
+#endif
+        for (; i < n; i++) dst[i] = (uint8_t)(src[i] + prev[i]);
+        return 0;
+    }
+    case 3: {  // Average
+        unsigned ar = 0, ag = 0, ab = 0;
+        for (int64_t i = 0; i < n; i += 3) {
+            ar = (unsigned)(uint8_t)(src[i] + ((ar + prev[i]) >> 1));
+            ag = (unsigned)(uint8_t)(src[i + 1] + ((ag + prev[i + 1]) >> 1));
+            ab = (unsigned)(uint8_t)(src[i + 2] + ((ab + prev[i + 2]) >> 1));
+            dst[i] = (uint8_t)ar;
+            dst[i + 1] = (uint8_t)ag;
+            dst[i + 2] = (uint8_t)ab;
+        }
+        return 0;
+    }
+    case 4: {  // Paeth
+        int ar = 0, ag = 0, ab = 0;
+        int cr = 0, cg = 0, cb = 0;
+        for (int64_t i = 0; i < n; i += 3) {
+            int br = prev[i], bg = prev[i + 1], bb = prev[i + 2];
+            ar = (int)(uint8_t)(src[i] + paeth_pred_rgb8(ar, br, cr));
+            ag = (int)(uint8_t)(src[i + 1] + paeth_pred_rgb8(ag, bg, cg));
+            ab = (int)(uint8_t)(src[i + 2] + paeth_pred_rgb8(ab, bb, cb));
+            dst[i] = (uint8_t)ar;
+            dst[i + 1] = (uint8_t)ag;
+            dst[i + 2] = (uint8_t)ab;
+            cr = br;
+            cg = bg;
+            cb = bb;
+        }
+        return 0;
+    }
+    default:
+        return -1;
+    }
+}
+
+// Acumula una fila completa RGB8 en la fila destino correspondiente.
+static void rgb8_acumular_fila(uint32_t *fila_acc, const uint8_t *fila, int64_t src_w,
+                               const uint16_t *dx_lut, const int64_t *dx_end) {
+    int64_t sx = 0;
+    size_t i = 0;
+    while (sx < src_w) {
+        int dx = dx_lut[sx];
+        int64_t fin_sx = dx_end[dx];
+        size_t run = (fin_sx > sx) ? (size_t)(fin_sx - sx) : 1u;
+        size_t rem = (size_t)(src_w - sx);
+        uint32_t ar = 0, ag = 0, ab = 0;
+        size_t k = 0;
+        if (run > rem) run = rem;
+#if defined(ANACLETO_NEON) && defined(__aarch64__)
+        while (k + 16 <= run) {
+            size_t lim = k + 16384u;
+            if (lim > run) lim = run;
+            uint32x4_t vr = vdupq_n_u32(0);
+            uint32x4_t vg = vdupq_n_u32(0);
+            uint32x4_t vb = vdupq_n_u32(0);
+            for (; k + 16 <= lim; k += 16, i += 48) {
+                uint8x16x3_t px = vld3q_u8(fila + i);
+                vr = vpadalq_u16(vr, vpaddlq_u8(px.val[0]));
+                vg = vpadalq_u16(vg, vpaddlq_u8(px.val[1]));
+                vb = vpadalq_u16(vb, vpaddlq_u8(px.val[2]));
+            }
+            ar += vaddvq_u32(vr);
+            ag += vaddvq_u32(vg);
+            ab += vaddvq_u32(vb);
+        }
+#endif
+        for (; k + 4 <= run; k += 4, i += 12) {
+            ar += (uint32_t)fila[i] + fila[i + 3] + fila[i + 6] + fila[i + 9];
+            ag += (uint32_t)fila[i + 1] + fila[i + 4] + fila[i + 7] + fila[i + 10];
+            ab += (uint32_t)fila[i + 2] + fila[i + 5] + fila[i + 8] + fila[i + 11];
+        }
+        for (; k < run; k++, i += 3) {
+            ar += fila[i];
+            ag += fila[i + 1];
+            ab += fila[i + 2];
+        }
+        {
+            uint32_t *p = fila_acc + (size_t)dx * 3u;
+            p[0] += ar;
+            p[1] += ag;
+            p[2] += ab;
+        }
+        sx += (int64_t)run;
+    }
+}
+
+typedef struct {
+    int64_t src_w, src_h;
+    int dst_w, dst_h;
+    int es_png;  // 1: predictor 10..15 (byte de filtro por fila); 0: TIFF predictor 2
+    int filtro;
+    int64_t raw_fila_bytes;
+    int64_t row_pos;  // 0 = esperando byte de filtro (si es_png) o inicio de fila (TIFF)
+    int64_t sy;
+    uint8_t *fila_act;
+    uint8_t *fila_prev;
+    uint32_t *acc_global;
+    int dy0;  // fila destino inicial cubierta por acc_global (0 en el camino global)
+    const uint16_t *dx_lut;
+    const int64_t *dx_end;
+    const uint16_t *dy_lut;
+    uint32_t adler;
+    int calcular_adler;
+    int error;
+} PredEstado;
+
+static void pred_emitir_fila(PredEstado *ps, const uint8_t *src) {
+    uint32_t *fila_acc =
+        ps->acc_global + (size_t)(ps->dy_lut[ps->sy] - ps->dy0) * (size_t)ps->dst_w * 3u;
+    int f = ps->es_png ? ps->filtro : 1;
+    if (f == 0) {
+        rgb8_acumular_fila(fila_acc, src, ps->src_w, ps->dx_lut, ps->dx_end);
+        memcpy(ps->fila_prev, src, (size_t)ps->raw_fila_bytes);
+        ps->sy++;
+        ps->row_pos = 0;
+        return;
+    }
+    if (png_desfiltrar_fila_rgb8(ps->fila_act, src, ps->fila_prev, ps->raw_fila_bytes, f) != 0) {
+        ps->error = 1;
+        return;
+    }
+    rgb8_acumular_fila(fila_acc, ps->fila_act, ps->src_w, ps->dx_lut, ps->dx_end);
+    if (ps->es_png) {
+        uint8_t *tmp = ps->fila_prev;
+        ps->fila_prev = ps->fila_act;
+        ps->fila_act = tmp;
+    }
+    ps->sy++;
+    ps->row_pos = 0;
+}
+
+static void pred_consumir_bytes(PredEstado *ps, const uint8_t *buf, size_t n) {
+    size_t pos = 0;
+    if (ps->error || n == 0) return;
+    if (ps->calcular_adler) ps->adler = adler32_bloque(ps->adler, buf, n);
+    while (pos < n && !ps->error) {
+        if (ps->sy >= ps->src_h) {
+            ps->error = 1;
+            return;
+        }
+        if (ps->es_png && ps->row_pos == 0) {
+            int f = buf[pos++];
+            if (f > 4) {
+                ps->error = 1;
+                return;
+            }
+            ps->filtro = f;
+            // Si la fila entera viene contigua, desfiltra directo sin copiar antes.
+            if (n - pos >= (size_t)ps->raw_fila_bytes) {
+                pred_emitir_fila(ps, buf + pos);
+                pos += (size_t)ps->raw_fila_bytes;
+                continue;
+            }
+            ps->row_pos = 1;
+            if (pos >= n) break;
+        }
+        if (!ps->es_png && ps->row_pos == 0 && n - pos >= (size_t)ps->raw_fila_bytes) {
+            pred_emitir_fila(ps, buf + pos);
+            pos += (size_t)ps->raw_fila_bytes;
+            continue;
+        }
+        {
+            int64_t llenado = ps->es_png ? (ps->row_pos - 1) : ps->row_pos;
+            size_t falta = (size_t)(ps->raw_fila_bytes - llenado);
+            size_t toma = n - pos;
+            if (toma > falta) toma = falta;
+            memcpy(ps->fila_act + llenado, buf + pos, toma);
+            pos += toma;
+            llenado += (int64_t)toma;
+            ps->row_pos = ps->es_png ? (llenado + 1) : llenado;
+            if (llenado == ps->raw_fila_bytes) pred_emitir_fila(ps, ps->fila_act);
+        }
+    }
+}
+
+static void pred_consumir_cb(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_pos) {
+    (void)abs_pos;
+    pred_consumir_bytes(ctx, buf, n);
+}
+
+typedef struct {
+    TrozoOnda *t;
+    const uint8_t *win;
+    uint8_t *pre_bytes;
+    int calcular_adler;
+    int adler_listo;
+    uint32_t adler;
+    int fallo;
+} ResolverPredOnda;
+
+static void *trabajo_resolver_pred_onda(void *arg) {
+    ResolverPredOnda *w = arg;
+    TrozoOnda *t = w->t;
+    uint32_t ad_pre = 1, ad_clean = 1;
+    w->fallo = 0;
+    w->adler_listo = 0;
+    w->adler = 1;
+    w->pre_bytes = NULL;
+    if (t->largo == 0) {
+        w->adler_listo = 1;
+        return NULL;
+    }
+    if (t->pre_len > 0) {
+        if (!t->anillo16) {
+            w->fallo = 1;
+            return NULL;
+        }
+        if (t->pre_len <= PRED_PRE_PAR_MAX) {
+            uint8_t *pb = malloc(t->pre_len);
+            if (!pb) {
+                w->fallo = 1;
+                return NULL;
+            }
+            resolver_u16_bloque(t->anillo16 + 32768, pb, t->pre_len, w->win);
+            if (w->calcular_adler) ad_pre = adler32_bloque(1, pb, t->pre_len);
+            w->pre_bytes = pb;
+        } else {
+            // Prefijo grande: se resolverá por bloques en serie al consumir.
+            if (w->calcular_adler) return NULL;
+        }
+    }
+    if (t->clean_len > 0) {
+        if (!t->bytes) {
+            free(w->pre_bytes);
+            w->pre_bytes = NULL;
+            w->fallo = 1;
+            return NULL;
+        }
+        if (w->calcular_adler) ad_clean = adler32_bloque(1, t->bytes, t->clean_len);
+    }
+    if (w->calcular_adler) {
+        w->adler = t->pre_len > 0 ? adler32_combinar(ad_pre, ad_clean, t->clean_len) : ad_clean;
+        w->adler_listo = 1;
+    }
+    return NULL;
+}
+
+static void pred_volcar_salida(int dst_w, int dst_h, const uint32_t *acc_global,
+                               const uint32_t *cnt_x, const uint32_t *cnt_y,
+                               uint8_t *out_rgb) {
+    for (int dy = 0; dy < dst_h; dy++) {
+        uint64_t cy = cnt_y[dy];
+        const uint32_t *src_f = acc_global + (size_t)dy * (size_t)dst_w * 3u;
+        uint8_t *dst_f = out_rgb + (size_t)dy * (size_t)dst_w * 3u;
+        for (int dx = 0; dx < dst_w; dx++) {
+            uint64_t cnt = cy * (uint64_t)cnt_x[dx];
+            if (cnt == 0) {
+                dst_f[dx * 3] = dst_f[dx * 3 + 1] = dst_f[dx * 3 + 2] = 0;
+            } else {
+                uint64_t half = cnt / 2u;
+                dst_f[dx * 3] = (uint8_t)(((uint64_t)src_f[dx * 3] + half) / cnt);
+                dst_f[dx * 3 + 1] = (uint8_t)(((uint64_t)src_f[dx * 3 + 1] + half) / cnt);
+                dst_f[dx * 3 + 2] = (uint8_t)(((uint64_t)src_f[dx * 3 + 2] + half) / cnt);
+            }
+        }
+    }
+}
+
+typedef struct {
+    const TrozoOnda *ts;
+    const ResolverPredOnda *rs;
+    const uint64_t *offs;
+    size_t nc;
+    uint64_t inicio;
+    uint64_t fin;
+    PredEstado ps;
+    int fallo;
+} SegPredOnda;
+
+static int pred_leer_byte_en(const TrozoOnda *ts, const ResolverPredOnda *rs,
+                             const uint64_t *offs, size_t nc, uint64_t pos) {
+    for (size_t k = 0; k < nc; k++) {
+        uint64_t s0 = offs[k];
+        uint64_t s1 = s0 + ts[k].largo;
+        if (pos >= s0 && pos < s1) {
+            size_t rel = (size_t)(pos - s0);
+            if (rel < ts[k].pre_len) return rs[k].pre_bytes ? rs[k].pre_bytes[rel] : -1;
+            rel -= ts[k].pre_len;
+            return (ts[k].bytes && rel < ts[k].clean_len) ? ts[k].bytes[rel] : -1;
+        }
+    }
+    return -1;
+}
+
+static void *trabajo_seg_pred_onda(void *arg) {
+    SegPredOnda *sg = arg;
+    uint64_t cur = sg->inicio;
+    sg->fallo = 0;
+    for (size_t k = 0; k < sg->nc && cur < sg->fin; k++) {
+        uint64_t s0 = sg->offs[k];
+        uint64_t s1 = s0 + sg->ts[k].largo;
+        if (s1 <= cur) continue;
+        if (s0 >= sg->fin) break;
+        uint64_t a = cur > s0 ? cur : s0;
+        uint64_t b = sg->fin < s1 ? sg->fin : s1;
+        uint64_t rel0 = a - s0;
+        uint64_t rel1 = b - s0;
+        if (rel0 < (uint64_t)sg->ts[k].pre_len) {
+            size_t p0 = (size_t)rel0;
+            size_t p1 = rel1 < (uint64_t)sg->ts[k].pre_len ? (size_t)rel1 : sg->ts[k].pre_len;
+            if (!sg->rs[k].pre_bytes) {
+                sg->fallo = 1;
+                return NULL;
+            }
+            pred_consumir_bytes(&sg->ps, sg->rs[k].pre_bytes + p0, p1 - p0);
+        }
+        if (rel1 > (uint64_t)sg->ts[k].pre_len && !sg->ps.error) {
+            size_t c0 = rel0 > (uint64_t)sg->ts[k].pre_len
+                            ? (size_t)(rel0 - sg->ts[k].pre_len)
+                            : 0;
+            size_t c1 = (size_t)(rel1 - sg->ts[k].pre_len);
+            if (!sg->ts[k].bytes || c1 > sg->ts[k].clean_len) {
+                sg->fallo = 1;
+                return NULL;
+            }
+            pred_consumir_bytes(&sg->ps, sg->ts[k].bytes + c0, c1 - c0);
+        }
+        if (sg->ps.error) {
+            sg->fallo = 1;
+            return NULL;
+        }
+        cur = b;
+    }
+    if (cur != sg->fin || sg->ps.error) sg->fallo = 1;
+    return NULL;
+}
+
+// Camino de un solo pase por oleadas para streams RGB8 con predictor PNG/TIFF.
+static int inflar_rgb8_pred_ondas(const uint8_t *src, size_t n, const uint8_t *p, size_t m,
+                                  int crudo, int hilos, PredEstado *ps, uint64_t total_esperado,
+                                  const uint32_t *cnt_x, const uint32_t *cnt_y, uint8_t *out_rgb) {
+    size_t nc_max = (size_t)hilos;
+    size_t soltado = 0;
+    uint64_t bit_pos = 0;
+    uint64_t total = 0;
+    uint32_t adler = 1;
+    uint32_t adler_esperado = 0;
+    uint64_t stream_fila_bytes = (uint64_t)ps->raw_fila_bytes + (ps->es_png ? 1u : 0u);
+    uint8_t win[32768];
+    uint8_t (*wins)[32768] = NULL;
+    Decod *dec_pool[ONDA_HILOS_MAX + 1];
+    uint8_t *val_pool[ONDA_HILOS_MAX + 1];
+    uint8_t *anillo_pool[ONDA_HILOS_MAX];
+    uint8_t *seg_act_pool[ONDA_HILOS_MAX];
+    uint8_t *seg_prev_pool[ONDA_HILOS_MAX];
+    uint32_t *seg_acc_pool[ONDA_HILOS_MAX];
+    size_t seg_acc_cap[ONDA_HILOS_MAX];
+    OndaPool pool;
+    TrozoOnda ts[ONDA_HILOS_MAX];
+    ResolverPredOnda rs[ONDA_HILOS_MAX];
+    SegPredOnda segs[ONDA_HILOS_MAX];
+    uint64_t offs[ONDA_HILOS_MAX];
+    uint64_t fronteras[ONDA_HILOS_MAX + 1];
+    uint64_t sync_bytes[ONDA_HILOS_MAX + 1];
+    int ventana_ok = 0;
+    int visto_final = 0;
+    int r = -1;
+    size_t k;
+    size_t onda_trozo;
+    uint64_t est;
+
+    memset(&pool, 0, sizeof pool);
+    memset(dec_pool, 0, sizeof dec_pool);
+    memset(val_pool, 0, sizeof val_pool);
+    memset(anillo_pool, 0, sizeof anillo_pool);
+    memset(seg_act_pool, 0, sizeof seg_act_pool);
+    memset(seg_prev_pool, 0, sizeof seg_prev_pool);
+    memset(seg_acc_pool, 0, sizeof seg_acc_pool);
+    memset(seg_acc_cap, 0, sizeof seg_acc_cap);
+    memset(ts, 0, sizeof ts);
+    memset(rs, 0, sizeof rs);
+    memset(segs, 0, sizeof segs);
+
+    if (nc_max > ONDA_HILOS_MAX) nc_max = ONDA_HILOS_MAX;
+    if (nc_max < 2 || m < ONDA_MIN_STREAM) return -1;
+
+    // Acota el tamaño de cada tramo para mantener el pico de RAM de la oleada bajo.
+    est = total_esperado ? ((uint64_t)m * (6ull << 20)) / total_esperado : (uint64_t)ONDA_TROZO;
+    if (est < (256ull << 10)) est = 256ull << 10;
+    if (est > (2ull << 20)) est = 2ull << 20;
+    onda_trozo = (size_t)est;
+
+    wins = calloc(ONDA_HILOS_MAX, 32768u);
+    if (!wins) return -1;
+    memset(win, 0, sizeof win);
+    memset(ps->fila_prev, 0, (size_t)ps->raw_fila_bytes);
+    ps->filtro = 0;
+    ps->row_pos = 0;
+    ps->sy = 0;
+    ps->error = 0;
+    ps->calcular_adler = 0;
+    onda_pool_inicia(&pool, (int)nc_max);
+
+    while (!visto_final && bit_pos < (uint64_t)m * 8u) {
+        size_t byte_ini = (size_t)(bit_pos >> 3);
+        size_t resto = (byte_ini < m) ? (m - byte_ini) : 0;
+        size_t nc = nc_max;
+        uint64_t bit_fin_obj;
+        uint64_t bit_fin;
+        int ultima_onda;
+        size_t nfront;
+
+        if (resto == 0) break;
+        if (resto < onda_trozo * 2u) nc = 2;
+        if (nc > nc_max) nc = nc_max;
+        if (resto / onda_trozo + 1u < nc) nc = resto / onda_trozo + 1u;
+        if (nc < 2) nc = 2;
+
+        bit_fin_obj = bit_pos + (uint64_t)nc * (uint64_t)onda_trozo * 8u;
+        if (bit_fin_obj > (uint64_t)m * 8u) bit_fin_obj = (uint64_t)m * 8u;
+        ultima_onda = bit_fin_obj >= (uint64_t)m * 8u;
+        bit_fin = bit_fin_obj;
+
+        nfront = fronteras_onda(&pool, dec_pool, val_pool, p, m, bit_pos,
+                                ultima_onda ? bit_fin : bit_fin_obj, nc, fronteras,
+                                ultima_onda ? 0 : 1, &bit_fin);
+        if (!ultima_onda) {
+            if (nfront == 0 || bit_fin <= bit_pos) goto salir;
+            if (bit_fin >= (uint64_t)m * 8u) ultima_onda = 1;
+        }
+        if (nfront < 2) {
+            nfront = 1;
+            fronteras[0] = bit_pos;
+        }
+        nc = nfront;
+
+        for (k = 0; k < nc; k++) {
+            TrozoOnda *t = &ts[k];
+            trozo_onda_liberar(t);
+            memset(t, 0, sizeof *t);
+            t->src = p;
+            t->n = m;
+            t->inicio_bits = (k == 0) ? bit_pos : fronteras[k];
+            t->fin_bits = (k + 1u < nc) ? fronteras[k + 1u] : (ultima_onda ? 0 : bit_fin);
+            t->ultimo = ultima_onda && (k + 1u == nc);
+            t->crudo = crudo;
+            t->cap = total_esperado > total ? total_esperado - total : 0;
+            t->especulativo = (k != 0);
+            t->tiene_ventana = ventana_ok;
+            t->ventana = ventana_ok ? win : NULL;
+            if (!dec_pool[k]) dec_pool[k] = calloc(1, sizeof *dec_pool[k]);
+            if (!anillo_pool[k]) anillo_pool[k] = malloc(32768u + ANILLO_CAP);
+            t->dec_reuso = dec_pool[k];
+            t->anillo_reuso = anillo_pool[k];
+        }
+
+        if (nc == 1) {
+            if (decodificar_exacto_bytes(&ts[0])) goto salir;
+        } else if (lanzar_trozos_onda(&pool, ts, nc)) {
+            if (ts[0].fallo) goto salir;
+        }
+
+        // Costura en serie de fronteras y ventanas de 32 KB.
+        {
+            uint64_t prev_fin = bit_pos;
+            uint64_t base = total;
+            memcpy(wins[0], win, 32768u);
+            for (k = 0; k < nc; k++) {
+                TrozoOnda *t = &ts[k];
+                int skipped = 0;
+                if (k > 0 && prev_fin >= t->fin_bits && !t->ultimo && t->fin_bits != 0) {
+                    trozo_onda_liberar(t);
+                    t->especulativo = 0;
+                    t->inicio_bits = prev_fin;
+                    t->fin_real = prev_fin;
+                    t->largo = 0;
+                    t->pre_len = 0;
+                    t->clean_len = 0;
+                    t->fallo = 0;
+                    t->final_visto = 0;
+                    skipped = 1;
+                } else if (k > 0 && (t->fallo || t->inicio_bits != prev_fin || ts[k - 1u].fallo)) {
+                    uint64_t nf = 0;
+                    size_t j;
+                    int ult = t->ultimo;
+                    trozo_onda_liberar(t);
+                    t->especulativo = 0;
+                    t->inicio_bits = prev_fin;
+                    t->tiene_ventana = ventana_ok || base >= 32768u;
+                    t->ventana = t->tiene_ventana ? wins[k] : NULL;
+                    t->fallo = 0;
+                    t->tope = 0;
+                    t->final_visto = 0;
+                    t->pre_len = 0;
+                    t->clean_len = 0;
+                    for (j = k + 1u; j < nc; j++) {
+                        if (ts[j].inicio_bits > prev_fin) {
+                            nf = ts[j].inicio_bits;
+                            break;
+                        }
+                    }
+                    if (!nf) {
+                        if (!ultima_onda)
+                            nf = bit_fin;
+                        else
+                            ult = 1;
+                    }
+                    t->fin_bits = nf;
+                    t->ultimo = ult;
+                    if (decodificar_exacto_bytes(t)) goto salir;
+                } else if (t->fallo) {
+                    goto salir;
+                }
+                if (!skipped) {
+                    if (!t->final_visto && t->fin_real <= t->inicio_bits) goto salir;
+                    if (t->fin_real > (uint64_t)m * 8u) goto salir;
+                }
+                offs[k] = base;
+                if (base > total_esperado || t->largo > total_esperado - base) goto salir;
+                base += t->largo;
+                if (t->ultimo || t->final_visto) {
+                    adler_esperado = t->adler_esperado;
+                    visto_final = 1;
+                    cola_desde_u16(t, wins[k], win);
+                    prev_fin = t->fin_real;
+                    for (size_t j = k + 1u; j < nc; j++) trozo_onda_liberar(&ts[j]);
+                    nc = k + 1u;
+                    break;
+                }
+                if (k + 1u < nc) {
+                    cola_desde_u16(t, wins[k], wins[k + 1u]);
+                    if (base < 32768u) goto salir;
+                } else {
+                    cola_desde_u16(t, wins[k], win);
+                }
+                prev_fin = t->fin_real;
+            }
+            if (base >= 32768u) ventana_ok = 1;
+
+            // Resuelve prefijos simbólicos y Adler32 en paralelo.
+            for (k = 0; k < nc; k++) {
+                rs[k].t = &ts[k];
+                rs[k].win = wins[k];
+                rs[k].pre_bytes = NULL;
+                rs[k].calcular_adler = !crudo;
+                rs[k].adler_listo = 0;
+                rs[k].adler = 1;
+                rs[k].fallo = 0;
+            }
+            if (nc == 1)
+                trabajo_resolver_pred_onda(&rs[0]);
+            else
+                onda_pool_ejecutar(&pool, trabajo_resolver_pred_onda, rs, sizeof rs[0], 0, (int)nc);
+
+            int todos_listos = 1;
+            for (k = 0; k < nc; k++) {
+                if (rs[k].fallo) goto salir;
+                if (ts[k].pre_len > 0 && !rs[k].pre_bytes) todos_listos = 0;
+                if (!crudo && !rs[k].adler_listo) todos_listos = 0;
+            }
+
+            // Divide la oleada en filas de sincronía (TIFF: cualquiera; PNG: filtro 0 o 1,
+            // que no dependen de la fila anterior) para desfiltrar y reducir en paralelo.
+            size_t n_segs = 1;
+            sync_bytes[0] = total;
+            if (todos_listos && nc > 1 && base > total) {
+                uint64_t prev_sync = total;
+                for (k = 1; k < nc; k++) {
+                    uint64_t s0 = offs[k];
+                    uint64_t s1 = s0 + ts[k].largo;
+                    uint64_t rem = s0 % stream_fila_bytes;
+                    uint64_t cand = rem ? (s0 + stream_fila_bytes - rem) : s0;
+                    if (cand <= prev_sync) {
+                        uint64_t r2 = prev_sync % stream_fila_bytes;
+                        cand = prev_sync + (stream_fila_bytes - r2);
+                    }
+                    if (!ps->es_png) {
+                        if (cand < s1 && cand < base) {
+                            sync_bytes[n_segs++] = cand;
+                            prev_sync = cand;
+                        }
+                    } else {
+                        for (int intentos = 0; intentos < 32 && cand < s1 && cand < base;
+                             intentos++, cand += stream_fila_bytes) {
+                            int fb = pred_leer_byte_en(ts, rs, offs, nc, cand);
+                            if (fb == 0 || fb == 1) {
+                                sync_bytes[n_segs++] = cand;
+                                prev_sync = cand;
+                                break;
+                            }
+                            if (fb < 0 || fb > 4) break;
+                        }
+                    }
+                }
+            }
+            sync_bytes[n_segs] = base;
+
+            if (todos_listos && n_segs > 1) {
+                for (size_t s = 0; s < n_segs; s++) {
+                    SegPredOnda *sg = &segs[s];
+                    uint64_t b0 = sync_bytes[s];
+                    uint64_t b1 = sync_bytes[s + 1];
+                    int64_t sy0 = (int64_t)(b0 / stream_fila_bytes);
+                    int64_t sy1 = (int64_t)((b1 - 1u) / stream_fila_bytes);
+                    if (sy0 >= ps->src_h) sy0 = ps->src_h - 1;
+                    if (sy1 >= ps->src_h) sy1 = ps->src_h - 1;
+                    int dy0 = ps->dy_lut[sy0];
+                    int dy1 = ps->dy_lut[sy1];
+                    size_t need = (size_t)(dy1 - dy0 + 1) * (size_t)ps->dst_w * 3u;
+                    if (need > seg_acc_cap[s]) {
+                        uint32_t *na = realloc(seg_acc_pool[s], need * sizeof *na);
+                        if (!na) goto salir;
+                        seg_acc_pool[s] = na;
+                        seg_acc_cap[s] = need;
+                    }
+                    memset(seg_acc_pool[s], 0, need * sizeof *seg_acc_pool[s]);
+                    if (s > 0) {
+                        if (!seg_act_pool[s]) seg_act_pool[s] = malloc((size_t)ps->raw_fila_bytes);
+                        if (!seg_prev_pool[s]) seg_prev_pool[s] = malloc((size_t)ps->raw_fila_bytes);
+                        if (!seg_act_pool[s] || !seg_prev_pool[s]) goto salir;
+                    }
+                    sg->ts = ts;
+                    sg->rs = rs;
+                    sg->offs = offs;
+                    sg->nc = nc;
+                    sg->inicio = b0;
+                    sg->fin = b1;
+                    sg->fallo = 0;
+                    sg->ps = *ps;
+                    sg->ps.acc_global = seg_acc_pool[s];
+                    sg->ps.dy0 = dy0;
+                    sg->ps.calcular_adler = 0;
+                    sg->ps.error = 0;
+                    if (s > 0) {
+                        sg->ps.fila_act = seg_act_pool[s];
+                        sg->ps.fila_prev = seg_prev_pool[s];
+                        sg->ps.filtro = 0;
+                        sg->ps.row_pos = 0;
+                        sg->ps.sy = sy0;
+                    }
+                }
+                onda_pool_ejecutar(&pool, trabajo_seg_pred_onda, segs, sizeof segs[0], 0,
+                                   (int)n_segs);
+                for (size_t s = 0; s < n_segs; s++) {
+                    if (segs[s].fallo || segs[s].ps.error) goto salir;
+                    int dy0 = segs[s].ps.dy0;
+                    int64_t sy1 = (int64_t)((segs[s].fin - 1u) / stream_fila_bytes);
+                    if (sy1 >= ps->src_h) sy1 = ps->src_h - 1;
+                    int nrows = ps->dy_lut[sy1] - dy0 + 1;
+                    uint32_t *dst_f = ps->acc_global + (size_t)dy0 * (size_t)ps->dst_w * 3u;
+                    const uint32_t *src_f = seg_acc_pool[s];
+                    size_t elems = (size_t)nrows * (size_t)ps->dst_w * 3u;
+                    for (size_t i = 0; i < elems; i++) dst_f[i] += src_f[i];
+                }
+                // Hereda el estado final del último segmento para la siguiente oleada.
+                {
+                    const PredEstado *ult = &segs[n_segs - 1].ps;
+                    ps->filtro = ult->filtro;
+                    ps->row_pos = ult->row_pos;
+                    ps->sy = ult->sy;
+                    if (ult->row_pos > 0) {
+                        int64_t llen = ps->es_png ? (ult->row_pos - 1) : ult->row_pos;
+                        if (llen > 0) memcpy(ps->fila_act, ult->fila_act, (size_t)llen);
+                    }
+                    memcpy(ps->fila_prev, ult->fila_prev, (size_t)ps->raw_fila_bytes);
+                }
+                for (k = 0; k < nc; k++) {
+                    if (!crudo) adler = adler32_combinar(adler, rs[k].adler, ts[k].largo);
+                    free(rs[k].pre_bytes);
+                    rs[k].pre_bytes = NULL;
+                    trozo_onda_liberar(&ts[k]);
+                }
+            } else {
+                // Respaldo en serie dentro de la oleada (p. ej. PNG todo Paeth/Up).
+                for (k = 0; k < nc; k++) {
+                    TrozoOnda *t = &ts[k];
+                    ResolverPredOnda *w = &rs[k];
+                    if (t->pre_len > 0) {
+                        if (w->pre_bytes) {
+                            pred_consumir_bytes(ps, w->pre_bytes, t->pre_len);
+                            free(w->pre_bytes);
+                            w->pre_bytes = NULL;
+                        } else {
+                            uint8_t tmp[32768];
+                            uint64_t hecho = 0;
+                            uint32_t ad_pre = 1;
+                            const uint16_t *sim = t->anillo16 + 32768;
+                            while (hecho < (uint64_t)t->pre_len && !ps->error) {
+                                size_t chunk = (size_t)((uint64_t)t->pre_len - hecho);
+                                if (chunk > sizeof tmp) chunk = sizeof tmp;
+                                resolver_u16_bloque(sim + hecho, tmp, chunk, w->win);
+                                if (!crudo) ad_pre = adler32_bloque(ad_pre, tmp, chunk);
+                                pred_consumir_bytes(ps, tmp, chunk);
+                                hecho += chunk;
+                            }
+                            if (!crudo) {
+                                uint32_t ad_clean =
+                                    t->clean_len > 0 ? adler32_bloque(1, t->bytes, t->clean_len)
+                                                     : 1u;
+                                w->adler = adler32_combinar(ad_pre, ad_clean, t->clean_len);
+                                w->adler_listo = 1;
+                            }
+                        }
+                    }
+                    if (t->clean_len > 0 && !ps->error)
+                        pred_consumir_bytes(ps, t->bytes, t->clean_len);
+                    if (ps->error) goto salir;
+                    if (!crudo) {
+                        if (!w->adler_listo) goto salir;
+                        adler = adler32_combinar(adler, w->adler, t->largo);
+                    }
+                    trozo_onda_liberar(t);
+                }
+            }
+            total = base;
+            bit_pos = prev_fin;
+        }
+
+        if (!crudo && n >= (64u << 20)) {
+            size_t cur = (size_t)(p - src) + (size_t)(bit_pos >> 3);
+            if (cur > soltado) {
+                soltar_src_apple(src, n, soltado, cur);
+                soltado = cur;
+            }
+        }
+        if (ultima_onda) break;
+        if ((size_t)(bit_pos >> 3) <= byte_ini) goto salir;
+    }
+
+    if (total != total_esperado || ps->sy != ps->src_h || ps->row_pos != 0 || ps->error)
+        goto salir;
+    if (!crudo && adler != adler_esperado) goto salir;
+
+    pred_volcar_salida(ps->dst_w, ps->dst_h, ps->acc_global, cnt_x, cnt_y, out_rgb);
+    r = 0;
+
+salir:
+    onda_pool_destruir(&pool);
+    for (k = 0; k < ONDA_HILOS_MAX; k++) {
+        free(rs[k].pre_bytes);
+        rs[k].pre_bytes = NULL;
+        trozo_onda_liberar(&ts[k]);
+        free(anillo_pool[k]);
+        free(seg_act_pool[k]);
+        free(seg_prev_pool[k]);
+        free(seg_acc_pool[k]);
+    }
+    for (k = 0; k < ONDA_HILOS_MAX + 1u; k++) {
+        if (dec_pool[k]) {
+            free(dec_pool[k]->marcas);
+            free(dec_pool[k]);
+        }
+        free(val_pool[k]);
+    }
+    free(wins);
+    return r;
+}
+
+int inflar_paralelo_rgb8_pred_reducir(const uint8_t *src, size_t n, int crudo, int hilos,
+                                      int64_t src_w, int64_t src_h, int predictor,
+                                      int dst_w, int dst_h, uint8_t *out_rgb) {
+    if (predictor == 0 || predictor == 1)
+        return inflar_paralelo_rgb8_reducir(src, n, crudo, hilos, src_w, src_h, dst_w, dst_h,
+                                            out_rgb);
+    if (predictor != 2 && !(predictor >= 10 && predictor <= 15)) return -1;
+    if (!src || !out_rgb || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return -1;
+    if (dst_w > 65535 || dst_h > 65535) return -1;
+    uint64_t max_bx = (uint64_t)src_w / (uint64_t)dst_w + 2u;
+    uint64_t max_by = (uint64_t)src_h / (uint64_t)dst_h + 2u;
+    if (max_bx > 4096u || max_by > 4096u || max_bx * max_by * 255u > UINT32_MAX) return -1;
+    if ((uint64_t)src_w > UINT64_MAX / 3u) return -1;
+    uint64_t raw_fila_bytes = (uint64_t)src_w * 3u;
+    if (raw_fila_bytes > PRED_MAX_FILA) return -1;
+    int es_png = predictor >= 10;
+    uint64_t stream_fila_bytes = raw_fila_bytes + (es_png ? 1u : 0u);
+    if ((uint64_t)src_h > UINT64_MAX / stream_fila_bytes) return -1;
+    uint64_t total_esperado = stream_fila_bytes * (uint64_t)src_h;
+
+    const uint8_t *p = src;
+    size_t m = n;
+    if (!crudo && cabecera_zlib(&p, &m)) return -1;
+
+    uint16_t *dx_lut = malloc((size_t)src_w * sizeof *dx_lut);
+    uint16_t *dy_lut = malloc((size_t)src_h * sizeof *dy_lut);
+    uint32_t *cnt_x = calloc((size_t)dst_w, sizeof *cnt_x);
+    uint32_t *cnt_y = calloc((size_t)dst_h, sizeof *cnt_y);
+    int64_t *dx_end = malloc((size_t)dst_w * sizeof *dx_end);
+    uint32_t *acc_global = calloc((size_t)dst_h * (size_t)dst_w * 3u, sizeof *acc_global);
+    uint8_t *fila_act = malloc((size_t)raw_fila_bytes);
+    uint8_t *fila_prev = calloc((size_t)raw_fila_bytes, 1);
+    int res = -1;
+
+    if (!dx_lut || !dy_lut || !cnt_x || !cnt_y || !dx_end || !acc_global ||
+        !fila_act || !fila_prev)
+        goto fin_pred;
+
+    for (int64_t x = 0; x < src_w; x++) {
+        uint16_t dx = (uint16_t)((uint64_t)x * (uint64_t)dst_w / (uint64_t)src_w);
+        if (dx >= dst_w) dx = (uint16_t)(dst_w - 1);
+        dx_lut[x] = dx;
+        cnt_x[dx]++;
+    }
+    for (int64_t y = 0; y < src_h; y++) {
+        uint16_t dy = (uint16_t)((uint64_t)y * (uint64_t)dst_h / (uint64_t)src_h);
+        if (dy >= dst_h) dy = (uint16_t)(dst_h - 1);
+        dy_lut[y] = dy;
+        cnt_y[dy]++;
+    }
+    {
+        int64_t acum = 0;
+        for (int dx = 0; dx < dst_w; dx++) {
+            acum += cnt_x[dx];
+            dx_end[dx] = acum;
+        }
+    }
+
+    PredEstado ps;
+    memset(&ps, 0, sizeof ps);
+    ps.src_w = src_w;
+    ps.src_h = src_h;
+    ps.dst_w = dst_w;
+    ps.dst_h = dst_h;
+    ps.es_png = es_png;
+    ps.raw_fila_bytes = (int64_t)raw_fila_bytes;
+    ps.fila_act = fila_act;
+    ps.fila_prev = fila_prev;
+    ps.acc_global = acc_global;
+    ps.dx_lut = dx_lut;
+    ps.dx_end = dx_end;
+    ps.dy_lut = dy_lut;
+
+    if (hilos > 1 && m >= ONDA_MIN_STREAM) {
+        if (inflar_rgb8_pred_ondas(src, n, p, m, crudo, hilos, &ps, total_esperado,
+                                   cnt_x, cnt_y, out_rgb) == 0) {
+            res = 0;
+            goto fin_pred;
+        }
+    }
+
+    // Respaldo secuencial en streaming con los mismos dos búferes de fila.
+    memset(acc_global, 0, (size_t)dst_h * (size_t)dst_w * 3u * sizeof *acc_global);
+    memset(fila_prev, 0, (size_t)raw_fila_bytes);
+    ps.filtro = 0;
+    ps.row_pos = 0;
+    ps.sy = 0;
+    ps.adler = 1;
+    ps.calcular_adler = !crudo;
+    ps.error = 0;
+    {
+        Tramo t_seq;
+        memset(&t_seq, 0, sizeof t_seq);
+        t_seq.src = p;
+        t_seq.n = m;
+        t_seq.cap = total_esperado;
+        t_seq.inicio_bits = 0;
+        t_seq.fin_bits = 0;
+        t_seq.ultimo = 1;
+        t_seq.crudo = crudo;
+        t_seq.fase = 3;
+        t_seq.consumir = pred_consumir_cb;
+        t_seq.consumir_ctx = &ps;
+        if (decodificar_tramo(&t_seq) == 0 && t_seq.largo == total_esperado &&
+            ps.sy == src_h && ps.row_pos == 0 && !ps.error &&
+            (crudo || ps.adler == t_seq.adler_esperado)) {
+            pred_volcar_salida(dst_w, dst_h, acc_global, cnt_x, cnt_y, out_rgb);
+            res = 0;
+        }
+    }
+
+fin_pred:
+    // ps.fila_act/ps.fila_prev pudieron intercambiarse; liberamos los originales.
+    free(fila_prev);
+    free(fila_act);
+    free(acc_global);
+    free(dx_end);
+    free(cnt_y);
+    free(cnt_x);
+    free(dy_lut);
+    free(dx_lut);
+    return res;
+}
+
 #ifdef ANACLETO_PRUEBAS
 // Solo para las pruebas: copia una repetición LZ77 con el camino rápido del
 // inflador. 'd' ya tiene 'dist' bytes válidos delante; 'pos' es la posición de

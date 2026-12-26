@@ -93,6 +93,7 @@ struct EntrePaso {
     float alfa;
     const MascaraSuave *mascara;
     int aislado;
+    int knockout;
     EntrePaso *siguiente;  // para que el intérprete anide grupos como una pila
 };
 
@@ -179,6 +180,15 @@ void trans_mezcla(LienzoTrans *destino, const LienzoTrans *fuente, int x, int y,
 // Lo mismo con lienzos en coma flotante.
 void trans_mezcla_f(LienzoF *destino, const LienzoF *fuente, int x, int y,
                     ModoFusion modo, float alfa, const MascaraSuave *mascara);
+
+// Compone un elemento dentro de un grupo knockout (ISO 32000-1 §11.4.6):
+// combina el elemento (con forma `forma` o el alfa de `elemento` si es NULL, y
+// opacidad escalar `opacidad` en 0..1) contra `fondo_inicial` (NULL si el grupo
+// es aislado /I true), y mezcla con el acumulado `destino` según la forma.
+void trans_knockout_mezcla(LienzoTrans *destino, const LienzoTrans *fondo_inicial,
+                           const LienzoTrans *elemento, const MascaraSuave *forma,
+                           int x, int y, ModoFusion modo, float opacidad,
+                           const MascaraSuave *mascara);
 
 // ------------------------------------------------------------------ grupos
 

@@ -31,6 +31,10 @@ typedef struct {
     int n_grupos;
     char fusiones[8][32];
     double alfas[8];
+    int aislados[8];
+    int knockouts[8];
+    int con_mascara[8];
+    int n_ko_on, n_ko_off;
 
     int ultima_regla;
     Color ultimo_color;
@@ -49,6 +53,15 @@ typedef struct {
     int n_textos;
 
     int ultimo_ancho, ultimo_alto, ultimos_componentes, ultimo_bpc;
+    int ultimo_n_filtros;
+    char ultimos_filtros[4][32];
+    Color ultimo_color_trazo;
+    double ultimo_grosor_trazo, ultimo_interletra, ultimo_interpalabra, ultimo_escala_h;
+    int ultimo_extremo_trazo, ultimo_union_trazo;
+    double ultima_inglete_trazo;
+    int ultimo_hay_heredado;
+    Color ultimo_relleno_heredado, ultimo_trazo_heredado;
+    double ultimo_grosor_heredado;
 
     Segmento segmentos[256];
     int n_segmentos;
@@ -120,6 +133,14 @@ static void cb_texto(void *ctx, const Texto *texto, const Clip *clip) {
     g->ultimo_tamano = texto->tamano;
     g->ultima_matriz = texto->matriz;
     g->ultimo_modo_render = texto->modo_render;
+    g->ultimo_color_trazo = texto->color_trazo;
+    g->ultimo_grosor_trazo = texto->grosor_trazo;
+    g->ultimo_extremo_trazo = texto->extremo_trazo;
+    g->ultimo_union_trazo = texto->union_trazo;
+    g->ultima_inglete_trazo = texto->inglete_trazo;
+    g->ultimo_interletra = texto->interletra;
+    g->ultimo_interpalabra = texto->interpalabra;
+    g->ultimo_escala_h = texto->escala_h;
     g->ultimo_texto_n = texto->n < sizeof g->ultimo_texto - 1
                             ? texto->n
                             : sizeof g->ultimo_texto - 1;
@@ -136,6 +157,11 @@ static void cb_imagen(void *ctx, const ImagenPintada *imagen, const Clip *clip) 
     g->ultimo_alto = imagen->alto;
     g->ultimos_componentes = imagen->componentes;
     g->ultimo_bpc = imagen->bpc;
+    g->ultimo_n_filtros = imagen->n_filtros;
+    for (int i = 0; i < imagen->n_filtros && i < 4; i++) {
+        snprintf(g->ultimos_filtros[i], sizeof g->ultimos_filtros[0], "%s",
+                 imagen->filtros[i] ? imagen->filtros[i] : "");
+    }
 }
 
 static void cb_sombreado(void *ctx, const Sombreado *sombreado, const Clip *clip) {
@@ -164,7 +190,16 @@ static void cb_grupo_inicio(void *ctx, const Grupo *grupo) {
         snprintf(g->fusiones[g->n_grupos], sizeof g->fusiones[0], "%s",
                  grupo->fusion ? grupo->fusion : "");
         g->alfas[g->n_grupos] = grupo->alfa;
+        g->aislados[g->n_grupos] = grupo->aislado;
+        g->knockouts[g->n_grupos] = grupo->knockout;
+        g->con_mascara[g->n_grupos] = grupo->mascara != NULL;
         g->n_grupos++;
+    }
+    if (grupo) {
+        g->ultimo_hay_heredado = grupo->hay_estado_heredado;
+        g->ultimo_relleno_heredado = grupo->relleno_heredado;
+        g->ultimo_trazo_heredado = grupo->trazo_heredado;
+        g->ultimo_grosor_heredado = grupo->grosor_heredado;
     }
     g->grupos_abiertos++;
     if (g->grupos_abiertos > g->grupos_max) g->grupos_max = g->grupos_abiertos;
@@ -173,6 +208,12 @@ static void cb_grupo_inicio(void *ctx, const Grupo *grupo) {
 static void cb_grupo_fin(void *ctx) {
     Grabador *g = (Grabador *)ctx;
     g->grupos_abiertos--;
+}
+
+static void cb_grupo_knockout(void *ctx, int k) {
+    Grabador *g = (Grabador *)ctx;
+    if (k) g->n_ko_on++;
+    else g->n_ko_off++;
 }
 
 static Dispositivo dispositivo_grabador(void) {
@@ -187,6 +228,7 @@ static Dispositivo dispositivo_grabador(void) {
     d.grupo_inicio = cb_grupo_inicio;
     d.grupo_fin = cb_grupo_fin;
     d.rellenar_patron = cb_rellenar_patron;
+    d.grupo_knockout = cb_grupo_knockout;
     return d;
 }
 
@@ -398,15 +440,20 @@ static void prueba_texto_recorte(void) {
 static void prueba_indexado(void) {
     Grabador g;
     memset(&g, 0, sizeof g);
-    // hival negativo se acota a 0: el índice 0 sí puede leer la primera entrada.
+    // hival negativo se acota a 0: el índice 0 lee la primera entrada.
     ejecuta(&g, "[/Indexed /DeviceRGB -1 <FF0000>] cs 0 sc 0 0 m f", NULL);
     comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0),
               "indexado: hival negativo se acota");
-    // Un índice negativo no debe indexar la paleta (antes desbordaba el offset).
+    // ISO 32000-1 §8.6.6.3: índice negativo se acota a 0 (primera entrada).
     ejecuta(&g, "[/Indexed /DeviceRGB -1 <FF0000>] cs -1 sc 0 0 m f", NULL);
-    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0) &&
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0) &&
                       cerca(g.ultimo_color.b, 0),
-              "indexado: índice negativo no toca la paleta");
+              "indexado: índice negativo se acota a 0");
+    // ISO 32000-1 §8.6.6.3: índice por encima de hival se acota a hival.
+    ejecuta(&g, "[/Indexed /DeviceRGB 2 <FF000000FF000000FF>] cs 17 sc 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0) &&
+                      cerca(g.ultimo_color.b, 1),
+              "indexado: índice > hival se acota a hival");
 }
 
 static void prueba_indexado_hival_alto(void) {
@@ -774,6 +821,285 @@ static void prueba_curva_recta_y_guion(void) {
               "guion y recorte: ejecuta d, [] d y W n");
 }
 
+static void prueba_color_inicial_y_patron_cs(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    // Indexed sin sc -> entrada 0 (rojo).
+    ejecuta(&g, "0 1 0 rg [/Indexed /DeviceRGB 1 <FF00000000FF>] cs 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 0),
+              "color_inicial: Indexed toma entrada 0");
+    // DeviceCMYK sin sc -> 0,0,0,1 (negro).
+    ejecuta(&g, "1 1 1 rg /DeviceCMYK cs 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0) &&
+                      cerca(g.ultimo_color.b, 0),
+              "color_inicial: DeviceCMYK inicia en negro");
+    // DeviceRGB sin sc -> 0,0,0 y limpia hay_patron_r.
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "1 0 0 rg /Pattern cs /P scn /DeviceRGB cs 0 0 m f", NULL);
+    comprueba(&g, g.n_patron == 0 && g.n_rellenar == 1 &&
+                      cerca(g.ultimo_color.r, 0) && cerca(g.ultimo_color.g, 0) &&
+                      cerca(g.ultimo_color.b, 0),
+              "color_inicial: cs no-Pattern limpia hay_patron_r");
+    // Separation sin scn -> tinte 1.0 (aquí, inline sin color_cache -> 1).
+    memset(&g, 0, sizeof g);
+    ejecuta(&g, "0 0 0 rg [/Separation /Tinta /DeviceRGB] cs 0 0 m f", NULL);
+    comprueba(&g, cerca(g.ultimo_color.r, 1) && cerca(g.ultimo_color.g, 1) &&
+                      cerca(g.ultimo_color.b, 1),
+              "color_inicial: Separation inicia en 1.0");
+}
+
+static void prueba_recorte_solapado_y_patron_texto(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    int r = ejecuta(&g,
+                    "q BT 7 Tr /F1 100 Tf 0 0 Td (A) Tj 50 0 Td (A) Tj ET "
+                    "0 0 200 200 re f Q",
+                    NULL);
+    comprueba(&g, r == A_OK, "recorte_solapado: estado");
+    comprueba(&g, g.n_recortar == 1, "recorte_solapado: un solo recorte en ET");
+    comprueba(&g, g.n_clips == 1 && g.clips[0] == 1,
+              "recorte_solapado: el relleno recibe un clip unido");
+
+    // Texto con patrón de relleno (Tr 0) llama a rellenar_patron y no a texto.
+    memset(&g, 0, sizeof g);
+    r = ejecuta(&g, "0.5 0.5 0.5 rg /Pattern cs /P scn BT /F1 100 Tf 0 0 Td (A) Tj ET",
+                NULL);
+    comprueba(&g, r == A_OK, "texto_patron: estado");
+    comprueba(&g, g.n_patron == 1 && g.n_texto == 0,
+              "texto_patron: Tr 0 usa rellenar_patron");
+
+    // Tr 2 con patrón rellena con patrón y traza con modo_render = 1.
+    memset(&g, 0, sizeof g);
+    r = ejecuta(&g, "0.5 0.5 0.5 rg /Pattern cs /P scn BT /F1 100 Tf 2 Tr 0 0 Td (A) Tj ET",
+                NULL);
+    comprueba(&g, r == A_OK && g.n_patron == 1 && g.n_texto == 1 &&
+                      g.ultimo_modo_render == 1,
+              "texto_patron: Tr 2 rellena con patrón y traza");
+}
+
+static void prueba_pdf_iso_wave1c(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[32] = {0};
+    salida_texto(&s, "%%PDF-1.7\n");
+    off[1] = s.n;
+    salida_texto(&s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R "
+                     "/OCProperties << /OCGs [10 0 R 11 0 R] /D << /ON [10 0 R] /OFF [11 0 R] >> >> >>\nendobj\n");
+    off[2] = s.n;
+    salida_texto(&s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s.n;
+    salida_texto(&s, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+                     "/Resources 5 0 R /Contents 4 0 R >>\nendobj\n");
+    // 1) bm_lista: /A=[/Inventado /Multiply], /B=[/Compatible /Multiply], /C=[/Foo /Bar]
+    // 2) smask_solape: /SM gs f f -> 2 grupos separados con máscara
+    // 3) relleno_trazo: /CA50 gs re B -> grupo knockout no aislado + callback
+    // 4) ocmd: /AnyOn visible, /AllOn oculto, /VE_V visible, /VE_H oculto
+    // 5) capa_xobject: /FmOff y /ImOff con /OC apuntando a OCG OFF no dibujan
+    // 6) vertical_tj: /FV con /Identity-V desplaza -3000 en Y (+600 con Tf=200)
+    // 7) form sin /Resources heredando color vs form autocontenido grande
+    static const char cont[] =
+        "/A gs 0 0 10 10 re f "
+        "/B gs 0 0 10 10 re f "
+        "/C gs 0 0 10 10 re f "
+        "q /SM gs 0 0 10 10 re f 5 5 10 10 re f Q "
+        "q /CA50 gs 0 0 10 10 re B Q "
+        "/OC /P_AnyOn BDC 0 0 1 1 re f EMC "
+        "/OC /P_AllOn BDC 0 0 1 1 re f EMC "
+        "/OC /P_VEV BDC 0 0 1 1 re f EMC "
+        "/OC /P_VEH BDC 0 0 1 1 re f EMC "
+        "/FmOff Do /ImOff Do "
+        "BT /FV 200 Tf 100 -224 Td [<0001> -3000 <0001>] TJ ET";
+    off[4] = s.n;
+    salida_texto(&s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof cont - 1, cont);
+    off[5] = s.n;
+    salida_texto(&s, "5 0 obj\n<< /ExtGState << /A 6 0 R /B 7 0 R /C 8 0 R /SM 9 0 R /CA50 16 0 R >> "
+                     "/Properties << /P_AnyOn 12 0 R /P_AllOn 13 0 R /P_VEV 14 0 R /P_VEH 15 0 R >> "
+                     "/XObject << /FmOff 18 0 R /ImOff 19 0 R >> "
+                     "/Font << /FV 20 0 R >> >>\nendobj\n");
+    off[6] = s.n;
+    salida_texto(&s, "6 0 obj\n<< /Type /ExtGState /BM [/Inventado /Multiply] >>\nendobj\n");
+    off[7] = s.n;
+    salida_texto(&s, "7 0 obj\n<< /Type /ExtGState /BM [/Compatible /Multiply] >>\nendobj\n");
+    off[8] = s.n;
+    salida_texto(&s, "8 0 obj\n<< /Type /ExtGState /BM [/Foo /Bar] >>\nendobj\n");
+    off[9] = s.n;
+    salida_texto(&s, "9 0 obj\n<< /Type /ExtGState /SMask << /S /Luminosity /G 17 0 R >> >>\nendobj\n");
+    off[10] = s.n;
+    salida_texto(&s, "10 0 obj\n<< /Type /OCG /Name (ON) >>\nendobj\n");
+    off[11] = s.n;
+    salida_texto(&s, "11 0 obj\n<< /Type /OCG /Name (OFF) >>\nendobj\n");
+    off[12] = s.n;
+    salida_texto(&s, "12 0 obj\n<< /Type /OCMD /OCGs [10 0 R 11 0 R] /P /AnyOn >>\nendobj\n");
+    off[13] = s.n;
+    salida_texto(&s, "13 0 obj\n<< /Type /OCMD /OCGs [10 0 R 11 0 R] /P /AllOn >>\nendobj\n");
+    off[14] = s.n;
+    salida_texto(&s, "14 0 obj\n<< /Type /OCMD /VE [/And 10 0 R [/Not 11 0 R] [/Desconocido 11 0 R]] >>\nendobj\n");
+    off[15] = s.n;
+    salida_texto(&s, "15 0 obj\n<< /Type /OCMD /VE [/Or 11 0 R [/And 10 0 R 11 0 R]] >>\nendobj\n");
+    off[16] = s.n;
+    salida_texto(&s, "16 0 obj\n<< /Type /ExtGState /ca 0.5 /CA 0.4 >>\nendobj\n");
+    static const char mstr[] = "0.5 g 0 0 100 100 re f";
+    off[17] = s.n;
+    salida_texto(&s, "17 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+                     "/Resources << >> /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof mstr - 1, mstr);
+    static const char fmoff[] = "1 0 0 rg 0 0 100 100 re f";
+    off[18] = s.n;
+    salida_texto(&s, "18 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+                     "/OC 11 0 R /Resources << >> /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof fmoff - 1, fmoff);
+    off[19] = s.n;
+    salida_texto(&s, "19 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+                     "/BitsPerComponent 8 /ColorSpace /DeviceRGB /OC 11 0 R /Length 3 >>\n"
+                     "stream\nabc\nendstream\nendobj\n");
+    off[20] = s.n;
+    salida_texto(&s, "20 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /Caja "
+                     "/Encoding /Identity-V /DescendantFonts [21 0 R] >>\nendobj\n");
+    off[21] = s.n;
+    salida_texto(&s, "21 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Caja "
+                     "/DW 1000 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>\nendobj\n");
+    size_t inicio = s.n;
+    salida_texto(&s, "xref\n0 22\n0000000000 65535 f \n");
+    for (int i = 1; i <= 21; i++) salida_texto(&s, "%010zu 00000 n \n", off[i]);
+    salida_texto(&s, "trailer\n<< /Size 22 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                 inicio);
+
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "iso_wave1c: pdf temporal");
+    if (!listo) return;
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);
+    comprueba(&g, e == A_OK && doc != NULL, "iso_wave1c: abrir pdf");
+    if (!doc) return;
+    PdfPagina *pag = pdf_pagina(doc, 1);
+    comprueba(&g, pag != NULL, "iso_wave1c: pagina 1");
+    if (pag) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pag, &d, &g);
+        comprueba(&g, e == A_OK, "iso_wave1c: ejecutar");
+        // Grupos: [0]=Multiply (/A), [1]=SMask fill1, [2]=SMask fill2, [3]=KO B
+        // (/B y /C son Normal -> no abren grupo).
+        comprueba(&g, g.n_grupos == 4, "bm_lista+smask_solape+ko: 4 grupos");
+        if (g.n_grupos == 4) {
+            comprueba(&g, strcmp(g.fusiones[0], "Multiply") == 0,
+                      "bm_lista: salta /Inventado y toma /Multiply");
+            comprueba(&g, g.con_mascara[1] == 1 && g.con_mascara[2] == 1,
+                      "smask_solape: cada relleno abre su propio grupo con máscara");
+            comprueba(&g, g.knockouts[3] == 1 && g.aislados[3] == 0,
+                      "relleno_trazo: B con transparencia abre knockout no aislado");
+        }
+        comprueba(&g, g.n_ko_on == 1 && g.n_ko_off == 1,
+                  "relleno_trazo: grupo_knockout emparejado 1/0");
+        // Rellenos: 3 (A,B,C) + 2 (SM) + 1 (B) + 2 (P_AnyOn, P_VEV) = 8.
+        comprueba(&g, g.n_rellenar == 8, "ocmd+capa_xobject: solo OCMD/XObjects visibles dibujan");
+        comprueba(&g, g.n_imagen == 0, "capa_xobject: imagen con /OC OFF se omite");
+        // vertical_tj: primer glifo en y=-224, avance wy=-200 y ajuste -3000 (+600) -> y=176.
+        comprueba(&g, g.n_textos == 2 && cerca(g.textos[0].f, -224) &&
+                          cerca(g.textos[1].f, 176),
+                  "vertical_tj: ajuste -3000 y avance wy=-200 en Identity-V dejan Y en 176");
+        pdf_pagina_libre(pag);
+    }
+    pdf_cerrar(doc);
+}
+
+static void prueba_form_cache_pureza(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[10] = {0};
+    // Form 6: sin /Resources, >= 256 bytes, autocontenido (rg + re f repetido) -> CACHEABLE
+    // Form 7: sin /Resources, >= 256 bytes, hereda color (solo re f) -> NO cacheable
+    char puro[1024], impuro[1024];
+    size_t np = 0, ni = 0;
+    for (int i = 0; i < 20; i++) {
+        int wp = snprintf(puro + np, sizeof puro - np, "0.2 0.3 0.4 rg %d 0 5 5 re f ", i * 6);
+        int wi = snprintf(impuro + ni, sizeof impuro - ni, "%d 0 5 5 re f ", i * 6);
+        if (wp > 0 && (size_t)wp < sizeof puro - np) np += (size_t)wp;
+        if (wi > 0 && (size_t)wi < sizeof impuro - ni) ni += (size_t)wi;
+    }
+    salida_texto(&s, "%%PDF-1.7\n");
+    off[1] = s.n;
+    salida_texto(&s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = s.n;
+    salida_texto(&s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s.n;
+    salida_texto(&s, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+                     "/Resources 5 0 R /Contents 4 0 R >>\nendobj\n");
+    static const char cont[] = "q /Puro Do Q q /Impuro Do Q";
+    off[4] = s.n;
+    salida_texto(&s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof cont - 1, cont);
+    off[5] = s.n;
+    salida_texto(&s, "5 0 obj\n<< /XObject << /Puro 6 0 R /Impuro 7 0 R >> >>\nendobj\n");
+    off[6] = s.n;
+    salida_texto(&s, "6 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+                     "/Length %zu >>\nstream\n%s\nendstream\nendobj\n", np, puro);
+    off[7] = s.n;
+    salida_texto(&s, "7 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+                     "/Length %zu >>\nstream\n%s\nendstream\nendobj\n", ni, impuro);
+    size_t inicio = s.n;
+    salida_texto(&s, "xref\n0 8\n0000000000 65535 f \n");
+    for (int i = 1; i <= 7; i++) salida_texto(&s, "%010zu 00000 n \n", off[i]);
+    salida_texto(&s, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                 inicio);
+
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "form_cache: pdf temporal");
+    if (!listo) return;
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);
+    comprueba(&g, e == A_OK && doc != NULL, "form_cache: abrir pdf");
+    if (!doc) return;
+    PdfPagina *pag = pdf_pagina(doc, 1);
+    if (pag) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pag, &d, &g);
+        comprueba(&g, e == A_OK, "form_cache: ejecutar");
+        comprueba(&g, g.n_grupos == 1 && g.aislados[0] == 1,
+                  "form_cache: solo el Form autocontenido se ofrece como grupo aislado");
+        pdf_pagina_libre(pag);
+    }
+    pdf_cerrar(doc);
+}
+
+static void prueba_wt25b(void) {
+    // 1. Texto propaga estado de trazo y espaciado (Tc/Tw/Tz).
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    ejecuta(&g,
+            "1 0 0 rg 0 1 0 RG 3.5 w 1 J 2 j 7 M "
+            "BT /F1 20 Tf 1 Tr 1.5 Tc 2.5 Tw 120 Tz (AB) Tj ET",
+            NULL);
+    comprueba(&g, g.n_texto == 1, "wt25b: texto");
+    comprueba(&g, fabs(g.ultimo_color_trazo.g - 1.0) < 1e-4 && g.ultimo_color_trazo.r < 1e-4,
+              "wt25b: color_trazo");
+    comprueba(&g, fabs(g.ultimo_grosor_trazo - 3.5) < 1e-6, "wt25b: grosor_trazo");
+    comprueba(&g, g.ultimo_extremo_trazo == 1 && g.ultimo_union_trazo == 2,
+              "wt25b: extremo/union");
+    comprueba(&g, fabs(g.ultima_inglete_trazo - 7.0) < 1e-6, "wt25b: inglete");
+    comprueba(&g, fabs(g.ultimo_interletra - 1.5) < 1e-6 &&
+                  fabs(g.ultimo_interpalabra - 2.5) < 1e-6 &&
+                  fabs(g.ultimo_escala_h - 1.2) < 1e-6,
+              "wt25b: Tc/Tw/Tz");
+
+    // 2. Imagen inline con array de filtros /F [/A85 /Fl].
+    Grabador gi;
+    memset(&gi, 0, sizeof gi);
+    ejecuta(&gi, "BI /W 2 /H 2 /CS /RGB /BPC 8 /F [/A85 /Fl] ID abcdef EI", NULL);
+    comprueba(&gi, gi.n_imagen == 1 && gi.ultimo_n_filtros == 2 &&
+                   strcmp(gi.ultimos_filtros[0], "A85") == 0 &&
+                   strcmp(gi.ultimos_filtros[1], "Fl") == 0,
+              "wt25b: inline filter array");
+}
+
 int main(void) {
     prueba_camino();
     prueba_ctm();
@@ -801,6 +1127,11 @@ int main(void) {
     prueba_extgstate_grupo();
     prueba_patron();
     prueba_curva_recta_y_guion();
+    prueba_color_inicial_y_patron_cs();
+    prueba_recorte_solapado_y_patron_texto();
+    prueba_pdf_iso_wave1c();
+    prueba_form_cache_pureza();
+    prueba_wt25b();
     printf("pruebas de contenido: %d fallos\n", fallos_totales);
     return fallos_totales ? 1 : 0;
 }

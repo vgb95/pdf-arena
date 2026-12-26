@@ -1529,6 +1529,98 @@ static void prueba_indice_objstm_paralelo(void) {
     b_liberar(&bm);
 }
 
+static void prueba_reparacion_pages(void) {
+    // El catálogo (1 0 obj) sí está en la xref, pero /Pages (2 0 obj) tiene
+    // un desplazamiento corrupto (4294967295): pdf_abrir debe reparar igual.
+    Buf b = {0};
+    size_t offs[5] = {0};
+    b_texto(&b, "%PDF-1.7\n");
+    offs[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offs[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offs[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>\nendobj\n");
+    offs[4] = b.n;
+    b_texto(&b, "4 0 obj\n<< /Length 0 >>\nstream\nendstream\nendobj\n");
+    size_t xr = b.n;
+    b_printf(&b,
+             "xref\n0 5\n"
+             "0000000000 65535 f \n"
+             "%010zu 00000 n \n"
+             "4294967295 00000 n \n"
+             "%010zu 00000 n \n"
+             "%010zu 00000 n \n"
+             "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+             offs[1], offs[3], offs[4], xr);
+    PdfDoc *d = abrir_buf(&b, "reparacion pages");
+    if (d) {
+        COMPROBAR(pdf_paginas(d) == 1, "reparacion pages: 1 página (%d)", pdf_paginas(d));
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "reparacion pages: abre página 1");
+        if (p) pdf_pagina_libre(p);
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
+static void prueba_ccitt_api_y_xref_desplazado(void) {
+    // API pública pdf_decodificar_ccitt: G4 con eob=0/1 y negro1=0/1.
+    static const uint8_t g4[] = {0x26, 0xB4, 0x37, 0x4A, 0x30, 0x01, 0x00, 0x10};
+    static const uint8_t esperado[] = {0x1F, 0xCF, 0x9F, 0xFF};
+    uint8_t *out = NULL;
+    size_t out_n = 0;
+    COMPROBAR(pdf_decodificar_ccitt(g4, sizeof g4, -1, 8, 4, 0, 0, 0, 1, &out, &out_n) == 1,
+              "ccitt_api G4 eob=1");
+    COMPROBAR(out_n == sizeof esperado && memcmp(out, esperado, sizeof esperado) == 0,
+              "ccitt_api G4 bytes");
+    free(out);
+    out = NULL;
+    COMPROBAR(pdf_decodificar_ccitt(g4, sizeof g4, -1, 8, 4, 1, 0, 0, 0, &out, &out_n) == 1,
+              "ccitt_api G4 negro1=1 eob=0");
+    COMPROBAR(out_n == 4 && out[0] == (uint8_t)~esperado[0] && out[3] == (uint8_t)~esperado[3],
+              "ccitt_api G4 invertido");
+    free(out);
+    // G3 2D (K=1): fila 0 con EOL + tag=1 (1D, 8 blancos), fila 1 con EOL + tag=0 (2D, V0 x1 -> 8 blancos).
+    // EOL = 000000000001, tag=1, blanco(8)=10011, EOL, tag=0, V(0)=1 -> 00000000 00011100 11000000 00000101
+    static const uint8_t g3_2d[] = {0x00, 0x1C, 0xC0, 0x05};
+    out = NULL;
+    COMPROBAR(pdf_decodificar_ccitt(g3_2d, sizeof g3_2d, 1, 8, 2, 0, 0, 0, 0, &out, &out_n) == 1,
+              "ccitt_api G3 2D K=1");
+    COMPROBAR(out_n == 2 && out[0] == 0xFF && out[1] == 0xFF, "ccitt_api G3 2D 2 filas blancas (%zu)",
+              out_n);
+    free(out);
+
+    // Xref clásica desplazada en 1 ("xref 1 4" con "0000000000 65535 f" y luego obj 1).
+    Buf b = {0};
+    size_t offs[4] = {0};
+    b_texto(&b, "%%PDF-1.4\n");
+    offs[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offs[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offs[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n");
+    size_t xr = b.n;
+    b_printf(&b,
+             "xref\n1 4\n"
+             "0000000000 65535 f \n"
+             "%010zu 00000 n \n"
+             "%010zu 00000 n \n"
+             "%010zu 00000 n \n"
+             "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+             offs[1], offs[2], offs[3], xr);
+    PdfDoc *d = abrir_buf(&b, "xref desplazada");
+    if (d) {
+        COMPROBAR(pdf_paginas(d) == 1, "xref desplazada: 1 página (%d)", pdf_paginas(d));
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "xref desplazada: página 1");
+        if (p) pdf_pagina_libre(p);
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 int main(void) {
     if (!inflar_disponible())
         printf("test_pdf: aviso: inflar no disponible, algunos flujos no decodificarán\n");
@@ -1536,9 +1628,11 @@ int main(void) {
     prueba_xref_stream_y_objstm();
     prueba_herencia();
     prueba_filtros();
+    prueba_ccitt_api_y_xref_desplazado();
     prueba_prev();
     prueba_reparacion();
     prueba_reparacion_catalogo();
+    prueba_reparacion_pages();
     prueba_cabecera_desplazada();
     prueba_longitud_mala();
     prueba_referencia_invalida();

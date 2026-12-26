@@ -743,6 +743,95 @@ static int consumo(void *contexto, int fila, const uint8_t *rgb) {
     return 0;
 }
 
+static void prueba_cmyk_crudo(void) {
+    uint8_t datos[CAP_MAX];
+    uint8_t cmyk[8 * 8 * 4];
+    uint8_t rgb[8 * 8 * 3];
+    Caso c;
+    Jpeg *j;
+    size_t n;
+
+    // CMYK APP14 transformación 0: entrega bytes crudos sin invertir.
+    c = caso_nuevo(8, 8, 4);
+    c.adobe = 0;
+    c.valor[0] = 200;
+    c.valor[1] = 100;
+    c.valor[2] = 50;
+    c.valor[3] = 128;
+    n = construye_jpeg(datos, CAP_MAX, &c);
+    j = jpeg_abrir(datos, n);
+    COMPRUEBA(j != NULL && jpeg_filas_cmyk(j, 0, 8, cmyk) == 8, "CMYK crudo no decodifica");
+    if (j) {
+        for (int i = 0; i < 64; i++) {
+            COMPRUEBA(cmyk[4 * i] == 200 && cmyk[4 * i + 1] == 100 &&
+                          cmyk[4 * i + 2] == 50 && cmyk[4 * i + 3] == 128,
+                      "CMYK crudo pixel %d", i);
+        }
+        jpeg_libre(j);
+    }
+
+    // YCCK APP14 transformación 2: (Y=255,Cb=128,Cr=128,K=0) -> R=G=B=255 -> CMYK (0,0,0,0).
+    c = caso_nuevo(8, 8, 4);
+    c.adobe = 2;
+    c.valor[0] = 255;
+    c.valor[1] = 128;
+    c.valor[2] = 128;
+    c.valor[3] = 0;
+    n = construye_jpeg(datos, CAP_MAX, &c);
+    j = jpeg_abrir(datos, n);
+    COMPRUEBA(j != NULL && jpeg_filas_cmyk(j, 0, 8, cmyk) == 8, "YCCK crudo no decodifica");
+    if (j) {
+        COMPRUEBA(cmyk[0] == 0 && cmyk[1] == 0 && cmyk[2] == 0 && cmyk[3] == 0,
+                  "YCCK crudo negro invertido (%u,%u,%u,%u)", cmyk[0], cmyk[1], cmyk[2], cmyk[3]);
+        jpeg_libre(j);
+    }
+
+    // JPEG de 3 componentes debe rechazar jpeg_filas_cmyk.
+    c = caso_nuevo(8, 8, 3);
+    c.valor[0] = 100;
+    c.valor[1] = 128;
+    c.valor[2] = 128;
+    n = construye_jpeg(datos, CAP_MAX, &c);
+    j = jpeg_abrir(datos, n);
+    COMPRUEBA(j != NULL && jpeg_filas_cmyk(j, 0, 8, cmyk) == -1,
+              "jpeg_filas_cmyk aceptó 3 componentes");
+    if (j) {
+        COMPRUEBA(jpeg_filas(j, 0, 8, rgb) == 8, "jpeg_filas tras rechazo");
+        jpeg_libre(j);
+    }
+}
+
+static void prueba_progresivo_enorme(void) {
+    // Igual que hostil.py jpeg_progresivo_enorme(32767): 4 componentes CMYK, casi sin datos.
+    uint8_t jpg[256];
+    size_t p = 0;
+    jpg[p++] = 0xFF; jpg[p++] = 0xD8;
+    // DQT
+    jpg[p++] = 0xFF; jpg[p++] = 0xDB; jpg[p++] = 0x00; jpg[p++] = 67; jpg[p++] = 0;
+    memset(jpg + p, 16, 64); p += 64;
+    // SOF2 32767x32767, 4 componentes
+    jpg[p++] = 0xFF; jpg[p++] = 0xC2; jpg[p++] = 0x00; jpg[p++] = 20;
+    jpg[p++] = 8; jpg[p++] = 0x7F; jpg[p++] = 0xFF; jpg[p++] = 0x7F; jpg[p++] = 0xFF; jpg[p++] = 4;
+    for (int k = 1; k <= 4; k++) { jpg[p++] = (uint8_t)k; jpg[p++] = 0x11; jpg[p++] = 0; }
+    // DHT mínima DC 0
+    jpg[p++] = 0xFF; jpg[p++] = 0xC4; jpg[p++] = 0x00; jpg[p++] = 20; jpg[p++] = 0;
+    jpg[p++] = 1; memset(jpg + p, 0, 15); p += 15; jpg[p++] = 0;
+    // SOS
+    jpg[p++] = 0xFF; jpg[p++] = 0xDA; jpg[p++] = 0x00; jpg[p++] = 14; jpg[p++] = 4;
+    for (int k = 1; k <= 4; k++) { jpg[p++] = (uint8_t)k; jpg[p++] = 0; }
+    jpg[p++] = 0; jpg[p++] = 0; jpg[p++] = 0;
+    memset(jpg + p, 0, 64); p += 64;
+    jpg[p++] = 0xFF; jpg[p++] = 0xD9;
+
+    Jpeg *j = jpeg_abrir(jpg, p);
+    if (j) {
+        uint8_t cmyk[32767 * 4];
+        COMPRUEBA(jpeg_filas_cmyk(j, 0, 1, cmyk) == -1,
+                  "progresivo enorme debe fallar limpiamente");
+        jpeg_libre(j);
+    }
+}
+
 static void prueba_consumir(void) {
     uint8_t datos[CAP_MAX];
     Caso c = caso_nuevo(24, 9, 3);
@@ -892,6 +981,8 @@ int main(void) {
     prueba_rgb_directo();
     prueba_cmyk();
     prueba_ycck();
+    prueba_cmyk_crudo();
+    prueba_progresivo_enorme();
     prueba_ac();
     prueba_filas();
     prueba_consumir();

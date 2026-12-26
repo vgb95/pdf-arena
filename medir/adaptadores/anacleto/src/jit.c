@@ -66,7 +66,7 @@
 
 // ------------------------------------------------------------------ límites
 
-#define JIT_PILA_MAX 256          // valores en la pila (la especificación exige 100)
+#define JIT_PILA_MAX 1024         // valores en la pila (la especificación exige 100)
 #define JIT_CONTADORES 8          // contadores de bucle anidados como máximo
 #define JIT_MAX_ITEMS 4000000     // nodos del árbol (el oráculo ronda el millón)
 #define JIT_MAX_ANIDAMIENTO 64    // llaves anidadas
@@ -101,6 +101,10 @@ typedef struct {
     int cond_es_le;   // 0: zx^2+zy^2 < R2, 1: <= R2
     int trap_es_ge;   // 0: sin*sin > U, 1: >= U
     int trap_en_zx;   // 1 si reemplaza tx por esc, 0 si reemplaza ty
+    uint8_t abs_tx;   // 1 si tx = |zx^2 - zy^2| + cx (celta)
+    uint8_t abs_ty;   // 1 si ty = |k_xy * zx * zy| + cy (barco)
+    uint8_t abs_zy;   // 1 si ty = k_xy * zx * |zy| + cy (perpendicular)
+    double k_xy;      // factor de zx*zy (2.0 en Mandelbrot clásico)
     double r2;        // umbral de escape
     double k_x, k_y;  // factores de escala dentro de sin(...)
     double u;         // umbral del producto sin(k_x*tx)*sin(k_y*ty)
@@ -110,15 +114,20 @@ typedef struct {
 
 // Bucle cuadrático puro (Mandelbrot sin trampa trigonométrica) reconocido en el
 // grafo: while (zx*zx + zy*zy < R2) { tx = zx*zx - zy*zy + cx;
-// ty = 2*zx*zy + cy; zx = tx; zy = ty; n += dn; } (modo 1) o la misma iteración
-// con escape y contador condicionales dentro de SEL (modo 2, forma de
-// firmamento). Todo se lee del grafo: no hay constantes de ningún PDF.
+// ty = k_xy*zx*zy + cy; zx = tx; zy = ty; n += dn; } (modo 1) o la misma
+// iteración con escape y contador condicionales dentro de SEL (modo 2, forma de
+// firmamento), con variantes |zx^2-zy^2|, |k*zx*zy| y k*zx*|zy|.
+// Todo se lee del grafo: no hay constantes de ningún PDF.
 typedef struct {
     int activo;
     int modo2;
     int s_cx, s_cy, s_zx, s_zy, s_n;  // índices de slot [0..n_slots-1]
     int cond_es_le;                  // 0: zx^2+zy^2 < R2, 1: <= R2
     uint8_t z_muerto;                // 1 si el bloque siguiente descarta zx y zy sin leerlos
+    uint8_t abs_tx;                  // 1 si tx = |zx^2 - zy^2| + cx (celta)
+    uint8_t abs_ty;                  // 1 si ty = |k_xy * zx * zy| + cy (barco)
+    uint8_t abs_zy;                  // 1 si ty = k_xy * zx * |zy| + cy (perpendicular)
+    double k_xy;                     // factor de zx*zy (2.0 en Mandelbrot clásico)
     double r2;                       // umbral de escape
     double delta_n;                  // incremento del contador
 } SimbQuadPuro;
@@ -138,11 +147,34 @@ typedef struct {
     SimbIns ins[SIMB_PLAN_MAX];
 } SimbPlan;
 
-// Secuencia de rondas parametrizadas (x, y) -> (y, (x + y^2 + k_r) mod P) con
-// claves variables por ronda. Se guarda solo la tabla compacta de claves y un
-// bucle NEON/AVX2 evalúa lotes de píxeles en paralelo.
+// Secuencia de rondas de Feistel por segmentos con módulo constante por tramo:
+// (x, y) -> (y, ((f(y) op x) mod M)) donde f(y) es y^2 + k o c*y + k, y op es
+// suma (+) o XOR (^). Se admiten módulos primos (Barrett/PM16) y potencias de 2
+// (mod 2^b o &(2^b-1)). Un bucle NEON/AVX2 evalúa lotes de píxeles en paralelo.
+#define JIT_RONDAS_SEG_MAX 16
+#define RONDA_FLAG_LIN 1u
+#define RONDA_FLAG_XOR 2u
+
+typedef struct {
+    uint16_t k;
+    uint16_t c;  // coeficiente lineal si RONDA_FLAG_LIN; 0 si cuadrática
+} RondaKC;
+
 typedef struct {
     uint32_t modulo;
+    uint32_t barrett_m;
+    uint16_t bar16_M;   // floor(2^24 / P) para Barrett exacto en uint16
+    uint16_t bar16_M2;  // floor(2^15 / P) para reducción final en uint16
+    uint8_t es_pow2;    // 1 si modulo == (1u << pow2_b)
+    uint8_t pow2_b;
+    uint8_t solo_quad;  // 1 si todas las rondas del segmento son cuadráticas
+    uint8_t solo_add;   // 1 si ninguna ronda del segmento usa XOR
+    uint8_t bar16_ok;   // 1 si 1025 <= P <= 4095 y solo_add (exacto en uint16)
+    int ini, fin;       // tramo [ini, fin) en kc[] / flags[]
+} RondaSeg;
+
+typedef struct {
+    uint32_t modulo;       // módulo del primer segmento (dominio de entrada)
     uint32_t barrett_m;
     float inv_p_f;
     uint8_t pm_b;   // >0 si modulo = (1<<pm_b) - pm_c y 2 pliegues bastan (< 2*P)
@@ -153,9 +185,13 @@ typedef struct {
     uint16_t pm16_mp;      // M * P con M = 2^(15 - b), 2^15 = pm16_mp + M * c
     uint16_t *pm16_sq;     // tabla opcional sq[v] = v^2 mod P (tamaño P, si P <= 4096)
     uint16_t *pm16_red;    // tabla opcional red[t] = t mod P (tamaño 3*P, si P <= 4096)
-    uint16_t *claves;
+    uint16_t *claves;      // vista rápida si n_segs==1 && solo_quad && solo_add
+    RondaKC *kc;           // parámetros (k, c) por ronda [n_rondas]
+    uint8_t *flags;        // RONDA_FLAG_LIN | RONDA_FLAG_XOR por ronda [n_rondas]
     int n_rondas;
     int hay_pre_cvi;
+    int n_segs;
+    RondaSeg segs[JIT_RONDAS_SEG_MAX];
 } JitRondas;
 
 struct JitFunc {
@@ -834,16 +870,40 @@ static int simb_es_const(const SimbArena *ar, int32_t id, double *v) {
     return 1;
 }
 
+static int32_t simb_op2(SimbArena *ar, uint8_t op, int32_t a, int32_t b);
+
 static int32_t simb_op1(SimbArena *ar, uint8_t op, int32_t a) {
     if (ar->error || a < 0) return -1;
     double ca = 0;
     if (op == OP_NEG) {
         if (simb_es_const(ar, a, &ca)) return simb_const(ar, -ca);
         if (ar->nodos[a].tipo == SN_OP1 && ar->nodos[a].op == OP_NEG) return ar->nodos[a].a;
-    } else if (op == OP_ABS && simb_es_const(ar, a, &ca)) {
-        return simb_const(ar, fabs(ca));
-    } else if (op == OP_NOT && simb_es_const(ar, a, &ca)) {
-        return simb_const(ar, ca == 0.0 ? 1.0 : 0.0);
+        // Normaliza -(a + b) -> (-a) + (-b), así `sub neg` coincide con `exch sub`.
+        if (ar->nodos[a].tipo == SN_OP2 && ar->nodos[a].op == OP_ADD)
+            return simb_op2(ar, OP_ADD, simb_op1(ar, OP_NEG, ar->nodos[a].a),
+                            simb_op1(ar, OP_NEG, ar->nodos[a].b));
+    } else if (op == OP_ABS) {
+        if (simb_es_const(ar, a, &ca)) return simb_const(ar, fabs(ca));
+        if (ar->nodos[a].tipo == SN_OP1 && ar->nodos[a].op == OP_NEG)
+            return simb_op1(ar, OP_ABS, ar->nodos[a].a);
+        if (ar->nodos[a].tipo == SN_OP1 && ar->nodos[a].op == OP_ABS)
+            return a;
+    } else if (op == OP_NOT) {
+        if (simb_es_const(ar, a, &ca)) return simb_const(ar, ca == 0.0 ? 1.0 : 0.0);
+        // Normaliza comparaciones negadas (p. ej. `ge not` -> `lt`, `le not` -> `gt`).
+        if (ar->nodos[a].tipo == SN_OP2) {
+            uint8_t inv = 0;
+            switch (ar->nodos[a].op) {
+            case OP_LT: inv = OP_GE; break;
+            case OP_LE: inv = OP_GT; break;
+            case OP_GT: inv = OP_LE; break;
+            case OP_GE: inv = OP_LT; break;
+            case OP_EQ: inv = OP_NE; break;
+            case OP_NE: inv = OP_EQ; break;
+            default: break;
+            }
+            if (inv) return simb_op2(ar, inv, ar->nodos[a].a, ar->nodos[a].b);
+        }
     } else if (op == OP_SIN && simb_es_const(ar, a, &ca)) {
         return simb_const(ar, sin(ca * (JIT_PI / 180.0)));
     } else if (op == OP_COS && simb_es_const(ar, a, &ca)) {
@@ -887,6 +947,8 @@ static int32_t simb_op2(SimbArena *ar, uint8_t op, int32_t a, int32_t b) {
     if (op == OP_ADD) {
         if (ka && ca == 0.0) return b;
         if (kb && cb == 0.0) return a;
+        // Normaliza `dup add` -> `2 mul` (exacto en IEEE-754).
+        if (a == b) return simb_op2(ar, OP_MUL, simb_const(ar, 2.0), a);
     } else if (op == OP_MUL) {
         if (ka && ca == 1.0) return b;
         if (kb && cb == 1.0) return a;
@@ -1337,17 +1399,6 @@ static int simb_term_cuadrado(const SimbPlan *pl, int r, int var, double *coef) 
     return 1;
 }
 
-// Término c * v1 * v2 (v1 != v2).
-static int simb_term_prod2(const SimbPlan *pl, int r, int v1, int v2, double *coef) {
-    SimbProd p;
-    if (!simb_prod(pl, r, &p)) return 0;
-    if (p.n != 2) return 0;
-    if (!((p.reg[0] == v1 && p.reg[1] == v2) || (p.reg[0] == v2 && p.reg[1] == v1)))
-        return 0;
-    *coef = p.coef;
-    return 1;
-}
-
 // Término c * slot.
 static int simb_term_slot(const SimbPlan *pl, int r, int slot, double *coef) {
     SimbProd p;
@@ -1357,35 +1408,124 @@ static int simb_term_slot(const SimbPlan *pl, int r, int slot, double *coef) {
     return 1;
 }
 
-// zx^2 - zy^2 + cx, con los coeficientes exactos.
-static int simb_match_tx(const SimbPlan *pl, int r, int zx, int zy, int cx) {
+// Diferencia de cuadrados: zx^2 - zy^2 (o zy^2 - zx^2 si permitir_inv != 0).
+static int simb_match_diff_sq(const SimbPlan *pl, int r, int zx, int zy, int permitir_inv) {
+    int t[SIMB_TERM_MAX];
+    int n;
+    if (!simb_suma(pl, r, t, &n)) return 0;
+    double ax = 0.0, ay = 0.0;
+    for (int i = 0; i < n; i++) {
+        double c;
+        if (simb_term_cuadrado(pl, t[i], zx, &c)) { ax += c; continue; }
+        if (simb_term_cuadrado(pl, t[i], zy, &c)) { ay += c; continue; }
+        return 0;
+    }
+    if (ax == 1.0 && ay == -1.0) return 1;
+    return permitir_inv && ax == -1.0 && ay == 1.0;
+}
+
+// Término c * zx * zy con OP_ABS opcional exterior (barco) o sobre zy (perpendicular).
+static int simb_term_prod_xy(const SimbPlan *pl, int r, int zx, int zy,
+                             double *coef, uint8_t *abs_ty, uint8_t *abs_zy) {
+    const SimbIns *in = simb_ins_de(pl, r);
+    int inner = r;
+    int outer_abs = 0;
+    if (in && in->op == OP_ABS) {
+        outer_abs = 1;
+        inner = in->a;
+    }
+    SimbProd p;
+    if (!simb_prod(pl, inner, &p) || p.n != 2) return 0;
+    int r0 = p.reg[0], r1 = p.reg[1];
+    const SimbIns *i0 = simb_ins_de(pl, r0);
+    const SimbIns *i1 = simb_ins_de(pl, r1);
+    int a0 = (i0 && i0->op == OP_ABS);
+    int a1 = (i1 && i1->op == OP_ABS);
+    int v0 = a0 ? i0->a : r0;
+    int v1 = a1 ? i1->a : r1;
+    if (!((v0 == zx && v1 == zy) || (v0 == zy && v1 == zx))) return 0;
+    int ax = (v0 == zx) ? a0 : a1;
+    int ay = (v0 == zy) ? a0 : a1;
+    if (outer_abs) {
+        if (ax || ay) return 0;
+        *coef = fabs(p.coef);
+        *abs_ty = 1;
+        *abs_zy = 0;
+        return 1;
+    }
+    if (ax && ay) {
+        if (p.coef <= 0.0) return 0;
+        *coef = p.coef;
+        *abs_ty = 1;
+        *abs_zy = 0;
+        return 1;
+    }
+    if (ax) return 0;
+    *coef = p.coef;
+    *abs_ty = 0;
+    *abs_zy = (uint8_t)ay;
+    return 1;
+}
+
+// zx^2 - zy^2 + cx, o |zx^2 - zy^2| + cx (celta).
+static int simb_match_tx(const SimbPlan *pl, int r, int zx, int zy, int cx, uint8_t *abs_tx) {
     int t[SIMB_TERM_MAX];
     int n;
     if (!simb_suma(pl, r, t, &n)) return 0;
     double ax = 0.0, ay = 0.0, ac = 0.0;
+    int vio_abs = 0;
     for (int i = 0; i < n; i++) {
         double c;
+        const SimbIns *in = simb_ins_de(pl, t[i]);
+        if (in && in->op == OP_ABS) {
+            if (vio_abs || !simb_match_diff_sq(pl, in->a, zx, zy, 1)) return 0;
+            vio_abs = 1;
+            continue;
+        }
         if (simb_term_cuadrado(pl, t[i], zx, &c)) { ax += c; continue; }
         if (simb_term_cuadrado(pl, t[i], zy, &c)) { ay += c; continue; }
         if (simb_term_slot(pl, t[i], cx, &c)) { ac += c; continue; }
         return 0;
     }
-    return ax == 1.0 && ay == -1.0 && ac == 1.0;
+    if (ac != 1.0) return 0;
+    if (vio_abs) {
+        if (ax != 0.0 || ay != 0.0) return 0;
+        *abs_tx = 1;
+        return 1;
+    }
+    *abs_tx = 0;
+    return ax == 1.0 && ay == -1.0;
 }
 
-// 2*zx*zy + cy, aceptando x*y + x*y y 2*x*y.
-static int simb_match_ty(const SimbPlan *pl, int r, int zx, int zy, int cy) {
+// k*zx*zy + cy, aceptando k finito no nulo, x*y + x*y, |k*zx*zy| y k*zx*|zy|.
+static int simb_match_ty(const SimbPlan *pl, int r, int zx, int zy, int cy,
+                         double *k_xy, uint8_t *abs_ty, uint8_t *abs_zy) {
     int t[SIMB_TERM_MAX];
     int n;
     if (!simb_suma(pl, r, t, &n)) return 0;
-    double axy = 0.0, ac = 0.0;
+    double ac = 0.0;
+    int n_xy = 0;
+    double k_sum = 0.0;
+    uint8_t aty = 0, azy = 0;
     for (int i = 0; i < n; i++) {
         double c;
-        if (simb_term_prod2(pl, t[i], zx, zy, &c)) { axy += c; continue; }
+        uint8_t ty_i = 0, zy_i = 0;
+        if (simb_term_prod_xy(pl, t[i], zx, zy, &c, &ty_i, &zy_i)) {
+            if (n_xy > 0 && (ty_i != aty || zy_i != azy)) return 0;
+            aty = ty_i;
+            azy = zy_i;
+            k_sum += c;
+            n_xy++;
+            continue;
+        }
         if (simb_term_slot(pl, t[i], cy, &c)) { ac += c; continue; }
         return 0;
     }
-    return axy == 2.0 && ac == 1.0;
+    if (n_xy == 0 || ac != 1.0 || !isfinite(k_sum) || k_sum == 0.0) return 0;
+    *k_xy = k_sum;
+    *abs_ty = aty;
+    *abs_zy = azy;
+    return 1;
 }
 
 // zx^2 + zy^2.
@@ -1525,6 +1665,7 @@ static int simb_sel_partes(const SimbPlan *pl, int r, int *cond, int *a, int *b)
 
 static void simb_quad_guardar(SimbPlan *pl, int modo2, int zx, int zy, int cx, int cy,
                               int s_n, int trap_en_zx, int cond_es_le, int trap_es_ge,
+                              uint8_t abs_tx, uint8_t abs_ty, uint8_t abs_zy, double k_xy,
                               double r2, double kx, double ky, double u, double esc,
                               double dn) {
     SimbQuadTrig *q = &pl->quad;
@@ -1538,6 +1679,10 @@ static void simb_quad_guardar(SimbPlan *pl, int modo2, int zx, int zy, int cx, i
     q->cond_es_le = cond_es_le;
     q->trap_es_ge = trap_es_ge;
     q->trap_en_zx = trap_en_zx;
+    q->abs_tx = abs_tx;
+    q->abs_ty = abs_ty;
+    q->abs_zy = abs_zy;
+    q->k_xy = k_xy;
     q->r2 = r2;
     q->k_x = kx;
     q->k_y = ky;
@@ -1590,14 +1735,17 @@ static void simb_plan_detectar_quad_trig(SimbPlan *pl) {
                 else continue;
                 int tx = trap_en_zx ? expr : rx;
                 int ty = trap_en_zx ? ry : expr;
-                if (!simb_match_tx(pl, tx, zx, zy, cx)) continue;
-                if (!simb_match_ty(pl, ty, zx, zy, cy)) continue;
+                uint8_t abs_tx = 0, abs_ty = 0, abs_zy = 0;
+                double k_xy = 2.0;
+                if (!simb_match_tx(pl, tx, zx, zy, cx, &abs_tx)) continue;
+                if (!simb_match_ty(pl, ty, zx, zy, cy, &k_xy, &abs_ty, &abs_zy)) continue;
                 double r2, kx, ky, u;
                 int es_le, es_ge;
                 if (!simb_match_escape(pl, pl->cond_reg, zx, zy, &r2, &es_le)) continue;
                 if (!simb_match_trap(pl, tc, tx, ty, &kx, &ky, &u, &es_ge)) continue;
                 if (!isfinite(esc)) continue;
                 simb_quad_guardar(pl, 0, zx, zy, cx, cy, s_n, trap_en_zx, es_le, es_ge,
+                                  abs_tx, abs_ty, abs_zy, k_xy,
                                   r2, kx, ky, u, esc, dn);
                 return;
             }
@@ -1627,13 +1775,16 @@ static void simb_plan_detectar_quad_trig(SimbPlan *pl) {
                     x1 = pl->out_reg[so_slot];
                     y1 = tb;
                 }
-                if (!simb_match_tx(pl, tx, zx, zy, cx)) continue;
-                if (!simb_match_ty(pl, ty, zx, zy, cy)) continue;
+                uint8_t abs_tx = 0, abs_ty = 0, abs_zy = 0;
+                double k_xy = 2.0;
+                if (!simb_match_tx(pl, tx, zx, zy, cx, &abs_tx)) continue;
+                if (!simb_match_ty(pl, ty, zx, zy, cy, &k_xy, &abs_ty, &abs_zy)) continue;
                 double r2, kx, ky, u;
                 int es_le, es_ge;
                 if (!simb_match_escape(pl, ce, zx, zy, &r2, &es_le)) continue;
                 if (!simb_match_trap(pl, tc, x1, y1, &kx, &ky, &u, &es_ge)) continue;
                 simb_quad_guardar(pl, 1, zx, zy, cx, cy, s_n, trap_en_zx, es_le, es_ge,
+                                  abs_tx, abs_ty, abs_zy, k_xy,
                                   r2, kx, ky, u, esc, dn);
                 return;
             }
@@ -1678,12 +1829,13 @@ static void simb_plan_detectar_quad_puro(SimbPlan *pl) {
         for (int pinv = 0; pinv < 2; pinv++) {
             int cx = inv[pinv], cy = inv[1 - pinv];
             int tx, ty, es_le;
-            double r2;
+            uint8_t abs_tx = 0, abs_ty = 0, abs_zy = 0;
+            double k_xy = 2.0, r2;
             if (!modo2) {
                 tx = pl->out_reg[zx];
                 ty = pl->out_reg[zy];
-                if (!simb_match_tx(pl, tx, zx, zy, cx)) continue;
-                if (!simb_match_ty(pl, ty, zx, zy, cy)) continue;
+                if (!simb_match_tx(pl, tx, zx, zy, cx, &abs_tx)) continue;
+                if (!simb_match_ty(pl, ty, zx, zy, cy, &k_xy, &abs_ty, &abs_zy)) continue;
                 if (!simb_match_escape(pl, pl->cond_reg, zx, zy, &r2, &es_le)) continue;
             } else {
                 int ce = pl->cont_cond[s_n];
@@ -1694,8 +1846,8 @@ static void simb_plan_detectar_quad_puro(SimbPlan *pl) {
                 if (!simb_sel_partes(pl, pl->out_reg[zy], &cond, &a, &b)) continue;
                 if (cond != ce || b != zy) continue;
                 ty = a;
-                if (!simb_match_tx(pl, tx, zx, zy, cx)) continue;
-                if (!simb_match_ty(pl, ty, zx, zy, cy)) continue;
+                if (!simb_match_tx(pl, tx, zx, zy, cx, &abs_tx)) continue;
+                if (!simb_match_ty(pl, ty, zx, zy, cy, &k_xy, &abs_ty, &abs_zy)) continue;
                 if (!simb_match_escape(pl, ce, zx, zy, &r2, &es_le)) continue;
             }
             SimbQuadPuro *q = &pl->quad_puro;
@@ -1707,6 +1859,10 @@ static void simb_plan_detectar_quad_puro(SimbPlan *pl) {
             q->s_zy = zy;
             q->s_n = s_n;
             q->cond_es_le = es_le;
+            q->abs_tx = abs_tx;
+            q->abs_ty = abs_ty;
+            q->abs_zy = abs_zy;
+            q->k_xy = k_xy;
             q->r2 = r2;
             q->delta_n = dn;
             return;
@@ -1932,8 +2088,13 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
             }
             double tx, ty;
             if (dentro) {
-                tx = zx2 - zy2 + cx;
-                ty = 2.0 * zx * zy + cy;
+                double dx = zx2 - zy2;
+                if (q->abs_tx) dx = fabs(dx);
+                tx = dx + cx;
+                double zy_e = q->abs_zy ? fabs(zy) : zy;
+                double p = (zx * zy_e) * q->k_xy;
+                if (q->abs_ty) p = fabs(p);
+                ty = p + cy;
                 n += dn;
             } else {
                 tx = zx;
@@ -2033,7 +2194,8 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
         // Cardioide principal y bulbo de periodo 2 de Mandelbrot puro: solo si
         // zx y zy se descartan después (z_muerto), se arranca en (0, 0), n == 0,
         // R2 == 4 y dn == 1. El margen evita saltar puntos de frontera.
-        if (q->z_muerto && zx == 0.0 && zy == 0.0 && n == 0.0 && r2 == 4.0 &&
+        if (q->z_muerto && q->k_xy == 2.0 && !q->abs_tx && !q->abs_ty && !q->abs_zy &&
+            zx == 0.0 && zy == 0.0 && n == 0.0 && r2 == 4.0 &&
             dn == 1.0 && reps > 0) {
             const double xm = cx - 0.25;
             const double cy2 = cy * cy;
@@ -2056,8 +2218,13 @@ static int64_t ejecutar_simb_plan(const SimbPlan *pl, double *pila, int64_t sp, 
             // En modo 2 la salida y el contador van dentro de SEL: fuera de la
             // condición nada cambia, igual que en el intérprete.
             if (!dentro) break;
-            double tx = zx2 - zy2 + cx;
-            double ty = 2.0 * zx * zy + cy;
+            double dx = zx2 - zy2;
+            if (q->abs_tx) dx = fabs(dx);
+            double tx = dx + cx;
+            double zy_e = q->abs_zy ? fabs(zy) : zy;
+            double p = (zx * zy_e) * q->k_xy;
+            if (q->abs_ty) p = fabs(p);
+            double ty = p + cy;
             n += dn;
             iter++;
             uint64_t txb = dbl_bits(tx), tyb = dbl_bits(ty);
@@ -2702,7 +2869,12 @@ static double ay_not(double a) {
 
 static double ay_seno(double a) { return sin(a * (JIT_PI / 180.0)); }
 static double ay_coseno(double a) { return cos(a * (JIT_PI / 180.0)); }
-static double ay_atan(double a, double b) { return atan2(a, b) * (180.0 / JIT_PI); }
+static double ay_atan(double a, double b) {
+    double r = atan2(a, b) * (180.0 / JIT_PI);
+    if (r < 0.0) r += 360.0;
+    if (r >= 360.0) r = 0.0;
+    return r;
+}
 static double ay_exp(double a, double b) { return pow(a, b); }
 // ln y log: rangecheck si el operando no es positivo.
 static double ay_ln(double a) { return a > 0.0 ? log(a) : NAN; }
@@ -4854,17 +5026,56 @@ int jit_disponible(void) {
 
 typedef struct {
     int64_t cx, cy, cyy, c;
+    uint8_t is_xor;  // 1 si representa x ^ (cyy*y^2 + cy*y + c)
 } RElem;
 
-static inline RElem re_const(int64_t v) { return (RElem){0, 0, 0, v}; }
-static inline int re_es_const(RElem r) { return r.cx == 0 && r.cy == 0 && r.cyy == 0; }
+static inline RElem re_const(int64_t v) { return (RElem){0, 0, 0, v, 0}; }
+static inline int re_es_const(RElem r) { return !r.is_xor && r.cx == 0 && r.cy == 0 && r.cyy == 0; }
 
 static void rondas_libre(JitRondas *jr) {
     if (!jr) return;
     free(jr->pm16_sq);
     free(jr->pm16_red);
     free(jr->claves);
+    free(jr->kc);
+    free(jr->flags);
     free(jr);
+}
+
+static void ronda_seg_init(RondaSeg *seg, uint32_t modulo, int ini) {
+    memset(seg, 0, sizeof *seg);
+    seg->modulo = modulo;
+    seg->barrett_m = (uint32_t)((UINT64_C(1) << 32) / (uint64_t)modulo + 1u);
+    seg->solo_quad = 1;
+    seg->solo_add = 1;
+    seg->ini = ini;
+    seg->fin = ini;
+    if ((modulo & (modulo - 1u)) == 0u) {
+        uint8_t pb = 0;
+        uint32_t t = modulo;
+        while (t > 1u) { t >>= 1; pb++; }
+        if (pb >= 1 && pb <= 16) {
+            seg->es_pow2 = 1;
+            seg->pow2_b = pb;
+        }
+    }
+}
+
+static void ronda_seg_finalizar(RondaSeg *seg) {
+    uint32_t P = seg->modulo;
+    if (!seg->es_pow2 && seg->solo_add) {
+        if (P >= 2049u && P <= 4095u) {
+            // Barrett-16 perezoso: x, y permanecen en [0, 2*P) con un solo clamp
+            // al final del segmento (exacto para todo P en [2049, 4095]).
+            seg->bar16_M = (uint16_t)((UINT32_C(1) << 26) / P);
+            seg->bar16_M2 = (uint16_t)((UINT32_C(1) << 15) / P);
+            seg->bar16_ok = 2;
+        } else if (P >= 1025u && P <= 2048u) {
+            seg->bar16_M = (uint16_t)((UINT32_C(1) << 24) / P);
+            seg->bar16_M2 = (uint16_t)((UINT32_C(1) << 15) / P);
+            seg->bar16_ok = 1;
+        }
+    }
 }
 
 static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_post_ini,
@@ -4919,29 +5130,34 @@ static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_po
     }
 
     int cap_k = 1024;
-    uint16_t *claves = a_malloc((size_t)cap_k * sizeof(uint16_t));
-    if (!claves) return 0;
+    RondaKC *kc = a_malloc((size_t)cap_k * sizeof *kc);
+    uint8_t *flags = a_malloc((size_t)cap_k * sizeof *flags);
+    if (!kc || !flags) { free(kc); free(flags); return 0; }
     int n_rondas = 0;
-    uint32_t modulo = 0;
+    int n_segs = 0;
+    RondaSeg segs[JIT_RONDAS_SEG_MAX];
+    memset(segs, 0, sizeof segs);
     int pos = pre_fin;
     int last_round_end = pre_fin;
 
     while (pos < raiz->n) {
         RElem stk[32];
         int sp = 2;
-        stk[0] = (RElem){1, 0, 0, 0};  // x
-        stk[1] = (RElem){0, 1, 0, 0};  // y
+        stk[0] = (RElem){1, 0, 0, 0, 0};  // x
+        stk[1] = (RElem){0, 1, 0, 0, 0};  // y
         int fin_r = -1;
         uint32_t mod_r = 0;
-        uint16_t key_r = 0;
+        uint16_t key_r = 0, coef_r = 0;
+        uint8_t flag_r = 0;
         int i = pos;
-        for (; i < raiz->n && i - pos < 48; i++) {
+        for (; i < raiz->n && i - pos < 64; i++) {
             const Item *it = &raiz->items[i];
             if (it->tipo == IT_NUM) {
                 if (sp >= 32) break;
                 double d = it->num;
+                if (!isfinite(d) || d < -1000000000.0 || d > 1000000000.0) break;
                 int64_t iv = (int64_t)d;
-                if (!isfinite(d) || (double)iv != d || iv < -1000000000 || iv > 1000000000) break;
+                if ((double)iv != d) break;
                 stk[sp++] = re_const(iv);
                 continue;
             }
@@ -4996,14 +5212,14 @@ static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_po
                 break;
             }
             case OP_NEG:
-                if (sp < 1) goto ronda_fail;
+                if (sp < 1 || stk[sp - 1].is_xor) goto ronda_fail;
                 stk[sp - 1].cx = -stk[sp - 1].cx;
                 stk[sp - 1].cy = -stk[sp - 1].cy;
                 stk[sp - 1].cyy = -stk[sp - 1].cyy;
                 stk[sp - 1].c = -stk[sp - 1].c;
                 break;
             case OP_ADD:
-                if (sp < 2) goto ronda_fail;
+                if (sp < 2 || stk[sp - 1].is_xor || stk[sp - 2].is_xor) goto ronda_fail;
                 stk[sp - 2].cx += stk[sp - 1].cx;
                 stk[sp - 2].cy += stk[sp - 1].cy;
                 stk[sp - 2].cyy += stk[sp - 1].cyy;
@@ -5011,7 +5227,7 @@ static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_po
                 sp--;
                 break;
             case OP_SUB:
-                if (sp < 2) goto ronda_fail;
+                if (sp < 2 || stk[sp - 1].is_xor || stk[sp - 2].is_xor) goto ronda_fail;
                 stk[sp - 2].cx -= stk[sp - 1].cx;
                 stk[sp - 2].cy -= stk[sp - 1].cy;
                 stk[sp - 2].cyy -= stk[sp - 1].cyy;
@@ -5019,31 +5235,73 @@ static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_po
                 sp--;
                 break;
             case OP_MUL: {
-                if (sp < 2) goto ronda_fail;
+                if (sp < 2 || stk[sp - 1].is_xor || stk[sp - 2].is_xor) goto ronda_fail;
                 RElem a = stk[sp - 2], b = stk[sp - 1];
                 if (re_es_const(a)) {
-                    stk[sp - 2] = (RElem){b.cx * a.c, b.cy * a.c, b.cyy * a.c, b.c * a.c};
+                    stk[sp - 2] = (RElem){b.cx * a.c, b.cy * a.c, b.cyy * a.c, b.c * a.c, 0};
                 } else if (re_es_const(b)) {
-                    stk[sp - 2] = (RElem){a.cx * b.c, a.cy * b.c, a.cyy * b.c, a.c * b.c};
+                    stk[sp - 2] = (RElem){a.cx * b.c, a.cy * b.c, a.cyy * b.c, a.c * b.c, 0};
                 } else if (a.cx == 0 && a.cy == 1 && a.cyy == 0 && a.c == 0 &&
                            b.cx == 0 && b.cy == 1 && b.cyy == 0 && b.c == 0) {
-                    stk[sp - 2] = (RElem){0, 0, 1, 0};  // y * y
+                    stk[sp - 2] = (RElem){0, 0, 1, 0, 0};  // y * y
                 } else {
                     goto ronda_fail;
                 }
                 sp--;
                 break;
             }
-            case OP_MOD: {
+            case OP_XOR: {
+                if (sp < 2 || stk[sp - 1].is_xor || stk[sp - 2].is_xor) goto ronda_fail;
+                RElem a = stk[sp - 2], b = stk[sp - 1];
+                if (a.cx == 1 && a.cy == 0 && a.cyy == 0 && a.c == 0 && b.cx == 0) {
+                    stk[sp - 2] = (RElem){1, b.cy, b.cyy, b.c, 1};
+                } else if (b.cx == 1 && b.cy == 0 && b.cyy == 0 && b.c == 0 && a.cx == 0) {
+                    stk[sp - 2] = (RElem){1, a.cy, a.cyy, a.c, 1};
+                } else {
+                    goto ronda_fail;
+                }
+                sp--;
+                break;
+            }
+            case OP_MOD:
+            case OP_AND: {
                 if (sp != 3) goto ronda_fail;
-                if (!re_es_const(stk[2])) goto ronda_fail;
-                int64_t p = stk[2].c;
-                if (p < 2 || p > 65535) goto ronda_fail;
-                RElem bot = stk[0], expr = stk[1];
-                if (bot.cx != 0 || bot.cy != 1 || bot.cyy != 0 || bot.c != 0) goto ronda_fail;
-                if (expr.cx != 1 || expr.cy != 0 || expr.cyy != 1) goto ronda_fail;
+                RElem bot = stk[0];
+                if (bot.is_xor || bot.cx != 0 || bot.cy != 1 || bot.cyy != 0 || bot.c != 0)
+                    goto ronda_fail;
+                RElem expr = stk[1], mval = stk[2];
+                if (it->op == OP_AND && !re_es_const(mval) && re_es_const(expr)) {
+                    RElem tmp = expr; expr = mval; mval = tmp;
+                }
+                if (!re_es_const(mval)) goto ronda_fail;
+                int64_t p;
+                if (it->op == OP_MOD) {
+                    p = mval.c;
+                    if (p < 2 || p > 65535) goto ronda_fail;
+                } else {
+                    int64_t mask = mval.c;
+                    if (mask < 1 || mask > 65535 || ((mask + 1) & mask) != 0) goto ronda_fail;
+                    p = mask + 1;
+                }
+                int es_pow2 = ((p & (p - 1)) == 0);
+                if (expr.cx != 1) goto ronda_fail;
+                if (expr.is_xor) flag_r |= RONDA_FLAG_XOR;
+                if (expr.cyy == 1 && expr.cy == 0) {
+                    coef_r = 0;
+                } else if (expr.cyy == 0 && expr.cy >= 0) {
+                    int64_t cc = expr.cy;
+                    if (cc >= p) {
+                        if (expr.is_xor && !es_pow2) goto ronda_fail;
+                        cc %= p;
+                    }
+                    coef_r = (uint16_t)cc;
+                    flag_r |= RONDA_FLAG_LIN;
+                } else {
+                    goto ronda_fail;
+                }
                 int64_t k = expr.c;
                 if (k < 0 || k >= p) {
+                    if (expr.is_xor && (!es_pow2 || k < 0)) goto ronda_fail;
                     k %= p;
                     if (k < 0) k += p;
                 }
@@ -5059,116 +5317,138 @@ static int detectar_rondas_mod(const Bloque *raiz, int *out_pre_fin, int *out_po
 ronda_fail:
         break;
 ronda_ok:
-        if (n_rondas == 0) modulo = mod_r;
-        else if (mod_r != modulo) break;
+        if (n_segs == 0) {
+            ronda_seg_init(&segs[0], mod_r, 0);
+            n_segs = 1;
+        } else if (mod_r != segs[n_segs - 1].modulo) {
+            if (n_segs >= JIT_RONDAS_SEG_MAX) break;
+            ronda_seg_init(&segs[n_segs], mod_r, n_rondas);
+            n_segs++;
+        }
         if (n_rondas == cap_k) {
             cap_k *= 2;
-            uint16_t *nc = a_realloc(claves, (size_t)cap_k * sizeof(uint16_t));
-            if (!nc) { free(claves); return 0; }
-            claves = nc;
+            RondaKC *nkc = a_realloc(kc, (size_t)cap_k * sizeof *nkc);
+            uint8_t *nfl = a_realloc(flags, (size_t)cap_k * sizeof *nfl);
+            if (!nkc || !nfl) { free(nkc ? nkc : kc); free(nfl ? nfl : flags); return 0; }
+            kc = nkc;
+            flags = nfl;
         }
-        claves[n_rondas++] = key_r;
+        kc[n_rondas] = (RondaKC){key_r, coef_r};
+        flags[n_rondas] = flag_r;
+        n_rondas++;
+        RondaSeg *cur = &segs[n_segs - 1];
+        cur->fin = n_rondas;
+        if (flag_r & RONDA_FLAG_LIN) cur->solo_quad = 0;
+        if (flag_r & RONDA_FLAG_XOR) cur->solo_add = 0;
         pos = fin_r;
         last_round_end = fin_r;
     }
 
-    if (n_rondas < 64 || modulo < 2) {
-        free(claves);
+    if (n_rondas < 64 || n_segs == 0 || segs[0].modulo < 2) {
+        free(kc);
+        free(flags);
         return 0;
     }
+    for (int s = 0; s < n_segs; s++) ronda_seg_finalizar(&segs[s]);
+
     JitRondas *jr = a_calloc(1, sizeof *jr);
-    if (!jr) { free(claves); return 0; }
+    if (!jr) { free(kc); free(flags); return 0; }
+    uint32_t modulo = segs[0].modulo;
     jr->modulo = modulo;
-    jr->barrett_m = (uint32_t)((UINT64_C(1) << 32) / (uint64_t)modulo + 1u);
+    jr->barrett_m = segs[0].barrett_m;
     float inv_f = (float)(1.0 / (double)modulo);
     while ((double)inv_f * (double)modulo < 1.0) inv_f = nextafterf(inv_f, INFINITY);
     jr->inv_p_f = inv_f;
-    // Detecta módulos pseudo-Mersenne P = 2^b - c (c pequeño) donde 2 pliegues
-    // sustituyen por completo a float32/Barrett con aritmética entera exacta.
-    uint32_t b = 0;
-    while ((UINT32_C(1) << b) < modulo && b < 30) b++;
-    if (b >= 8 && b <= 15) {
-        uint64_t pow2 = UINT64_C(1) << b;
-        uint64_t c = pow2 - (uint64_t)modulo;
-        uint64_t mx = (uint64_t)(modulo - 1u) * (uint64_t)(modulo - 1u) + 2u * (uint64_t)(modulo - 1u);
-        if (c >= 1 && c <= 16 && mx < (UINT64_C(1) << 31)) {
-            uint64_t mask = pow2 - 1u;
-            uint64_t f1 = mask + c * (mx >> b);
-            uint64_t f2 = mask + c * (f1 >> b);
-            if (f2 < 2u * (uint64_t)modulo) {
-                jr->pm_b = (uint8_t)b;
-                jr->pm_c = (uint8_t)c;
-                // Reducción perezosa: si [0, B] es cerrado bajo una ronda
-                // (x + y*y + k) y 2 pliegues, un único clamp final basta y no
-                // hace falta recortar en cada ronda. Punto fijo desde B = P-1.
-                uint64_t B = (uint64_t)modulo - 1u;
-                for (int iter = 0; iter < 4; iter++) {
-                    uint64_t mx_l = B * B + B + ((uint64_t)modulo - 1u);
-                    if (mx_l >= (UINT64_C(1) << 31)) break;
-                    uint64_t f1_max = mask + c * (mx_l >> b);
-                    uint64_t q2 = f1_max >> b;
-                    uint64_t hi_max = (f1_max & mask) + c * q2;
-                    uint64_t hi_ant = q2 > 0 ? mask + c * (q2 - 1) : 0;
-                    uint64_t B_next = hi_max > hi_ant ? hi_max : hi_ant;
-                    if (B_next >= 2u * (uint64_t)modulo) break;
-                    if (B_next <= B) { jr->pm_lazy = 1; break; }
-                    B = B_next;
-                }
-                // Cierre en uint16 sin signo para P = 2^b - c (8 <= b <= 14):
-                // con M = 2^(15 - b), MP = M*P y Mc = M*c, se cumple
-                // 2^15 = MP + Mc, así que y^2 - q1*MP = (y^2 mod 2^15) + Mc*q1
-                // donde q1 = floor(y^2 / 2^15). Un único desplazamiento lógico
-                // >> b y resta de q2*P devuelve el estado a [0, B] < 2*P.
-                if (b <= 14) {
-                    uint64_t M = UINT64_C(1) << (15u - b);
-                    uint64_t MP = M * (uint64_t)modulo;
-                    uint64_t Mc = M * c;
-                    if (MP < 65536u) {
-                        uint64_t B16 = (uint64_t)modulo - 1u;
-                        for (int iter = 0; iter < 6; iter++) {
-                            if (B16 >= 32768u) break;
-                            uint64_t q1_max = (B16 * B16) >> 15;
-                            if (q1_max >= 32768u) break;
-                            uint64_t t_max = B16 + ((uint64_t)modulo - 1u) + 32767u + Mc * q1_max;
-                            if (t_max > 65535u) break;
-                            uint64_t q2_max = t_max >> b;
-                            uint64_t hi_max = (t_max & mask) + c * q2_max;
-                            uint64_t hi_ant = q2_max > 0 ? mask + c * (q2_max - 1u) : 0;
+    jr->kc = kc;
+    jr->flags = flags;
+    jr->n_rondas = n_rondas;
+    jr->hay_pre_cvi = hay_cvi;
+    jr->pre_es_cvi_id = (uint8_t)pre_es_cvi_id;
+    jr->n_segs = n_segs;
+    memcpy(jr->segs, segs, (size_t)n_segs * sizeof(RondaSeg));
+
+    // Ruta rápida PM16 preservada para cadenas de un único segmento cuadrático+add.
+    if (n_segs == 1 && segs[0].solo_quad && segs[0].solo_add) {
+        uint16_t *claves = a_malloc((size_t)n_rondas * sizeof *claves);
+        if (claves) {
+            for (int r = 0; r < n_rondas; r++) claves[r] = kc[r].k;
+            jr->claves = claves;
+            // Detecta módulos pseudo-Mersenne P = 2^b - c (c pequeño) donde 2 pliegues
+            // sustituyen por completo a float32/Barrett con aritmética entera exacta.
+            uint32_t b = 0;
+            while ((UINT32_C(1) << b) < modulo && b < 30) b++;
+            if (b >= 8 && b <= 15) {
+                uint64_t pow2 = UINT64_C(1) << b;
+                uint64_t c = pow2 - (uint64_t)modulo;
+                uint64_t mx = (uint64_t)(modulo - 1u) * (uint64_t)(modulo - 1u) + 2u * (uint64_t)(modulo - 1u);
+                if (c >= 1 && c <= 16 && mx < (UINT64_C(1) << 31)) {
+                    uint64_t mask = pow2 - 1u;
+                    uint64_t f1 = mask + c * (mx >> b);
+                    uint64_t f2 = mask + c * (f1 >> b);
+                    if (f2 < 2u * (uint64_t)modulo) {
+                        jr->pm_b = (uint8_t)b;
+                        jr->pm_c = (uint8_t)c;
+                        uint64_t B = (uint64_t)modulo - 1u;
+                        for (int iter = 0; iter < 4; iter++) {
+                            uint64_t mx_l = B * B + B + ((uint64_t)modulo - 1u);
+                            if (mx_l >= (UINT64_C(1) << 31)) break;
+                            uint64_t f1_max = mask + c * (mx_l >> b);
+                            uint64_t q2 = f1_max >> b;
+                            uint64_t hi_max = (f1_max & mask) + c * q2;
+                            uint64_t hi_ant = q2 > 0 ? mask + c * (q2 - 1) : 0;
                             uint64_t B_next = hi_max > hi_ant ? hi_max : hi_ant;
                             if (B_next >= 2u * (uint64_t)modulo) break;
-                            if (B_next <= B16) {
-                                jr->pm16_ok = 1;
-                                jr->pm16_mp = (uint16_t)MP;
-                                break;
+                            if (B_next <= B) { jr->pm_lazy = 1; break; }
+                            B = B_next;
+                        }
+                        if (b <= 14) {
+                            uint64_t M = UINT64_C(1) << (15u - b);
+                            uint64_t MP = M * (uint64_t)modulo;
+                            uint64_t Mc = M * c;
+                            if (MP < 65536u) {
+                                uint64_t B16 = (uint64_t)modulo - 1u;
+                                for (int iter = 0; iter < 6; iter++) {
+                                    if (B16 >= 32768u) break;
+                                    uint64_t q1_max = (B16 * B16) >> 15;
+                                    if (q1_max >= 32768u) break;
+                                    uint64_t t_max = B16 + ((uint64_t)modulo - 1u) + 32767u + Mc * q1_max;
+                                    if (t_max > 65535u) break;
+                                    uint64_t q2_max = t_max >> b;
+                                    uint64_t hi_max = (t_max & mask) + c * q2_max;
+                                    uint64_t hi_ant = q2_max > 0 ? mask + c * (q2_max - 1u) : 0;
+                                    uint64_t B_next = hi_max > hi_ant ? hi_max : hi_ant;
+                                    if (B_next >= 2u * (uint64_t)modulo) break;
+                                    if (B_next <= B16) {
+                                        jr->pm16_ok = 1;
+                                        jr->pm16_mp = (uint16_t)MP;
+                                        break;
+                                    }
+                                    B16 = B_next;
+                                }
                             }
-                            B16 = B_next;
                         }
                     }
                 }
             }
-        }
-    }
-    jr->claves = claves;
-    jr->n_rondas = n_rondas;
-    jr->hay_pre_cvi = hay_cvi;
-    jr->pre_es_cvi_id = (uint8_t)pre_es_cvi_id;
 #if defined(__ARM_NEON) && defined(__aarch64__)
-    if (jr->pm16_ok && modulo <= 4096u) {
-        uint16_t *sq = a_malloc((size_t)modulo * sizeof *sq);
-        uint16_t *red = a_malloc((size_t)(3u * modulo) * sizeof *red);
-        if (sq && red) {
-            for (uint32_t v = 0; v < modulo; v++)
-                sq[v] = (uint16_t)(((uint64_t)v * (uint64_t)v) % (uint64_t)modulo);
-            for (uint32_t t = 0; t < 3u * modulo; t++)
-                red[t] = (uint16_t)(t % modulo);
-            jr->pm16_sq = sq;
-            jr->pm16_red = red;
-        } else {
-            free(sq);
-            free(red);
+            if (jr->pm16_ok && modulo <= 4096u) {
+                uint16_t *sq = a_malloc((size_t)modulo * sizeof *sq);
+                uint16_t *red = a_malloc((size_t)(3u * modulo) * sizeof *red);
+                if (sq && red) {
+                    for (uint32_t v = 0; v < modulo; v++)
+                        sq[v] = (uint16_t)(((uint64_t)v * (uint64_t)v) % (uint64_t)modulo);
+                    for (uint32_t t = 0; t < 3u * modulo; t++)
+                        red[t] = (uint16_t)(t % modulo);
+                    jr->pm16_sq = sq;
+                    jr->pm16_red = red;
+                } else {
+                    free(sq);
+                    free(red);
+                }
+            }
+#endif
         }
     }
-#endif
     *out_pre_fin = pre_fin;
     *out_post_ini = last_round_end;
     *out_rondas = jr;
@@ -5176,32 +5456,67 @@ ronda_ok:
 }
 
 static void rondas_eval_uno(const JitRondas *jr, double x0, double y0, double *ox, double *oy) {
-    uint32_t P = jr->modulo;
-    int R = jr->n_rondas;
-    const uint16_t *ks = jr->claves;
-    if (x0 >= 0.0 && y0 >= 0.0 && x0 < (double)P && y0 < (double)P &&
+    uint32_t P0 = jr->modulo;
+    const RondaKC *kc = jr->kc;
+    const uint8_t *fl = jr->flags;
+    if (x0 >= 0.0 && y0 >= 0.0 && x0 < (double)P0 && y0 < (double)P0 &&
         floor(x0) == x0 && floor(y0) == y0) {
         uint32_t x = (uint32_t)x0, y = (uint32_t)y0;
-        uint32_t M = jr->barrett_m;
-        for (int r = 0; r < R; r++) {
-            uint32_t t = x + y * y + (uint32_t)ks[r];
-            uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
-            int32_t rem = (int32_t)(t - q * P);
-            if (rem < 0) rem += (int32_t)P;
-            x = y;
-            y = (uint32_t)rem;
+        for (int s = 0; s < jr->n_segs; s++) {
+            const RondaSeg *seg = &jr->segs[s];
+            uint32_t P = seg->modulo;
+            if (s > 0 && P < jr->segs[s - 1].modulo) { x %= P; y %= P; }
+            if (seg->es_pow2) {
+                uint32_t mask = P - 1u;
+                for (int r = seg->ini; r < seg->fin; r++) {
+                    uint8_t f = fl[r];
+                    uint32_t m = (f & RONDA_FLAG_LIN) ? (uint32_t)kc[r].c : y;
+                    uint32_t val = y * m + (uint32_t)kc[r].k;
+                    uint32_t nxt = ((f & RONDA_FLAG_XOR) ? (x ^ val) : (x + val)) & mask;
+                    x = y;
+                    y = nxt;
+                }
+            } else {
+                uint32_t M = seg->barrett_m;
+                for (int r = seg->ini; r < seg->fin; r++) {
+                    uint8_t f = fl[r];
+                    uint32_t m = (f & RONDA_FLAG_LIN) ? (uint32_t)kc[r].c : y;
+                    uint32_t val = y * m + (uint32_t)kc[r].k;
+                    uint32_t t = (f & RONDA_FLAG_XOR) ? (x ^ val) : (x + val);
+                    uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
+                    int32_t rem = (int32_t)(t - q * P);
+                    if (rem < 0) rem += (int32_t)P;
+                    x = y;
+                    y = (uint32_t)rem;
+                }
+            }
         }
         *ox = (double)x;
         *oy = (double)y;
         return;
     }
-    double x = x0, y = y0, pd = (double)P;
-    for (int r = 0; r < R; r++) {
-        double t = x + y * y + (double)ks[r];
-        double rem = ay_mod(t, pd);
-        if (!isfinite(rem)) { *ox = rem; *oy = rem; return; }
-        x = y;
-        y = rem;
+    double x = x0, y = y0;
+    for (int s = 0; s < jr->n_segs; s++) {
+        const RondaSeg *seg = &jr->segs[s];
+        double pd = (double)seg->modulo;
+        for (int r = seg->ini; r < seg->fin; r++) {
+            uint8_t f = fl[r];
+            double m = (f & RONDA_FLAG_LIN) ? (double)kc[r].c : y;
+            double val = y * m + (double)kc[r].k;
+            double t;
+            if (f & RONDA_FLAG_XOR) {
+                if (!isfinite(x) || !isfinite(val) || floor(x) != x || floor(val) != val) {
+                    *ox = NAN; *oy = NAN; return;
+                }
+                t = (double)((int64_t)x ^ (int64_t)val);
+            } else {
+                t = x + val;
+            }
+            double rem = ay_mod(t, pd);
+            if (!isfinite(rem)) { *ox = rem; *oy = rem; return; }
+            x = y;
+            y = rem;
+        }
     }
     *ox = x;
     *oy = y;
@@ -5368,7 +5683,7 @@ static int quad_eval_4_avx2(const SimbQuadTrig *q, double max_frac, int reps,
     const __m256d vky90 = _mm256_set1_pd(q->k_y * (1.0 / 90.0));
     const __m256d vr2 = _mm256_set1_pd(q->r2);
     const __m256d vdn = _mm256_set1_pd(q->delta_n);
-    const __m256d vdos = _mm256_set1_pd(2.0);
+    const __m256d vkxy = _mm256_set1_pd(q->k_xy);
     const __m256d vmax = _mm256_set1_pd(max_frac);
     const __m256d vlim = _mm256_set1_pd(1e9);
     const __m256d vmenoslim = _mm256_set1_pd(-1e9);
@@ -5390,9 +5705,13 @@ static int quad_eval_4_avx2(const SimbQuadTrig *q, double max_frac, int reps,
         const __m256d vzy2 = _mm256_mul_pd(vzy, vzy);
         const __m256d vmag = _mm256_add_pd(vzx2, vzy2);
         if (_mm256_movemask_pd(_mm256_cmp_pd(vmag, vr2, _CMP_LT_OQ)) != 0xF) break;
-        const __m256d vtx = _mm256_add_pd(_mm256_sub_pd(vzx2, vzy2), vcx);
-        const __m256d vty =
-            _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(vdos, vzx), vzy), vcy);
+        __m256d vdx = _mm256_sub_pd(vzx2, vzy2);
+        if (q->abs_tx) vdx = _mm256_andnot_pd(vmenoscero, vdx);
+        const __m256d vtx = _mm256_add_pd(vdx, vcx);
+        const __m256d vzye = q->abs_zy ? _mm256_andnot_pd(vmenoscero, vzy) : vzy;
+        __m256d vp = _mm256_mul_pd(_mm256_mul_pd(vzx, vzye), vkxy);
+        if (q->abs_ty) vp = _mm256_andnot_pd(vmenoscero, vp);
+        const __m256d vty = _mm256_add_pd(vp, vcy);
         const __m256d vqx = _mm256_mul_pd(vtx, vkx90);
         const __m256d vqy = _mm256_mul_pd(vty, vky90);
         // Fuera de (-1e9, 1e9) el filtro no decide y el escalar evalúa el seno.
@@ -5464,7 +5783,8 @@ static int quad_puro_eval_4_avx2(const SimbQuadPuro *q, int reps,
     __m256d vn = _mm256_loadu_pd(nn);
     const __m256d vr2 = _mm256_set1_pd(q->r2);
     const __m256d vdn = _mm256_set1_pd(q->delta_n);
-    const __m256d vdos = _mm256_set1_pd(2.0);
+    const __m256d vkxy = _mm256_set1_pd(q->k_xy);
+    const __m256d vmenoscero = _mm256_set1_pd(-0.0);
     __m256i vsnap_x = _mm256_castpd_si256(vzx);
     __m256i vsnap_y = _mm256_castpd_si256(vzy);
     int snap_len = 1, snap_step = 0;
@@ -5476,9 +5796,13 @@ static int quad_puro_eval_4_avx2(const SimbQuadPuro *q, int reps,
         const __m256d vdentro = q->cond_es_le ? _mm256_cmp_pd(vmag, vr2, _CMP_LE_OQ)
                                               : _mm256_cmp_pd(vmag, vr2, _CMP_LT_OQ);
         if (_mm256_movemask_pd(vdentro) != 0xF) break;
-        const __m256d vtx = _mm256_add_pd(_mm256_sub_pd(vzx2, vzy2), vcx);
-        const __m256d vty =
-            _mm256_add_pd(_mm256_mul_pd(_mm256_mul_pd(vdos, vzx), vzy), vcy);
+        __m256d vdx = _mm256_sub_pd(vzx2, vzy2);
+        if (q->abs_tx) vdx = _mm256_andnot_pd(vmenoscero, vdx);
+        const __m256d vtx = _mm256_add_pd(vdx, vcx);
+        const __m256d vzye = q->abs_zy ? _mm256_andnot_pd(vmenoscero, vzy) : vzy;
+        __m256d vp = _mm256_mul_pd(_mm256_mul_pd(vzx, vzye), vkxy);
+        if (q->abs_ty) vp = _mm256_andnot_pd(vmenoscero, vp);
+        const __m256d vty = _mm256_add_pd(vp, vcy);
         // Punto fijo: se sale antes de actualizar y el escalar lo remata.
         const __m256i vfijo = _mm256_and_si256(
             _mm256_cmpeq_epi64(_mm256_castpd_si256(vtx), _mm256_castpd_si256(vzx)),
@@ -5532,7 +5856,7 @@ static int quad_eval_2_neon(const SimbQuadTrig *q, double max_frac, int reps,
     const float64x2_t vky90 = vdupq_n_f64(q->k_y * (1.0 / 90.0));
     const float64x2_t vr2 = vdupq_n_f64(q->r2);
     const float64x2_t vdn = vdupq_n_f64(q->delta_n);
-    const float64x2_t vdos = vdupq_n_f64(2.0);
+    const float64x2_t vkxy = vdupq_n_f64(q->k_xy);
     const float64x2_t vmax = vdupq_n_f64(max_frac);
     const float64x2_t vlim = vdupq_n_f64(1e9);
     const float64x2_t vmenoslim = vdupq_n_f64(-1e9);
@@ -5550,8 +5874,13 @@ static int quad_eval_2_neon(const SimbQuadTrig *q, double max_frac, int reps,
         const float64x2_t vzy2 = vmulq_f64(vzy, vzy);
         const float64x2_t vmag = vaddq_f64(vzx2, vzy2);
         if (!ambos_u64(vcltq_f64(vmag, vr2))) break;
-        const float64x2_t vtx = vaddq_f64(vsubq_f64(vzx2, vzy2), vcx);
-        const float64x2_t vty = vaddq_f64(vmulq_f64(vmulq_f64(vdos, vzx), vzy), vcy);
+        float64x2_t vdx = vsubq_f64(vzx2, vzy2);
+        if (q->abs_tx) vdx = vabsq_f64(vdx);
+        const float64x2_t vtx = vaddq_f64(vdx, vcx);
+        const float64x2_t vzye = q->abs_zy ? vabsq_f64(vzy) : vzy;
+        float64x2_t vp = vmulq_f64(vmulq_f64(vzx, vzye), vkxy);
+        if (q->abs_ty) vp = vabsq_f64(vp);
+        const float64x2_t vty = vaddq_f64(vp, vcy);
         const float64x2_t vqx = vmulq_f64(vtx, vkx90);
         const float64x2_t vqy = vmulq_f64(vty, vky90);
         const uint64x2_t vrango_x = vandq_u64(vcgtq_f64(vqx, vmenoslim), vcltq_f64(vqx, vlim));
@@ -5609,7 +5938,7 @@ static int quad_puro_eval_2_neon(const SimbQuadPuro *q, int reps,
     float64x2_t vn = vld1q_f64(nn);
     const float64x2_t vr2 = vdupq_n_f64(q->r2);
     const float64x2_t vdn = vdupq_n_f64(q->delta_n);
-    const float64x2_t vdos = vdupq_n_f64(2.0);
+    const float64x2_t vkxy = vdupq_n_f64(q->k_xy);
     uint64x2_t vsnap_x = vreinterpretq_u64_f64(vzx);
     uint64x2_t vsnap_y = vreinterpretq_u64_f64(vzy);
     int snap_len = 1, snap_step = 0;
@@ -5620,8 +5949,13 @@ static int quad_puro_eval_2_neon(const SimbQuadPuro *q, int reps,
         const float64x2_t vmag = vaddq_f64(vzx2, vzy2);
         const uint64x2_t vdentro = q->cond_es_le ? vcleq_f64(vmag, vr2) : vcltq_f64(vmag, vr2);
         if (!ambos_u64(vdentro)) break;
-        const float64x2_t vtx = vaddq_f64(vsubq_f64(vzx2, vzy2), vcx);
-        const float64x2_t vty = vaddq_f64(vmulq_f64(vmulq_f64(vdos, vzx), vzy), vcy);
+        float64x2_t vdx = vsubq_f64(vzx2, vzy2);
+        if (q->abs_tx) vdx = vabsq_f64(vdx);
+        const float64x2_t vtx = vaddq_f64(vdx, vcx);
+        const float64x2_t vzye = q->abs_zy ? vabsq_f64(vzy) : vzy;
+        float64x2_t vp = vmulq_f64(vmulq_f64(vzx, vzye), vkxy);
+        if (q->abs_ty) vp = vabsq_f64(vp);
+        const float64x2_t vty = vaddq_f64(vp, vcy);
         const uint64x2_t vfijo = vandq_u64(vceqq_u64(vreinterpretq_u64_f64(vtx),
                                                      vreinterpretq_u64_f64(vzx)),
                                            vceqq_u64(vreinterpretq_u64_f64(vty),
@@ -5666,7 +6000,7 @@ static int quad_eval_4_neon(const SimbQuadTrig *q, double max_frac, int reps,
     const float64x2_t vky90 = vdupq_n_f64(q->k_y * (1.0 / 90.0));
     const float64x2_t vr2 = vdupq_n_f64(q->r2);
     const float64x2_t vdn = vdupq_n_f64(q->delta_n);
-    const float64x2_t vdos = vdupq_n_f64(2.0);
+    const float64x2_t vkxy = vdupq_n_f64(q->k_xy);
     const float64x2_t vmax = vdupq_n_f64(max_frac);
     const float64x2_t vlim = vdupq_n_f64(1e9);
     const float64x2_t vmenoslim = vdupq_n_f64(-1e9);
@@ -5689,10 +6023,18 @@ static int quad_eval_4_neon(const SimbQuadTrig *q, double max_frac, int reps,
         const float64x2_t vmag0 = vaddq_f64(vzx2_0, vzy2_0);
         const float64x2_t vmag1 = vaddq_f64(vzx2_1, vzy2_1);
         if (!ambos_u64(vandq_u64(vcltq_f64(vmag0, vr2), vcltq_f64(vmag1, vr2)))) break;
-        const float64x2_t vtx0 = vaddq_f64(vsubq_f64(vzx2_0, vzy2_0), vcx0);
-        const float64x2_t vtx1 = vaddq_f64(vsubq_f64(vzx2_1, vzy2_1), vcx1);
-        const float64x2_t vty0 = vaddq_f64(vmulq_f64(vmulq_f64(vdos, vzx0), vzy0), vcy0);
-        const float64x2_t vty1 = vaddq_f64(vmulq_f64(vmulq_f64(vdos, vzx1), vzy1), vcy1);
+        float64x2_t vdx0 = vsubq_f64(vzx2_0, vzy2_0);
+        float64x2_t vdx1 = vsubq_f64(vzx2_1, vzy2_1);
+        if (q->abs_tx) { vdx0 = vabsq_f64(vdx0); vdx1 = vabsq_f64(vdx1); }
+        const float64x2_t vtx0 = vaddq_f64(vdx0, vcx0);
+        const float64x2_t vtx1 = vaddq_f64(vdx1, vcx1);
+        const float64x2_t vzye0 = q->abs_zy ? vabsq_f64(vzy0) : vzy0;
+        const float64x2_t vzye1 = q->abs_zy ? vabsq_f64(vzy1) : vzy1;
+        float64x2_t vp0 = vmulq_f64(vmulq_f64(vzx0, vzye0), vkxy);
+        float64x2_t vp1 = vmulq_f64(vmulq_f64(vzx1, vzye1), vkxy);
+        if (q->abs_ty) { vp0 = vabsq_f64(vp0); vp1 = vabsq_f64(vp1); }
+        const float64x2_t vty0 = vaddq_f64(vp0, vcy0);
+        const float64x2_t vty1 = vaddq_f64(vp1, vcy1);
         const float64x2_t vqx0 = vmulq_f64(vtx0, vkx90);
         const float64x2_t vqx1 = vmulq_f64(vtx1, vkx90);
         const float64x2_t vqy0 = vmulq_f64(vty0, vky90);
@@ -5787,7 +6129,7 @@ static int quad_puro_eval_4_neon(const SimbQuadPuro *q, int reps,
     float64x2_t vn1 = vld1q_f64(nn + 2);
     const float64x2_t vr2 = vdupq_n_f64(q->r2);
     const float64x2_t vdn = vdupq_n_f64(q->delta_n);
-    const float64x2_t vdos = vdupq_n_f64(2.0);
+    const float64x2_t vkxy = vdupq_n_f64(q->k_xy);
     uint64x2_t vsnap_x0 = vreinterpretq_u64_f64(vzx0);
     uint64x2_t vsnap_x1 = vreinterpretq_u64_f64(vzx1);
     uint64x2_t vsnap_y0 = vreinterpretq_u64_f64(vzy0);
@@ -5804,10 +6146,18 @@ static int quad_puro_eval_4_neon(const SimbQuadPuro *q, int reps,
         const uint64x2_t vd0 = q->cond_es_le ? vcleq_f64(vmag0, vr2) : vcltq_f64(vmag0, vr2);
         const uint64x2_t vd1 = q->cond_es_le ? vcleq_f64(vmag1, vr2) : vcltq_f64(vmag1, vr2);
         if (!ambos_u64(vandq_u64(vd0, vd1))) break;
-        const float64x2_t vtx0 = vaddq_f64(vsubq_f64(vzx2_0, vzy2_0), vcx0);
-        const float64x2_t vtx1 = vaddq_f64(vsubq_f64(vzx2_1, vzy2_1), vcx1);
-        const float64x2_t vty0 = vaddq_f64(vmulq_f64(vmulq_f64(vdos, vzx0), vzy0), vcy0);
-        const float64x2_t vty1 = vaddq_f64(vmulq_f64(vmulq_f64(vdos, vzx1), vzy1), vcy1);
+        float64x2_t vdx0 = vsubq_f64(vzx2_0, vzy2_0);
+        float64x2_t vdx1 = vsubq_f64(vzx2_1, vzy2_1);
+        if (q->abs_tx) { vdx0 = vabsq_f64(vdx0); vdx1 = vabsq_f64(vdx1); }
+        const float64x2_t vtx0 = vaddq_f64(vdx0, vcx0);
+        const float64x2_t vtx1 = vaddq_f64(vdx1, vcx1);
+        const float64x2_t vzye0 = q->abs_zy ? vabsq_f64(vzy0) : vzy0;
+        const float64x2_t vzye1 = q->abs_zy ? vabsq_f64(vzy1) : vzy1;
+        float64x2_t vp0 = vmulq_f64(vmulq_f64(vzx0, vzye0), vkxy);
+        float64x2_t vp1 = vmulq_f64(vmulq_f64(vzx1, vzye1), vkxy);
+        if (q->abs_ty) { vp0 = vabsq_f64(vp0); vp1 = vabsq_f64(vp1); }
+        const float64x2_t vty0 = vaddq_f64(vp0, vcy0);
+        const float64x2_t vty1 = vaddq_f64(vp1, vcy1);
         const uint64x2_t vfijo0 = vandq_u64(
             vceqq_u64(vreinterpretq_u64_f64(vtx0), vreinterpretq_u64_f64(vzx0)),
             vceqq_u64(vreinterpretq_u64_f64(vty0), vreinterpretq_u64_f64(vzy0)));
@@ -5849,11 +6199,12 @@ static int quad_puro_eval_4_neon(const SimbQuadPuro *q, int reps,
 #endif  // aarch64
 
 static void rondas_eval_bloque32(const JitRondas *jr, uint32_t x[32], uint32_t y[32]) {
-    uint32_t P = jr->modulo;
-    int R = jr->n_rondas;
-    const uint16_t *ks = jr->claves;
+    if (jr->n_segs == 1 && jr->segs[0].solo_quad && jr->segs[0].solo_add && jr->claves) {
+        uint32_t P = jr->modulo;
+        int R = jr->n_rondas;
+        const uint16_t *ks = jr->claves;
 #if defined(__ARM_NEON)
-    if (jr->pm_b == 12 && jr->pm_c == 3) {
+        if (jr->pm_b == 12 && jr->pm_c == 3) {
         const uint32x4_t vmask = vdupq_n_u32(4095u);
         const uint32x4_t vPu = vdupq_n_u32(P);
         const uint32x4_t v3 = vdupq_n_u32(3u);
@@ -5982,26 +6333,75 @@ static void rondas_eval_bloque32(const JitRondas *jr, uint32_t x[32], uint32_t y
         return;
     }
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (jr->pm_b > 0 && __builtin_cpu_supports("avx2")) {
-        rondas_eval_bloque32_pm_avx2(jr, x, y);
-        return;
-    }
-    if (P <= 4096 && __builtin_cpu_supports("avx2")) {
-        rondas_eval_bloque32_avx2(jr, x, y);
-        return;
-    }
+        if (jr->pm_b > 0 && __builtin_cpu_supports("avx2")) {
+            rondas_eval_bloque32_pm_avx2(jr, x, y);
+            return;
+        }
+        if (P <= 4096 && __builtin_cpu_supports("avx2")) {
+            rondas_eval_bloque32_avx2(jr, x, y);
+            return;
+        }
 #endif
-    uint32_t M = jr->barrett_m;
-    for (int r = 0; r < R; r++) {
-        uint32_t k = (uint32_t)ks[r];
-        for (int i = 0; i < 32; i++) {
-            uint32_t yi = y[i];
-            uint32_t t = x[i] + yi * yi + k;
-            uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
-            int32_t rem = (int32_t)(t - q * P);
-            if (rem < 0) rem += (int32_t)P;
-            x[i] = yi;
-            y[i] = (uint32_t)rem;
+        uint32_t M = jr->barrett_m;
+        for (int r = 0; r < R; r++) {
+            uint32_t k = (uint32_t)ks[r];
+            for (int i = 0; i < 32; i++) {
+                uint32_t yi = y[i];
+                uint32_t t = x[i] + yi * yi + k;
+                uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
+                int32_t rem = (int32_t)(t - q * P);
+                if (rem < 0) rem += (int32_t)P;
+                x[i] = yi;
+                y[i] = (uint32_t)rem;
+            }
+        }
+        return;
+    }
+    // Respaldo multisegmento portátil: admite rondas cuadráticas/lineales y
+    // mezcla por suma o XOR con módulo primo o potencia de 2.
+    const RondaKC *kc = jr->kc;
+    const uint8_t *fl = jr->flags;
+    for (int s = 0; s < jr->n_segs; s++) {
+        const RondaSeg *seg = &jr->segs[s];
+        uint32_t P = seg->modulo;
+        if (s > 0 && P < jr->segs[s - 1].modulo) {
+            for (int i = 0; i < 32; i++) { x[i] %= P; y[i] %= P; }
+        }
+        if (seg->es_pow2) {
+            uint32_t mask = P - 1u;
+            for (int r = seg->ini; r < seg->fin; r++) {
+                uint8_t f = fl[r];
+                uint32_t k = (uint32_t)kc[r].k;
+                uint32_t c = (uint32_t)kc[r].c;
+                int es_lin = (f & RONDA_FLAG_LIN) != 0;
+                int es_xor = (f & RONDA_FLAG_XOR) != 0;
+                for (int i = 0; i < 32; i++) {
+                    uint32_t yi = y[i];
+                    uint32_t val = (es_lin ? yi * c : yi * yi) + k;
+                    uint32_t nxt = (es_xor ? (x[i] ^ val) : (x[i] + val)) & mask;
+                    x[i] = yi;
+                    y[i] = nxt;
+                }
+            }
+        } else {
+            uint32_t M = seg->barrett_m;
+            for (int r = seg->ini; r < seg->fin; r++) {
+                uint8_t f = fl[r];
+                uint32_t k = (uint32_t)kc[r].k;
+                uint32_t c = (uint32_t)kc[r].c;
+                int es_lin = (f & RONDA_FLAG_LIN) != 0;
+                int es_xor = (f & RONDA_FLAG_XOR) != 0;
+                for (int i = 0; i < 32; i++) {
+                    uint32_t yi = y[i];
+                    uint32_t val = (es_lin ? yi * c : yi * yi) + k;
+                    uint32_t t = es_xor ? (x[i] ^ val) : (x[i] + val);
+                    uint32_t q = (uint32_t)(((uint64_t)t * (uint64_t)M) >> 32);
+                    int32_t rem = (int32_t)(t - q * P);
+                    if (rem < 0) rem += (int32_t)P;
+                    x[i] = yi;
+                    y[i] = (uint32_t)rem;
+                }
+            }
         }
     }
 }
@@ -6327,6 +6727,322 @@ static void rondas_pm16_mixto100_b12_neon(const JitRondas *jr, uint16_t *bx, uin
 
 #undef PASO_PM16_NEON
 #undef PASO_PM16_NEON_B
+
+// Barrett exacto en uint16 sin signo para cualquier P en [1025, 4095] (no solo
+// pseudo-Mersenne), admitiendo rondas cuadráticas y lineales mezcladas sin
+// saltos:
+//   m  = es_lin ? c : y
+//   h  = floor((y << 3) * m / 2^15) = floor(y*m / 4096)
+//   q  = floor((h << 3) * M / 2^15) = floor(h*M / 4096), M = floor(2^24 / P)
+//   t  = x + k + y*m - q*P          (exacto en [0, 32767])
+//   q2 = floor(t * M2 / 2^15),      M2 = floor(2^15 / P)
+//   r  = t - q2*P                   (en [0, 2*P); una resta condicional -> [0, P))
+#define PASO_BAR16_NEON(dx_, sy_)                                              \
+    do {                                                                       \
+        uint16x8_t m_ = vbslq_u16(vis_q, (sy_), vc);                           \
+        int16x8_t ys_ = vshlq_n_s16(vreinterpretq_s16_u16(sy_), 3);            \
+        int16x8_t h_ = vqdmulhq_s16(ys_, vreinterpretq_s16_u16(m_));           \
+        int16x8_t q_ = vqdmulhq_s16(vshlq_n_s16(h_, 3), vM);                   \
+        uint16x8_t t_ = vmlaq_u16(vaddq_u16((dx_), vk), (sy_), m_);            \
+        t_ = vmlsq_u16(t_, vreinterpretq_u16_s16(q_), vP);                     \
+        int16x8_t q2_ = vqdmulhq_s16(vreinterpretq_s16_u16(t_), vM2);          \
+        uint16x8_t r_ = vmlsq_u16(t_, vreinterpretq_u16_s16(q2_), vP);         \
+        (dx_) = vsubq_u16(r_, vandq_u16(vcgeq_u16(r_, vP), vP));               \
+    } while (0)
+
+static void rondas_bar16_bloque64_neon(const RondaSeg *seg, const RondaKC *kc,
+                                       const uint8_t *fl, uint16_t *bx, uint16_t *by,
+                                       int r0, int r1) {
+    const uint16x8_t vP = vdupq_n_u16((uint16_t)seg->modulo);
+    const int16x8_t vM = vdupq_n_s16((int16_t)seg->bar16_M);
+    const int16x8_t vM2 = vdupq_n_s16((int16_t)seg->bar16_M2);
+
+    uint16x8_t vx0 = vld1q_u16(bx + 0),  vy0 = vld1q_u16(by + 0);
+    uint16x8_t vx1 = vld1q_u16(bx + 8),  vy1 = vld1q_u16(by + 8);
+    uint16x8_t vx2 = vld1q_u16(bx + 16), vy2 = vld1q_u16(by + 16);
+    uint16x8_t vx3 = vld1q_u16(bx + 24), vy3 = vld1q_u16(by + 24);
+    uint16x8_t vx4 = vld1q_u16(bx + 32), vy4 = vld1q_u16(by + 32);
+    uint16x8_t vx5 = vld1q_u16(bx + 40), vy5 = vld1q_u16(by + 40);
+    uint16x8_t vx6 = vld1q_u16(bx + 48), vy6 = vld1q_u16(by + 48);
+    uint16x8_t vx7 = vld1q_u16(bx + 56), vy7 = vld1q_u16(by + 56);
+
+    if (seg->bar16_ok == 2) {
+        // Variante perezosa (2049 <= P <= 4095): sin clamp por ronda; x, y en [0, 2*P).
+#define PASO_BAR16L_NEON(dx_, sy_)                                             \
+        do {                                                                   \
+            uint16x8_t m_ = vbslq_u16(vis_q, (sy_), vc);                       \
+            int16x8_t ys_ = vshlq_n_s16(vreinterpretq_s16_u16(sy_), 2);        \
+            int16x8_t h_ = vqdmulhq_s16(ys_, vreinterpretq_s16_u16(m_));       \
+            int16x8_t q_ = vqdmulhq_s16(vshlq_n_s16(h_, 2), vM);               \
+            uint16x8_t t_ = vmlaq_u16(vaddq_u16((dx_), vk), (sy_), m_);        \
+            t_ = vmlsq_u16(t_, vreinterpretq_u16_s16(q_), vP);                 \
+            int16x8_t q2_ = vqdmulhq_s16(vreinterpretq_s16_u16(t_), vM2);      \
+            (dx_) = vmlsq_u16(t_, vreinterpretq_u16_s16(q2_), vP);             \
+        } while (0)
+        for (int r = r0; r < r1; r += 2) {
+            uint16x8_t vk = vdupq_n_u16(kc[r].k);
+            uint16x8_t vc = vdupq_n_u16(kc[r].c);
+            uint16x8_t vis_q = vdupq_n_u16((fl[r] & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+            PASO_BAR16L_NEON(vx0, vy0);
+            PASO_BAR16L_NEON(vx1, vy1);
+            PASO_BAR16L_NEON(vx2, vy2);
+            PASO_BAR16L_NEON(vx3, vy3);
+            PASO_BAR16L_NEON(vx4, vy4);
+            PASO_BAR16L_NEON(vx5, vy5);
+            PASO_BAR16L_NEON(vx6, vy6);
+            PASO_BAR16L_NEON(vx7, vy7);
+
+            vk = vdupq_n_u16(kc[r + 1].k);
+            vc = vdupq_n_u16(kc[r + 1].c);
+            vis_q = vdupq_n_u16((fl[r + 1] & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+            PASO_BAR16L_NEON(vy0, vx0);
+            PASO_BAR16L_NEON(vy1, vx1);
+            PASO_BAR16L_NEON(vy2, vx2);
+            PASO_BAR16L_NEON(vy3, vx3);
+            PASO_BAR16L_NEON(vy4, vx4);
+            PASO_BAR16L_NEON(vy5, vx5);
+            PASO_BAR16L_NEON(vy6, vx6);
+            PASO_BAR16L_NEON(vy7, vx7);
+        }
+#undef PASO_BAR16L_NEON
+    } else {
+        for (int r = r0; r < r1; r += 2) {
+            uint16x8_t vk = vdupq_n_u16(kc[r].k);
+            uint16x8_t vc = vdupq_n_u16(kc[r].c);
+            uint16x8_t vis_q = vdupq_n_u16((fl[r] & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+            PASO_BAR16_NEON(vx0, vy0);
+            PASO_BAR16_NEON(vx1, vy1);
+            PASO_BAR16_NEON(vx2, vy2);
+            PASO_BAR16_NEON(vx3, vy3);
+            PASO_BAR16_NEON(vx4, vy4);
+            PASO_BAR16_NEON(vx5, vy5);
+            PASO_BAR16_NEON(vx6, vy6);
+            PASO_BAR16_NEON(vx7, vy7);
+
+            vk = vdupq_n_u16(kc[r + 1].k);
+            vc = vdupq_n_u16(kc[r + 1].c);
+            vis_q = vdupq_n_u16((fl[r + 1] & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+            PASO_BAR16_NEON(vy0, vx0);
+            PASO_BAR16_NEON(vy1, vx1);
+            PASO_BAR16_NEON(vy2, vx2);
+            PASO_BAR16_NEON(vy3, vx3);
+            PASO_BAR16_NEON(vy4, vx4);
+            PASO_BAR16_NEON(vy5, vx5);
+            PASO_BAR16_NEON(vy6, vx6);
+            PASO_BAR16_NEON(vy7, vx7);
+        }
+    }
+
+    vst1q_u16(bx + 0, vx0);  vst1q_u16(by + 0, vy0);
+    vst1q_u16(bx + 8, vx1);  vst1q_u16(by + 8, vy1);
+    vst1q_u16(bx + 16, vx2); vst1q_u16(by + 16, vy2);
+    vst1q_u16(bx + 24, vx3); vst1q_u16(by + 24, vy3);
+    vst1q_u16(bx + 32, vx4); vst1q_u16(by + 32, vy4);
+    vst1q_u16(bx + 40, vx5); vst1q_u16(by + 40, vy5);
+    vst1q_u16(bx + 48, vx6); vst1q_u16(by + 48, vy6);
+    vst1q_u16(bx + 56, vx7); vst1q_u16(by + 56, vy7);
+}
+#undef PASO_BAR16_NEON
+
+// Híbrido 72 px (64 NEON Barrett-16 perezoso + 8 escalares en la ALU entera):
+// 1008 px/fila dividen exacto en 14×72. En los carriles escalares, con
+// bM = floor(2^32/P) y t < 2^26, q <= t/P y rem = t - q*P queda en [0, 2*P)
+// sin saltos; un solo clamp al final del segmento deja todo en [0, P).
+static void rondas_bar16_lazy_mixto72_neon(const RondaSeg *seg, const RondaKC *kc,
+                                           const uint8_t *fl, uint16_t *bx, uint16_t *by,
+                                           int r0, int r1) {
+    const uint32_t P = seg->modulo;
+    const uint32_t bM = (uint32_t)((UINT64_C(1) << 32) / (uint64_t)P);
+    const uint16x8_t vP = vdupq_n_u16((uint16_t)P);
+    const int16x8_t vM = vdupq_n_s16((int16_t)seg->bar16_M);
+    const int16x8_t vM2 = vdupq_n_s16((int16_t)seg->bar16_M2);
+
+    uint16x8_t vx0 = vld1q_u16(bx + 0),  vy0 = vld1q_u16(by + 0);
+    uint16x8_t vx1 = vld1q_u16(bx + 8),  vy1 = vld1q_u16(by + 8);
+    uint16x8_t vx2 = vld1q_u16(bx + 16), vy2 = vld1q_u16(by + 16);
+    uint16x8_t vx3 = vld1q_u16(bx + 24), vy3 = vld1q_u16(by + 24);
+    uint16x8_t vx4 = vld1q_u16(bx + 32), vy4 = vld1q_u16(by + 32);
+    uint16x8_t vx5 = vld1q_u16(bx + 40), vy5 = vld1q_u16(by + 40);
+    uint16x8_t vx6 = vld1q_u16(bx + 48), vy6 = vld1q_u16(by + 48);
+    uint16x8_t vx7 = vld1q_u16(bx + 56), vy7 = vld1q_u16(by + 56);
+
+    uint32_t sx0 = bx[64], sy0 = by[64], sx1 = bx[65], sy1 = by[65];
+    uint32_t sx2 = bx[66], sy2 = by[66], sx3 = bx[67], sy3 = by[67];
+    uint32_t sx4 = bx[68], sy4 = by[68], sx5 = bx[69], sy5 = by[69];
+    uint32_t sx6 = bx[70], sy6 = by[70], sx7 = bx[71], sy7 = by[71];
+
+#define PASO_B16L_NEON(dx_, sy_)                                               \
+    do {                                                                       \
+        uint16x8_t m_ = vbslq_u16(vis_q, (sy_), vc);                           \
+        int16x8_t ys_ = vshlq_n_s16(vreinterpretq_s16_u16(sy_), 2);            \
+        int16x8_t h_ = vqdmulhq_s16(ys_, vreinterpretq_s16_u16(m_));           \
+        int16x8_t q_ = vqdmulhq_s16(vshlq_n_s16(h_, 2), vM);                   \
+        uint16x8_t t_ = vmlaq_u16(vaddq_u16((dx_), vk), (sy_), m_);            \
+        t_ = vmlsq_u16(t_, vreinterpretq_u16_s16(q_), vP);                     \
+        int16x8_t q2_ = vqdmulhq_s16(vreinterpretq_s16_u16(t_), vM2);          \
+        (dx_) = vmlsq_u16(t_, vreinterpretq_u16_s16(q2_), vP);                 \
+    } while (0)
+#define PASO_B16L_SCAL(dx_, sy_)                                               \
+    do {                                                                       \
+        uint32_t m_ = lin ? cr : (sy_);                                        \
+        uint32_t t_ = (dx_) + kr + (sy_) * m_;                                 \
+        uint32_t q_ = (uint32_t)(((uint64_t)t_ * (uint64_t)bM) >> 32);         \
+        (dx_) = t_ - q_ * P;                                                   \
+    } while (0)
+
+    for (int r = r0; r < r1; r += 2) {
+        uint32_t kr = kc[r].k, cr = kc[r].c, lin = fl[r] & RONDA_FLAG_LIN;
+        uint16x8_t vk = vdupq_n_u16((uint16_t)kr), vc = vdupq_n_u16((uint16_t)cr);
+        uint16x8_t vis_q = vdupq_n_u16(lin ? 0u : 0xFFFFu);
+        PASO_B16L_NEON(vx0, vy0); PASO_B16L_NEON(vx1, vy1); PASO_B16L_SCAL(sx0, sy0); PASO_B16L_SCAL(sx1, sy1);
+        PASO_B16L_NEON(vx2, vy2); PASO_B16L_NEON(vx3, vy3); PASO_B16L_SCAL(sx2, sy2); PASO_B16L_SCAL(sx3, sy3);
+        PASO_B16L_NEON(vx4, vy4); PASO_B16L_NEON(vx5, vy5); PASO_B16L_SCAL(sx4, sy4); PASO_B16L_SCAL(sx5, sy5);
+        PASO_B16L_NEON(vx6, vy6); PASO_B16L_NEON(vx7, vy7); PASO_B16L_SCAL(sx6, sy6); PASO_B16L_SCAL(sx7, sy7);
+
+        kr = kc[r + 1].k; cr = kc[r + 1].c; lin = fl[r + 1] & RONDA_FLAG_LIN;
+        vk = vdupq_n_u16((uint16_t)kr); vc = vdupq_n_u16((uint16_t)cr);
+        vis_q = vdupq_n_u16(lin ? 0u : 0xFFFFu);
+        PASO_B16L_NEON(vy0, vx0); PASO_B16L_NEON(vy1, vx1); PASO_B16L_SCAL(sy0, sx0); PASO_B16L_SCAL(sy1, sx1);
+        PASO_B16L_NEON(vy2, vx2); PASO_B16L_NEON(vy3, vx3); PASO_B16L_SCAL(sy2, sx2); PASO_B16L_SCAL(sy3, sx3);
+        PASO_B16L_NEON(vy4, vx4); PASO_B16L_NEON(vy5, vx5); PASO_B16L_SCAL(sy4, sx4); PASO_B16L_SCAL(sy5, sx5);
+        PASO_B16L_NEON(vy6, vx6); PASO_B16L_NEON(vy7, vx7); PASO_B16L_SCAL(sy6, sx6); PASO_B16L_SCAL(sy7, sx7);
+    }
+
+#undef PASO_B16L_NEON
+#undef PASO_B16L_SCAL
+
+    vst1q_u16(bx + 0, vx0);  vst1q_u16(by + 0, vy0);
+    vst1q_u16(bx + 8, vx1);  vst1q_u16(by + 8, vy1);
+    vst1q_u16(bx + 16, vx2); vst1q_u16(by + 16, vy2);
+    vst1q_u16(bx + 24, vx3); vst1q_u16(by + 24, vy3);
+    vst1q_u16(bx + 32, vx4); vst1q_u16(by + 32, vy4);
+    vst1q_u16(bx + 40, vx5); vst1q_u16(by + 40, vy5);
+    vst1q_u16(bx + 48, vx6); vst1q_u16(by + 48, vy6);
+    vst1q_u16(bx + 56, vx7); vst1q_u16(by + 56, vy7);
+    bx[64] = (uint16_t)sx0; by[64] = (uint16_t)sy0;
+    bx[65] = (uint16_t)sx1; by[65] = (uint16_t)sy1;
+    bx[66] = (uint16_t)sx2; by[66] = (uint16_t)sy2;
+    bx[67] = (uint16_t)sx3; by[67] = (uint16_t)sy3;
+    bx[68] = (uint16_t)sx4; by[68] = (uint16_t)sy4;
+    bx[69] = (uint16_t)sx5; by[69] = (uint16_t)sy5;
+    bx[70] = (uint16_t)sx6; by[70] = (uint16_t)sy6;
+    bx[71] = (uint16_t)sx7; by[71] = (uint16_t)sy7;
+}
+
+// Rondas módulo potencia de 2 (M = 2^b, b <= 16) mezclando cuadráticas/lineales
+// y suma/XOR sin saltos ni máscara por ronda: la aritmética en uint16 preserva
+// exactamente los b bits bajos; el enmascarado final &(M-1) cierra el segmento.
+#define PASO_POW2_NEON(dx_, sy_)                                               \
+    do {                                                                       \
+        uint16x8_t m_ = vbslq_u16(vis_q, (sy_), vc);                           \
+        uint16x8_t f_ = vmlaq_u16(vk, (sy_), m_);                              \
+        (dx_) = vbslq_u16(vis_x, veorq_u16((dx_), f_), vaddq_u16((dx_), f_));  \
+    } while (0)
+
+static void rondas_pow2_bloque64_neon(const RondaKC *kc, const uint8_t *fl,
+                                      uint16_t *bx, uint16_t *by,
+                                      int r0, int r1) {
+    uint16x8_t vx0 = vld1q_u16(bx + 0),  vy0 = vld1q_u16(by + 0);
+    uint16x8_t vx1 = vld1q_u16(bx + 8),  vy1 = vld1q_u16(by + 8);
+    uint16x8_t vx2 = vld1q_u16(bx + 16), vy2 = vld1q_u16(by + 16);
+    uint16x8_t vx3 = vld1q_u16(bx + 24), vy3 = vld1q_u16(by + 24);
+    uint16x8_t vx4 = vld1q_u16(bx + 32), vy4 = vld1q_u16(by + 32);
+    uint16x8_t vx5 = vld1q_u16(bx + 40), vy5 = vld1q_u16(by + 40);
+    uint16x8_t vx6 = vld1q_u16(bx + 48), vy6 = vld1q_u16(by + 48);
+    uint16x8_t vx7 = vld1q_u16(bx + 56), vy7 = vld1q_u16(by + 56);
+
+    for (int r = r0; r < r1; r += 2) {
+        uint8_t f0 = fl[r];
+        uint16x8_t vk = vdupq_n_u16(kc[r].k);
+        uint16x8_t vc = vdupq_n_u16(kc[r].c);
+        uint16x8_t vis_q = vdupq_n_u16((f0 & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+        uint16x8_t vis_x = vdupq_n_u16((f0 & RONDA_FLAG_XOR) ? 0xFFFFu : 0u);
+        PASO_POW2_NEON(vx0, vy0);
+        PASO_POW2_NEON(vx1, vy1);
+        PASO_POW2_NEON(vx2, vy2);
+        PASO_POW2_NEON(vx3, vy3);
+        PASO_POW2_NEON(vx4, vy4);
+        PASO_POW2_NEON(vx5, vy5);
+        PASO_POW2_NEON(vx6, vy6);
+        PASO_POW2_NEON(vx7, vy7);
+
+        uint8_t f1 = fl[r + 1];
+        vk = vdupq_n_u16(kc[r + 1].k);
+        vc = vdupq_n_u16(kc[r + 1].c);
+        vis_q = vdupq_n_u16((f1 & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+        vis_x = vdupq_n_u16((f1 & RONDA_FLAG_XOR) ? 0xFFFFu : 0u);
+        PASO_POW2_NEON(vy0, vx0);
+        PASO_POW2_NEON(vy1, vx1);
+        PASO_POW2_NEON(vy2, vx2);
+        PASO_POW2_NEON(vy3, vx3);
+        PASO_POW2_NEON(vy4, vx4);
+        PASO_POW2_NEON(vy5, vx5);
+        PASO_POW2_NEON(vy6, vx6);
+        PASO_POW2_NEON(vy7, vx7);
+    }
+
+    vst1q_u16(bx + 0, vx0);  vst1q_u16(by + 0, vy0);
+    vst1q_u16(bx + 8, vx1);  vst1q_u16(by + 8, vy1);
+    vst1q_u16(bx + 16, vx2); vst1q_u16(by + 16, vy2);
+    vst1q_u16(bx + 24, vx3); vst1q_u16(by + 24, vy3);
+    vst1q_u16(bx + 32, vx4); vst1q_u16(by + 32, vy4);
+    vst1q_u16(bx + 40, vx5); vst1q_u16(by + 40, vy5);
+    vst1q_u16(bx + 48, vx6); vst1q_u16(by + 48, vy6);
+    vst1q_u16(bx + 56, vx7); vst1q_u16(by + 56, vy7);
+}
+
+static void rondas_pow2_bloque96_neon(const RondaKC *kc, const uint8_t *fl,
+                                      uint16_t *bx, uint16_t *by,
+                                      int r0, int r1) {
+    uint16x8_t vx0 = vld1q_u16(bx + 0),  vy0 = vld1q_u16(by + 0);
+    uint16x8_t vx1 = vld1q_u16(bx + 8),  vy1 = vld1q_u16(by + 8);
+    uint16x8_t vx2 = vld1q_u16(bx + 16), vy2 = vld1q_u16(by + 16);
+    uint16x8_t vx3 = vld1q_u16(bx + 24), vy3 = vld1q_u16(by + 24);
+    uint16x8_t vx4 = vld1q_u16(bx + 32), vy4 = vld1q_u16(by + 32);
+    uint16x8_t vx5 = vld1q_u16(bx + 40), vy5 = vld1q_u16(by + 40);
+    uint16x8_t vx6 = vld1q_u16(bx + 48), vy6 = vld1q_u16(by + 48);
+    uint16x8_t vx7 = vld1q_u16(bx + 56), vy7 = vld1q_u16(by + 56);
+    uint16x8_t vx8 = vld1q_u16(bx + 64), vy8 = vld1q_u16(by + 64);
+    uint16x8_t vx9 = vld1q_u16(bx + 72), vy9 = vld1q_u16(by + 72);
+    uint16x8_t vx10 = vld1q_u16(bx + 80), vy10 = vld1q_u16(by + 80);
+    uint16x8_t vx11 = vld1q_u16(bx + 88), vy11 = vld1q_u16(by + 88);
+
+    for (int r = r0; r < r1; r += 2) {
+        uint8_t f0 = fl[r];
+        uint16x8_t vk = vdupq_n_u16(kc[r].k);
+        uint16x8_t vc = vdupq_n_u16(kc[r].c);
+        uint16x8_t vis_q = vdupq_n_u16((f0 & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+        uint16x8_t vis_x = vdupq_n_u16((f0 & RONDA_FLAG_XOR) ? 0xFFFFu : 0u);
+        PASO_POW2_NEON(vx0, vy0); PASO_POW2_NEON(vx1, vy1); PASO_POW2_NEON(vx2, vy2);
+        PASO_POW2_NEON(vx3, vy3); PASO_POW2_NEON(vx4, vy4); PASO_POW2_NEON(vx5, vy5);
+        PASO_POW2_NEON(vx6, vy6); PASO_POW2_NEON(vx7, vy7); PASO_POW2_NEON(vx8, vy8);
+        PASO_POW2_NEON(vx9, vy9); PASO_POW2_NEON(vx10, vy10); PASO_POW2_NEON(vx11, vy11);
+
+        uint8_t f1 = fl[r + 1];
+        vk = vdupq_n_u16(kc[r + 1].k);
+        vc = vdupq_n_u16(kc[r + 1].c);
+        vis_q = vdupq_n_u16((f1 & RONDA_FLAG_LIN) ? 0u : 0xFFFFu);
+        vis_x = vdupq_n_u16((f1 & RONDA_FLAG_XOR) ? 0xFFFFu : 0u);
+        PASO_POW2_NEON(vy0, vx0); PASO_POW2_NEON(vy1, vx1); PASO_POW2_NEON(vy2, vx2);
+        PASO_POW2_NEON(vy3, vx3); PASO_POW2_NEON(vy4, vx4); PASO_POW2_NEON(vy5, vx5);
+        PASO_POW2_NEON(vy6, vx6); PASO_POW2_NEON(vy7, vx7); PASO_POW2_NEON(vy8, vx8);
+        PASO_POW2_NEON(vy9, vx9); PASO_POW2_NEON(vy10, vx10); PASO_POW2_NEON(vy11, vx11);
+    }
+
+    vst1q_u16(bx + 0, vx0);   vst1q_u16(by + 0, vy0);
+    vst1q_u16(bx + 8, vx1);   vst1q_u16(by + 8, vy1);
+    vst1q_u16(bx + 16, vx2);  vst1q_u16(by + 16, vy2);
+    vst1q_u16(bx + 24, vx3);  vst1q_u16(by + 24, vy3);
+    vst1q_u16(bx + 32, vx4);  vst1q_u16(by + 32, vy4);
+    vst1q_u16(bx + 40, vx5);  vst1q_u16(by + 40, vy5);
+    vst1q_u16(bx + 48, vx6);  vst1q_u16(by + 48, vy6);
+    vst1q_u16(bx + 56, vx7);  vst1q_u16(by + 56, vy7);
+    vst1q_u16(bx + 64, vx8);  vst1q_u16(by + 64, vy8);
+    vst1q_u16(bx + 72, vx9);  vst1q_u16(by + 72, vy9);
+    vst1q_u16(bx + 80, vx10); vst1q_u16(by + 80, vy10);
+    vst1q_u16(bx + 88, vx11); vst1q_u16(by + 88, vy11);
+}
+#undef PASO_POW2_NEON
 #endif
 
 // prof_final, si no es NULL, recibe la profundidad que queda en la pila.
@@ -6816,7 +7532,7 @@ static int jit_plan_es_lote(const JitFunc *f) {
     for (int t = 0; t < f->n_tramos_plan; t++) {
         const SimbPlan *pl = f->planes[t];
         if (!pl) continue;
-        if (pl->quad.activo) return 1;
+        if (pl->quad.activo || pl->quad_puro.activo) return 1;
         int hay_trig = 0, hay_const_grande = 0;
         for (int i = 0; i < pl->n_ins; i++) {
             const SimbIns *in = &pl->ins[i];
@@ -6960,7 +7676,134 @@ static int lote_quad_4(JitFunc *f, double max_frac, const double *entrada,
     }
     return inicio;
 }
+// Lote de 4 píxeles para un único tramo cuadrático puro (oráculo y sus variantes).
+static int lote_quad_puro_4(JitFunc *f, const double *entrada,
+                            double *salida, int nout, int n) {
+    const SimbPlan *pl0 = f->planes[0];
+    const SimbQuadPuro *q0 = &pl0->quad_puro;
+    const int ns0 = pl0->n_slots;
+    const int check_card = q0->z_muerto && q0->k_xy == 2.0 && !q0->abs_tx &&
+                           !q0->abs_ty && !q0->abs_zy && q0->r2 == 4.0 &&
+                           q0->delta_n == 1.0 && f->plan_reps[0] > 0;
+    int inicio = 0;
+    for (; inicio + 4 <= n; inicio += 4) {
+        double pila4[4][JIT_PILA_MAX + JIT_CONTADORES];
+        int64_t prof4[4];
+        double cx0[4], cy0[4], zx0[4], zy0[4], n0[4];
+        int hay_card = 0;
+        for (int k = 0; k < 4; k++) {
+            double *pi = pila4[k];
+            pi[0] = entrada[(inicio + k) * 2];
+            pi[1] = entrada[(inicio + k) * 2 + 1];
+            prof4[k] = f->fn_pre ? f->fn_pre(pi, 2) : 2;
+            if (prof4[k] < ns0 || prof4[k] > JIT_PILA_MAX) return -1;
+            const double *base0 = pi + prof4[k] - ns0;
+            cx0[k] = base0[q0->s_cx];
+            cy0[k] = base0[q0->s_cy];
+            zx0[k] = base0[q0->s_zx];
+            zy0[k] = base0[q0->s_zy];
+            n0[k] = base0[q0->s_n];
+            if (check_card && zx0[k] == 0.0 && zy0[k] == 0.0 && n0[k] == 0.0) {
+                const double xm = cx0[k] - 0.25;
+                const double cy2 = cy0[k] * cy0[k];
+                const double qc = xm * xm + cy2;
+                const double rhs_c = 0.25 * cy2;
+                const double xp = cx0[k] + 1.0;
+                if (qc * (qc + xm) < rhs_c - 1e-12 * (1.0 + rhs_c) ||
+                    xp * xp + cy2 < 0.0625 - 1e-12)
+                    hay_card = 1;
+            }
+        }
+        int hechas0 = 0;
+        if (!hay_card)
+            hechas0 = quad_puro_eval_4_avx2(q0, f->plan_reps[0], cx0, cy0, zx0, zy0, n0);
+        for (int k = 0; k < 4; k++) {
+            double *pi = pila4[k];
+            double *base0 = pi + prof4[k] - ns0;
+            if (!hay_card) {
+                base0[q0->s_cx] = cx0[k];
+                base0[q0->s_cy] = cy0[k];
+                base0[q0->s_zx] = zx0[k];
+                base0[q0->s_zy] = zy0[k];
+                base0[q0->s_n] = n0[k];
+            }
+            if (hechas0 < f->plan_reps[0]) {
+                prof4[k] = ejecutar_simb_plan(pl0, pi, prof4[k], f->plan_reps[0] - hechas0);
+                if (prof4[k] < 0 || prof4[k] > JIT_PILA_MAX) return -1;
+            }
+            if (f->fn_post) prof4[k] = f->fn_post(pi, prof4[k]);
+            if (prof4[k] < 0 || prof4[k] > JIT_PILA_MAX || prof4[k] < nout) return -1;
+            for (int c = 0; c < nout; c++)
+                salida[(inicio + k) * nout + c] = pi[prof4[k] - nout + c];
+        }
+    }
+    return inicio;
+}
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+// Versión NEON 4-wide (doble vector float64x2_t) para un único tramo cuadrático puro.
+static int lote_quad_puro_4_neon(JitFunc *f, const double *entrada,
+                                 double *salida, int nout, int n) {
+    const SimbPlan *pl0 = f->planes[0];
+    const SimbQuadPuro *q0 = &pl0->quad_puro;
+    const int ns0 = pl0->n_slots;
+    const int check_card = q0->z_muerto && q0->k_xy == 2.0 && !q0->abs_tx &&
+                           !q0->abs_ty && !q0->abs_zy && q0->r2 == 4.0 &&
+                           q0->delta_n == 1.0 && f->plan_reps[0] > 0;
+    int inicio = 0;
+    for (; inicio + 4 <= n; inicio += 4) {
+        double pila4[4][JIT_PILA_MAX + JIT_CONTADORES];
+        int64_t prof4[4];
+        double cx0[4], cy0[4], zx0[4], zy0[4], n0[4];
+        int hay_card = 0;
+        for (int k = 0; k < 4; k++) {
+            double *pi = pila4[k];
+            pi[0] = entrada[(inicio + k) * 2];
+            pi[1] = entrada[(inicio + k) * 2 + 1];
+            prof4[k] = f->fn_pre ? f->fn_pre(pi, 2) : 2;
+            if (prof4[k] < ns0 || prof4[k] > JIT_PILA_MAX) return -1;
+            const double *base0 = pi + prof4[k] - ns0;
+            cx0[k] = base0[q0->s_cx];
+            cy0[k] = base0[q0->s_cy];
+            zx0[k] = base0[q0->s_zx];
+            zy0[k] = base0[q0->s_zy];
+            n0[k] = base0[q0->s_n];
+            if (check_card && zx0[k] == 0.0 && zy0[k] == 0.0 && n0[k] == 0.0) {
+                const double xm = cx0[k] - 0.25;
+                const double cy2 = cy0[k] * cy0[k];
+                const double qc = xm * xm + cy2;
+                const double rhs_c = 0.25 * cy2;
+                const double xp = cx0[k] + 1.0;
+                if (qc * (qc + xm) < rhs_c - 1e-12 * (1.0 + rhs_c) ||
+                    xp * xp + cy2 < 0.0625 - 1e-12)
+                    hay_card = 1;
+            }
+        }
+        int hechas0 = 0;
+        if (!hay_card)
+            hechas0 = quad_puro_eval_4_neon(q0, f->plan_reps[0], cx0, cy0, zx0, zy0, n0);
+        for (int k = 0; k < 4; k++) {
+            double *pi = pila4[k];
+            double *base0 = pi + prof4[k] - ns0;
+            if (!hay_card) {
+                base0[q0->s_cx] = cx0[k];
+                base0[q0->s_cy] = cy0[k];
+                base0[q0->s_zx] = zx0[k];
+                base0[q0->s_zy] = zy0[k];
+                base0[q0->s_n] = n0[k];
+            }
+            if (hechas0 < f->plan_reps[0]) {
+                prof4[k] = ejecutar_simb_plan(pl0, pi, prof4[k], f->plan_reps[0] - hechas0);
+                if (prof4[k] < 0 || prof4[k] > JIT_PILA_MAX) return -1;
+            }
+            if (f->fn_post) prof4[k] = f->fn_post(pi, prof4[k]);
+            if (prof4[k] < 0 || prof4[k] > JIT_PILA_MAX || prof4[k] < nout) return -1;
+            for (int c = 0; c < nout; c++)
+                salida[(inicio + k) * nout + c] = pi[prof4[k] - nout + c];
+        }
+    }
+    return inicio;
+}
+
 // Versión NEON 4-wide (doble vector float64x2_t) de lote_quad_4.
 static int lote_quad_4_neon(JitFunc *f, double max_frac, const double *entrada,
                             double *salida, int nout, int n) {
@@ -7262,6 +8105,136 @@ static int rondas_lote_pm16_neon(JitFunc *f, const double *entrada, double *sali
     }
     return base;
 }
+
+// Ruta rápida multisegmento en NEON uint16 para cadenas de Feistel con rondas
+// cuadráticas/lineales y mezcla suma/XOR sobre módulos Barrett-16 o potencia de 2.
+static int rondas_segs_neon_ok(const JitRondas *jr) {
+    for (int s = 0; s < jr->n_segs; s++) {
+        const RondaSeg *seg = &jr->segs[s];
+        if (!seg->es_pow2 && !seg->bar16_ok) return 0;
+    }
+    return 1;
+}
+
+static int rondas_lote_segs_neon(JitFunc *f, const double *entrada, double *salida,
+                                 int nout, int n) {
+    const JitRondas *jr = f->rondas;
+    const uint32_t P0 = jr->modulo;
+    const RondaKC *kc = jr->kc;
+    const uint8_t *fl = jr->flags;
+    const int sin_pre = !f->fn_pre || jr->pre_es_cvi_id;
+    enum { LOTE_MAX = 1008, BUF_CAP = 1088, TILE_R = 2048 };
+    int base = 0;
+    while (base < n) {
+        int m = n - base;
+        if (m > LOTE_MAX) m = LOTE_MAX;
+        _Alignas(16) uint16_t bx[BUF_CAP], by[BUF_CAP];
+        int ok = 1;
+        for (int k = 0; k < m; k++) {
+            double dx = entrada[(base + k) * 2 + 0];
+            double dy = entrada[(base + k) * 2 + 1];
+            if (sin_pre) {
+                if (jr->hay_pre_cvi) { dx = trunc(dx); dy = trunc(dy); }
+            } else {
+                double pila[JIT_PILA_MAX + JIT_CONTADORES];
+                pila[0] = dx;
+                pila[1] = dy;
+                int64_t pr = f->fn_pre(pila, 2);
+                if (pr != 2) { ok = 0; break; }
+                dx = pila[0];
+                dy = pila[1];
+            }
+            if (!(dx >= 0.0 && dy >= 0.0 && dx < (double)P0 && dy < (double)P0 &&
+                  floor(dx) == dx && floor(dy) == dy)) {
+                ok = 0;
+                break;
+            }
+            bx[k] = (uint16_t)dx;
+            by[k] = (uint16_t)dy;
+        }
+        if (!ok) break;
+        int n96 = m / 96;
+        int n72 = m / 72;
+        int r72 = m - n72 * 72;
+        int n72_64 = (r72 + 63) / 64;
+        int n96_64 = ((m - n96 * 96) + 63) / 64;
+        int pad = n72 * 72 + n72_64 * 64;
+        int pad96 = n96 * 96 + n96_64 * 64;
+        if (pad96 > pad) pad = pad96;
+        for (int k = m; k < pad; k++) { bx[k] = 0; by[k] = 0; }
+        for (int s = 0; s < jr->n_segs; s++) {
+            const RondaSeg *seg = &jr->segs[s];
+            uint32_t P = seg->modulo;
+            if (s > 0 && P < jr->segs[s - 1].modulo) {
+                for (int k = 0; k < pad; k++) {
+                    bx[k] = (uint16_t)(bx[k] % P);
+                    by[k] = (uint16_t)(by[k] % P);
+                }
+            }
+            int len = seg->fin - seg->ini;
+            int fin_par = seg->ini + (len & ~1);
+            for (int r0 = seg->ini; r0 < fin_par; r0 += TILE_R) {
+                int r1 = r0 + TILE_R;
+                if (r1 > fin_par) r1 = fin_par;
+                if (seg->es_pow2) {
+                    int off = 0;
+                    for (int b = 0; b < n96; b++, off += 96)
+                        rondas_pow2_bloque96_neon(kc, fl, bx + off, by + off, r0, r1);
+                    for (int b = 0; b < n96_64; b++, off += 64)
+                        rondas_pow2_bloque64_neon(kc, fl, bx + off, by + off, r0, r1);
+                } else if (seg->bar16_ok == 2) {
+                    int off = 0;
+                    for (int b = 0; b < n72; b++, off += 72)
+                        rondas_bar16_lazy_mixto72_neon(seg, kc, fl, bx + off, by + off, r0, r1);
+                    for (int b = 0; b < n72_64; b++, off += 64)
+                        rondas_bar16_bloque64_neon(seg, kc, fl, bx + off, by + off, r0, r1);
+                } else {
+                    int n64 = (m + 63) / 64;
+                    for (int b = 0, off = 0; b < n64; b++, off += 64)
+                        rondas_bar16_bloque64_neon(seg, kc, fl, bx + off, by + off, r0, r1);
+                }
+            }
+            if (seg->bar16_ok == 2) {
+                for (int k = 0; k < pad; k++) {
+                    if (bx[k] >= P) bx[k] -= (uint16_t)P;
+                    if (by[k] >= P) by[k] -= (uint16_t)P;
+                }
+            }
+            if (len & 1) {
+                int r = fin_par;
+                uint8_t fr = fl[r];
+                uint32_t kr = kc[r].k, cr = kc[r].c;
+                int es_lin = (fr & RONDA_FLAG_LIN) != 0;
+                int es_xor = (fr & RONDA_FLAG_XOR) != 0;
+                for (int k = 0; k < pad; k++) {
+                    uint32_t xi = bx[k], yi = by[k];
+                    uint32_t val = (es_lin ? yi * cr : yi * yi) + kr;
+                    uint32_t nxt = es_xor ? (xi ^ val) : (xi + val);
+                    nxt = seg->es_pow2 ? (nxt & (P - 1u)) : (nxt % P);
+                    bx[k] = (uint16_t)(seg->es_pow2 ? (yi & (P - 1u)) : yi);
+                    by[k] = (uint16_t)nxt;
+                }
+            } else if (seg->es_pow2) {
+                uint16_t mask = (uint16_t)(P - 1u);
+                for (int k = 0; k < pad; k++) {
+                    bx[k] &= mask;
+                    by[k] &= mask;
+                }
+            }
+        }
+        for (int k = 0; k < m; k++) {
+            double pila[JIT_PILA_MAX + JIT_CONTADORES];
+            pila[0] = (double)bx[k];
+            pila[1] = (double)by[k];
+            int64_t prof = f->fn_post ? f->fn_post(pila, 2) : 2;
+            if (prof < nout || prof > JIT_PILA_MAX) return -1;
+            for (int c = 0; c < nout; c++)
+                salida[(base + k) * nout + c] = pila[prof - nout + c];
+        }
+        base += m;
+    }
+    return base;
+}
 #endif
 
 int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, int nout, int n) {
@@ -7274,8 +8247,12 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
         const int paso = 32;
         int inicio = 0;
 #if defined(__ARM_NEON) && defined(__aarch64__)
-        if (f->rondas->pm16_ok) {
+        if (f->rondas->n_segs == 1 && f->rondas->segs[0].solo_quad &&
+            f->rondas->segs[0].solo_add && f->rondas->pm16_ok) {
             inicio = rondas_lote_pm16_neon(f, entrada, salida, nout, n);
+            if (inicio < 0) return -1;
+        } else if (rondas_segs_neon_ok(f->rondas)) {
+            inicio = rondas_lote_segs_neon(f, entrada, salida, nout, n);
             if (inicio < 0) return -1;
         }
 #endif
@@ -7340,7 +8317,11 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
         // Cuatro píxeles a la vez si el segundo tramo es el bucle
         // cuadrático-trigonométrico en modo 2, el filtro de cuadrante está
         // activo y la máquina tiene AVX2.
-        if (n >= 4 && f->n_tramos_plan == 2 && !f->fn_plan[1] && f->planes[0] &&
+        if (n >= 4 && f->n_tramos_plan == 1 && !f->fn_plan[0] && f->planes[0] &&
+            f->planes[0]->quad_puro.activo && __builtin_cpu_supports("avx2")) {
+            inicio = lote_quad_puro_4(f, entrada, salida, nout, n);
+            if (inicio < 0) return -1;
+        } else if (n >= 4 && f->n_tramos_plan == 2 && !f->fn_plan[1] && f->planes[0] &&
             f->planes[1] && f->planes[1]->quad.activo && f->planes[1]->quad.modo2 &&
             __builtin_cpu_supports("avx2")) {
             const double u_chk = f->planes[1]->quad.u - 1e-12;
@@ -7353,7 +8334,11 @@ int jit_eval_lote(JitFunc *f, const double *entrada, int nin, double *salida, in
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
         // Cuatro píxeles a la vez con doble vector NEON en ARM64 y cola de dos
         // píxeles con lote_quad_2; misma guarda de cuadrante que en AVX2.
-        if (n >= 2 && f->n_tramos_plan == 2 && !f->fn_plan[1] && f->planes[0] &&
+        if (n >= 4 && f->n_tramos_plan == 1 && !f->fn_plan[0] && f->planes[0] &&
+            f->planes[0]->quad_puro.activo) {
+            inicio = lote_quad_puro_4_neon(f, entrada, salida, nout, n);
+            if (inicio < 0) return -1;
+        } else if (n >= 2 && f->n_tramos_plan == 2 && !f->fn_plan[1] && f->planes[0] &&
             f->planes[1] && f->planes[1]->quad.activo && f->planes[1]->quad.modo2) {
             const double u_chk = f->planes[1]->quad.u - 1e-12;
             if (u_chk > 0.707107 && u_chk < 1.0) {

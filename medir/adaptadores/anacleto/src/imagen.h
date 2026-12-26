@@ -85,6 +85,13 @@ typedef struct FuenteImagen {
     const struct FuenteImagen *mascara_dura;  // /Mask de imagen, o NULL
     const double *clave_color;               // /Mask de clave de color, o NULL
     int n_clave_color;                       // valores válidos de clave_color
+    // Conversión opcional de color (CalGray, CalRGB, Lab, ICCBased,
+    // Separation, DeviceN e Indexed sobre cualquiera de ellos). Opcional para
+    // mantener imagen.c libre de dependencias de color.c/pdf.c.
+    void (*color_convertir_fn)(void *ctx, const float *entrada, int n, uint8_t *rgb);
+    void (*color_liberar_fn)(void *ctx);
+    void *color_ctx;
+    int color_componentes;  // Indexed: componentes de la paleta (0 = según espacio)
 } FuenteImagen;
 
 // Imagen ya reducida: es lo único que se materializa.
