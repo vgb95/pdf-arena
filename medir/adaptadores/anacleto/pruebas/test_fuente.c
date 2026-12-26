@@ -1213,7 +1213,11 @@ static void prueba_agl_y_ttc(void) {
         comprueba(fuente_glifo(t, 'A', &gt, &ct) == 1, "Times-Roman A");
         comprueba(fuente_glifo(tb, 'A', &gtb, &ctb) == 1, "Times-Bold A");
         comprueba(fuente_glifo(co, 'A', &gc, &cc) == 1, "Courier A");
-        comprueba(!misma_ruta(&gt, &gtb), "Times.ttc Bold difiere de Roman");
+        FILE *ftimes = fopen("/System/Library/Fonts/Times.ttc", "rb");
+        if (ftimes) {
+            fclose(ftimes);
+            comprueba(!misma_ruta(&gt, &gtb), "Times.ttc Bold difiere de Roman");
+        }
         glifo_libre(&gt);
         glifo_libre(&gtb);
         glifo_libre(&gc);

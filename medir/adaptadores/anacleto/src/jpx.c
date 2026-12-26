@@ -1944,7 +1944,7 @@ static AEstado decode_cblk(const Cblk *cb, const Subband *sb, uint8_t cbsty,
     if (bp < 0) return A_OK;
 
     MqDec mq;
-    RawBits rb;
+    RawBits rb = {0};
     mq_reset_contexts(&mq);
 
     int pass_idx = 0;

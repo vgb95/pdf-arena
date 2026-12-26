@@ -623,25 +623,25 @@ static void prueba_invalidas(void) {
 // ------------------------------------------------------------------ errores de pila
 
 static void prueba_errores_pila(void) {
-    // 250 empujes: la sombra los admite (250 <= 256), pero con 10 entradas se
+    // 1018 empujes: la sombra los admite (1018 <= 1024), pero con 10 entradas se
     // desborda la pila en ejecución.
-    char programa[2048];
+    char programa[4096];
     size_t n = 0;
     anexar(programa, sizeof programa, &n, "{ ");
-    for (int i = 0; i < 250; i++) anexar(programa, sizeof programa, &n, "1 ");
+    for (int i = 0; i < 1018; i++) anexar(programa, sizeof programa, &n, "1 ");
     anexar(programa, sizeof programa, &n, "}");
     size_t largo = strlen(programa);
     double entrada[10] = {0}, salida[1] = {0};
     EXIGIR(jit_interpretar((const uint8_t *)programa, largo, entrada, 10, salida, 1) == -1,
            "el intérprete desborda la pila");
-    // Con 6 entradas la profundidad llega justo a JIT_PILA_MAX (250 + 6): cabe.
+    // Con 6 entradas la profundidad llega justo a JIT_PILA_MAX (1018 + 6): cabe.
     double seis[6] = {0};
     EXIGIR(jit_interpretar((const uint8_t *)programa, largo, seis, 6, salida, 1) == 0 &&
                salida[0] == 1.0,
            "el intérprete llega justo al límite");
     if (jit_disponible()) {
         JitFunc *f = jit_compilar((const uint8_t *)programa, largo);
-        EXIGIR(f != NULL, "250 empujes compilan: la sombra no cuenta las entradas");
+        EXIGIR(f != NULL, "1018 empujes compilan: la sombra no cuenta las entradas");
         if (f) {
             EXIGIR(jit_eval(f, seis, 6, salida, 1) == 0 && salida[0] == 1.0,
                    "el JIT llega justo al límite");

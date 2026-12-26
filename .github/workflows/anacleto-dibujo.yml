@@ -1002,7 +1002,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             cc: clang
           - os: ubuntu-latest
             cc: gcc
