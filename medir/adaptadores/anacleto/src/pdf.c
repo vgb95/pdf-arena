@@ -1335,7 +1335,7 @@ static int filtro_ascii85(const uint8_t *src, size_t n, Buffer *b) {
     return 1;
 }
 
-static int filtro_runlength(const uint8_t *src, size_t n, Buffer *b) {
+static int filtro_runlength(const uint8_t *src, size_t n, Buffer *b, size_t limite) {
     size_t i = 0;
     while (i < n) {
         uint8_t l = src[i++];
@@ -1343,11 +1343,13 @@ static int filtro_runlength(const uint8_t *src, size_t n, Buffer *b) {
         if (l < 128) {
             size_t k = (size_t)l + 1;
             if (k > n - i) k = n - i;
+            if (k > limite || b->n > limite - k) return 0;
             if (!buffer_agregar(b, src + i, k)) return 0;
             i += k;
         } else {
             if (i >= n) break;
             size_t k = 257u - l;
+            if (k > limite || b->n > limite - k) return 0;
             if (!buffer_reservar(b, k)) return 0;
             memset(b->p + b->n, src[i], k);
             b->n += k;
@@ -2035,6 +2037,13 @@ static uint8_t *decodificar_flujo(PdfDoc *d, const PdfObj *f, size_t *n_out) {
     }
 
     Buffer b = {0};
+    size_t raw_n = actual_n;
+    size_t lim_rl = PDF_DESCOMPRIMIDO_MAX;
+    if (raw_n > 0 && raw_n <= PDF_DESCOMPRIMIDO_MAX / 64u) {
+        size_t por_razon = raw_n * 64u;
+        if (por_razon < ((size_t)64 << 20)) por_razon = (size_t)64 << 20;
+        if (por_razon < lim_rl) lim_rl = por_razon;
+    }
     for (int i = inicio_filtro; i < nf; i++) {
         const char *nombre = nombre_de_obj(lista[i]);
         if (!nombre) continue;
@@ -2049,7 +2058,7 @@ static uint8_t *decodificar_flujo(PdfDoc *d, const PdfObj *f, size_t *n_out) {
         } else if (nombre_es(nombre, "ASCII85Decode", "A85")) {
             r = filtro_ascii85(actual, actual_n, &salida);
         } else if (nombre_es(nombre, "RunLengthDecode", "RL")) {
-            r = filtro_runlength(actual, actual_n, &salida);
+            r = filtro_runlength(actual, actual_n, &salida, lim_rl);
         } else if (nombre_es(nombre, "LZWDecode", "LZW")) {
             r = filtro_lzw(actual, actual_n, parms, &salida);
             if (r) r = aplicar_predictor(&salida, parms);
@@ -5205,6 +5214,23 @@ uint8_t *pdf_pagina_contenido(const PdfPagina *p, size_t *n) {
     const PdfObj *c = pdf_dict_get(p->pagina, "Contents");
     if (c && pdf_tipo(c) == PDF_ARRAY) {
         int k = pdf_array_len(c);
+        size_t total_raw = 0;
+        for (int i = 0; i < k; i++) {
+            const PdfObj *parte = pdf_array_get(c, i);
+            if (!parte || pdf_tipo(parte) != PDF_STREAM) continue;
+            size_t pl = parte->u.flujo.largo;
+            if (pl > PDF_DESCOMPRIMIDO_MAX - total_raw) {
+                total_raw = PDF_DESCOMPRIMIDO_MAX;
+                break;
+            }
+            total_raw += pl;
+        }
+        size_t lim_cont = PDF_DESCOMPRIMIDO_MAX;
+        if (k > 1 && total_raw > 0 && total_raw <= PDF_DESCOMPRIMIDO_MAX / 64u) {
+            size_t por_razon = total_raw * 64u;
+            if (por_razon < ((size_t)256 << 20)) por_razon = (size_t)256 << 20;
+            if (por_razon < lim_cont) lim_cont = por_razon;
+        }
         int primera = 1;
         for (int i = 0; i < k; i++) {
             const PdfObj *parte = pdf_array_get(c, i);
@@ -5213,11 +5239,24 @@ uint8_t *pdf_pagina_contenido(const PdfPagina *p, size_t *n) {
             uint8_t *datos = pdf_stream(parte, &m);
             if (!datos) continue;
             if (primera) {
+                if (m > lim_cont) {
+                    free(datos);
+                    b.p = NULL;
+                    b.n = b.cap = 0;
+                    break;
+                }
                 b.p = datos;
                 b.n = m;
                 b.cap = m;
                 primera = 0;
                 continue;
+            }
+            if (m > lim_cont || b.n + 1 > lim_cont - m) {
+                free(datos);
+                free(b.p);
+                b.p = NULL;
+                b.n = b.cap = 0;
+                break;
             }
             int bien = buffer_agregar(&b, (const uint8_t *)"\n", 1);
             if (bien) bien = buffer_agregar(&b, datos, m);

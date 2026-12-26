@@ -917,6 +917,7 @@ typedef struct {
     double interletra, interpalabra, escala_h, subida, leading;
     int modo_render;
     size_t n_recortes;
+    size_t clip_base;
     Rect caja_clip;
     MarcaArena marca_clip;
     // W pendiente de aplicar al próximo pintado; es estado gráfico, así que
@@ -991,7 +992,9 @@ typedef struct {
     size_t camino_cap;
 
     Recorte *recortes;
+    uint8_t *recortes_form;
     size_t n_recortes, cap_recortes;
+    size_t clip_base;
     Rect caja_clip;
 
     Marco *marcos;
@@ -1546,27 +1549,36 @@ static void analiza_espacio_valor(Interprete *it, const Valor *v, Espacio *e, in
 
 // ------------------------------------------------------------------ recortes
 
-static void clip_registra(Interprete *it, const RutaContenido *r, int regla) {
+static void clip_registra_ext(Interprete *it, const RutaContenido *r, int regla, int de_form) {
     if (it->n_recortes == it->cap_recortes) {
         size_t ncap = it->cap_recortes ? it->cap_recortes * 2 : 8;
         Recorte *nuevo = (Recorte *)arena_toma(&it->arena, ncap * sizeof(Recorte));
-        if (!nuevo) {
+        uint8_t *nf = (uint8_t *)arena_toma(&it->arena, ncap);
+        if (!nuevo || !nf) {
             it->error = A_ERR_MEMORIA;
             return;
         }
         if (it->recortes)
             memcpy(nuevo, it->recortes, it->n_recortes * sizeof(Recorte));
+        if (it->recortes_form)
+            memcpy(nf, it->recortes_form, it->n_recortes);
         it->recortes = nuevo;
+        it->recortes_form = nf;
         it->cap_recortes = ncap;
     }
     it->recortes[it->n_recortes].ruta = r;
     it->recortes[it->n_recortes].regla = regla;
+    it->recortes_form[it->n_recortes] = (uint8_t)(de_form != 0);
     it->n_recortes++;
     it->caja_clip = rect_interseca(it->caja_clip, r->caja);
 }
 
+static void clip_registra(Interprete *it, const RutaContenido *r, int regla) {
+    clip_registra_ext(it, r, regla, 0);
+}
+
 // Copia la ruta a la arena de recortes (se rebobina al salir del ámbito).
-static void clip_apunta(Interprete *it, const RutaContenido *r, int regla) {
+static void clip_apunta_ext(Interprete *it, const RutaContenido *r, int regla, int de_form) {
     RutaContenido *c = (RutaContenido *)arena_toma(&it->arena_clip, sizeof(RutaContenido));
     if (!c) {
         it->error = A_ERR_MEMORIA;
@@ -1586,13 +1598,18 @@ static void clip_apunta(Interprete *it, const RutaContenido *r, int regla) {
         c->seg = NULL;
         c->cap = 0;
     }
-    clip_registra(it, c, regla);
+    clip_registra_ext(it, c, regla, de_form);
+}
+
+static void clip_apunta(Interprete *it, const RutaContenido *r, int regla) {
+    clip_apunta_ext(it, r, regla, 0);
 }
 
 static Clip clip_actual(const Interprete *it) {
     Clip c;
-    c.recortes = it->recortes;
-    c.n = it->n_recortes;
+    size_t base = it->clip_base <= it->n_recortes ? it->clip_base : it->n_recortes;
+    c.recortes = it->recortes ? it->recortes + base : NULL;
+    c.n = it->n_recortes - base;
     c.caja = it->caja_clip;
     return c;
 }
@@ -2620,6 +2637,7 @@ static int empuja_estado(Interprete *it) {
     // El clip también es estado gráfico: se guarda aquí para que Q y el cierre
     // de un Form lo restauren junto con la matriz y los colores.
     it->estado.n_recortes = it->n_recortes;
+    it->estado.clip_base = it->clip_base;
     it->estado.caja_clip = it->caja_clip;
     it->estado.marca_clip = arena_marca(&it->arena_clip);
     if (it->n_estado == it->cap_estado) {
@@ -3103,6 +3121,7 @@ static void cierra_marco(Interprete *it) {
         if (it->n_pila > pila) it->n_pila = pila;
         // Restaura el clip que había al entrar (lo mismo que hace Q).
         it->n_recortes = it->estado.n_recortes;
+        it->clip_base = it->estado.clip_base;
         it->caja_clip = it->estado.caja_clip;
         arena_rebobina(&it->arena_clip, it->estado.marca_clip);
     }
@@ -3306,9 +3325,35 @@ static void form_saltado(Interprete *it, const uint8_t *datos, int datos_libres,
     }
     if (it->n_pila > n_pila_base) it->n_pila = n_pila_base;
     it->n_recortes = it->estado.n_recortes;
+    it->clip_base = it->estado.clip_base;
     it->caja_clip = it->estado.caja_clip;
     arena_rebobina(&it->arena_clip, it->estado.marca_clip);
     if (it->disp->grupo_fin) it->disp->grupo_fin(it->ctx);
+}
+
+static int recorte_rect_contiene(const RutaContenido *cr, Rect caja) {
+    if (!cr || !cr->seg || (cr->n != 4 && cr->n != 5)) return 0;
+    if (cr->seg[0].tipo != SEG_MOVER || cr->seg[1].tipo != SEG_LINEA ||
+        cr->seg[2].tipo != SEG_LINEA || cr->seg[3].tipo != SEG_LINEA ||
+        (cr->n == 5 && cr->seg[4].tipo != SEG_CERRAR))
+        return 0;
+    Punto p[4];
+    for (int i = 0; i < 4; i++) {
+        p[i] = cr->seg[i].p0;
+        if (!isfinite(p[i].x) || !isfinite(p[i].y)) return 0;
+    }
+    double minx = p[0].x, maxx = p[0].x, miny = p[0].y, maxy = p[0].y;
+    for (int i = 0; i < 4; i++) {
+        Punto a = p[i], b = p[(i + 1) & 3];
+        double esc = fmax(1.0, fmax(fabs(a.x) + fabs(b.x), fabs(a.y) + fabs(b.y)));
+        if (fabs(a.x - b.x) > 1e-6 * esc && fabs(a.y - b.y) > 1e-6 * esc) return 0;
+        if (a.x < minx) minx = a.x;
+        if (a.x > maxx) maxx = a.x;
+        if (a.y < miny) miny = a.y;
+        if (a.y > maxy) maxy = a.y;
+    }
+    return minx <= caja.x0 + 1e-4 && maxx >= caja.x1 - 1e-4 &&
+           miny <= caja.y0 + 1e-4 && maxy >= caja.y1 - 1e-4;
 }
 
 static inline double escala_disp_de(const Interprete *it);
@@ -3388,6 +3433,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             it->n_estado = n_estado_base;
             it->n_pila = n_pila_base;
             it->n_recortes = it->estado.n_recortes;
+            it->clip_base = it->estado.clip_base;
             it->caja_clip = it->estado.caja_clip;
             arena_rebobina(&it->arena_clip, it->estado.marca_clip);
             return;
@@ -3397,15 +3443,38 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             double iw = inter.x1 - inter.x0, ih = inter.y1 - inter.y0;
             if (iw < aw * 0.90 || ih < ah * 0.90) form_recortado = 1;
         }
-        // Si es un Form aislado sin máscara, se dibuja contra su propio /BBox
-        // sin recortarlo a la ventana del padre: así una copia parcialmente
-        // visible en un borde puede guardarse completa en la caché de texturas,
-        // y el dispositivo recorta al componer.
+        // Si es un Form aislado sin máscara ni recorte externo, se aísla
+        // también su pila de recortes contra su propio /BBox para poder
+        // cachear y reutilizar la textura completa aunque una copia se salga
+        // del borde del padre.
         const PdfObj *grp_pre = dget(it, xo, "Group");
-        if (form_recortado && grp_pre && pdf_tipo(grp_pre) == PDF_DICT &&
-            bool_de(dget(it, grp_pre, "I"), 0) && !it->estado.smask) {
+        const char *st_pre = (grp_pre && pdf_tipo(grp_pre) == PDF_DICT)
+                                 ? nombre_de(dget(it, grp_pre, "S"))
+                                 : NULL;
+        int es_form_aislado = grp_pre && pdf_tipo(grp_pre) == PDF_DICT &&
+                              (!st_pre || !strcmp(st_pre, "Transparency")) &&
+                              bool_de(dget(it, grp_pre, "I"), 0);
+        int tiene_clip_externo = 0;
+        for (size_t ci = it->clip_base; ci < it->n_recortes; ci++) {
+            if (it->recortes_form && it->recortes_form[ci]) continue;
+            if (recorte_rect_contiene(it->recortes[ci].ruta, caja_pag)) continue;
+            tiene_clip_externo = 1;
+            break;
+        }
+        int de_form_bbox = 0;
+        if (es_form_aislado && !tiene_clip_externo) {
             it->caja_clip = caja_pag;
+            it->clip_base = it->n_recortes;
             form_recortado = 0;
+            double lw = caja.x1 - caja.x0, lh = caja.y1 - caja.y0;
+            double esc_d = escala_disp_de(it);
+            double px_w = lw * hypot(e->ctm.a, e->ctm.b) * esc_d;
+            double px_h = lh * hypot(e->ctm.c, e->ctm.d) * esc_d;
+            int eje_alin = fabs(e->ctm.b) < 1e-6 && fabs(e->ctm.c) < 1e-6;
+            if (eje_alin || (px_w <= 1024.0 && px_h <= 1024.0))
+                de_form_bbox = 1;
+        } else if (es_form_aislado && tiene_clip_externo) {
+            form_recortado = 1;
         }
         RutaContenido ru;
         memset(&ru, 0, sizeof ru);
@@ -3427,7 +3496,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
         ru.seg = segs;
         ru.n = 5;
         ru.cap = 5;
-        clip_apunta(it, &ru, REGLA_NO_CERO);
+        clip_apunta_ext(it, &ru, REGLA_NO_CERO, de_form_bbox);
         if (it->disp->recortar) it->disp->recortar(it->ctx, &ru, REGLA_NO_CERO);
     }
 
@@ -3570,6 +3639,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
         it->n_estado = n_estado_base;
         it->n_pila = n_pila_base;
         it->n_recortes = it->estado.n_recortes;
+        it->clip_base = it->estado.clip_base;
         it->caja_clip = it->estado.caja_clip;
         arena_rebobina(&it->arena_clip, it->estado.marca_clip);
         return;
@@ -3871,6 +3941,7 @@ static void op_Q(Interprete *it) {
         it->n_estado--;
         it->estado = it->pila_estado[it->n_estado];
         it->n_recortes = it->estado.n_recortes;
+        it->clip_base = it->estado.clip_base;
         it->caja_clip = it->estado.caja_clip;
         arena_rebobina(&it->arena_clip, it->estado.marca_clip);
     }

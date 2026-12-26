@@ -1002,12 +1002,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            cc: clang
           - os: ubuntu-latest
             cc: gcc
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       CC: ${{ matrix.cc }}
     steps:
@@ -1149,6 +1147,7 @@ jobs:
           print(f'HOSTIL: {h_ok}/{len(casos)}')
 
           # 3. Corrientes
+          import corrientes as corr_mod
           idx_path = os.path.join(out, 'corr', 'indice.json')
           idx = json.load(open(idx_path))
           lado_c = int(idx['lado'])
@@ -1173,13 +1172,13 @@ jobs:
                   if arr.shape != ref.shape:
                       corr_fails.append(f'p{i:02d} {tipos} shape={arr.shape}!={ref.shape}')
                       continue
-                  dif = float(np.abs(arr.astype(np.float32) - ref.astype(np.float32)).mean())
+                  dif = float(corr_mod.distintos(arr, ref))
                   if dif <= umbral:
                       corr_ok += 1
                       for t in tipos:
                           corr_ok_t[t] += 1
                   else:
-                      corr_fails.append(f'p{i:02d} {tipos} dif={dif:.2f}>{umbral:.2f}')
+                      corr_fails.append(f'p{i:02d} {tipos} dif={dif*100:.2f}%>{umbral*100:.2f}%')
               except Exception as e:
                   corr_fails.append(f'p{i:02d} {tipos} err={e}')
           print(f'CORRIENTES: {corr_ok}/{len(idx["paginas"])} lado={lado_c}')

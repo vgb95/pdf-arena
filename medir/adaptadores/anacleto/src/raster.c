@@ -4692,55 +4692,6 @@ static void rg_fin(void *u) {
     }
 }
 
-// ---------------------------------------------- guion microscópico
-
-// Guion con periodo menor de medio píxel: se traza continuo con la opacidad
-// media del patrón. Cada subcamino se rellena por separado porque la opacidad
-// depende de la proporción de guion de cada uno.
-typedef struct {
-    Pintor *p;
-    Trazador tz;
-    Matriz m_relleno;
-    int y0, y1;
-    float duty;
-    Presupuesto *presupuesto;
-} ReceptorCorto;
-
-static void rc_vierte(ReceptorCorto *x) {
-    if (x->tz.contorno->n == 0) return;
-    if (x->presupuesto->rota) x->tz.contorno->rota = 1;  // dibujo incompleto: se descarta
-    rellenar_banda(x->p, x->tz.contorno, REGLA_NO_NULA, x->y0, x->y1, x->m_relleno,
-                   x->p->trazo, x->duty, NULL, 0);
-    ruta_reiniciar(x->tz.contorno);
-}
-
-static void rc_mover(void *u, Punto p) {
-    ReceptorCorto *x = u;
-    if (x->tz.en_curso) tz_termina(&x->tz);
-    rc_vierte(x);
-    tz_empieza(&x->tz, p);
-}
-
-static void rc_linea(void *u, Punto p) {
-    ReceptorCorto *x = u;
-    tz_linea(&x->tz, p);
-    if (ruta_rota(x->tz.contorno)) x->presupuesto->rota = 1;
-}
-
-static void rc_cerrar(void *u) {
-    ReceptorCorto *x = u;
-    tz_cierra(&x->tz);
-    rc_vierte(x);
-}
-
-static void rc_fin(void *u) {
-    ReceptorCorto *x = u;
-    if (x->tz.en_curso) {
-        tz_termina(&x->tz);
-        rc_vierte(x);
-    }
-}
-
 // ------------------------------------------------------------------ pintor
 
 Pintor *pintor_nuevo(Lienzo *l) {
@@ -5658,25 +5609,18 @@ void pintor_trazar_rango(Pintor *p, const Ruta *r, int y0, int y1) {
         }
         if (duty > 1) duty = 1;
         if (duty < 0) duty = 0;
-        ReceptorCorto rc;
-        memset(&rc, 0, sizeof rc);
-        rc.p = p;
-        rc.m_relleno = m_relleno;
-        rc.y0 = y0;
-        rc.y1 = y1;
-        rc.duty = (float)duty;
-        rc.tz.contorno = contorno;
-        rc.tz.mitad = mitad_trazo;
-        rc.tz.limite = p->limite;
-        rc.tz.tol_arco = tol_arco;
-        rc.tz.esc_arco = esc_arco;
-        rc.tz.union_ = p->union_;
-        rc.tz.extremo = p->extremo;
-        Presupuesto pr = PRESUPUESTO_INICIAL;
-        rc.presupuesto = &pr;
-        Receptor rec = {rc_mover, rc_linea, rc_cerrar, &rc};
-        aplanar_ruta(r, m_trazo, tol_trazo, &rec, banda_ptr, &pr);
-        rc_fin(&rc);
+        ReceptorTrazo rt;
+        memset(&rt, 0, sizeof rt);
+        rt.tz.contorno = contorno;
+        rt.tz.mitad = mitad_trazo;
+        rt.tz.limite = p->limite;
+        rt.tz.tol_arco = tol_arco;
+        rt.tz.esc_arco = esc_arco;
+        rt.tz.union_ = p->union_;
+        rt.tz.extremo = p->extremo;
+        aplanar_ruta_trazo(r, m_trazo, tol_trazo, &rt, banda_ptr);
+        if (rt.tz.en_curso) tz_termina(&rt.tz);
+        rellenar_banda(p, contorno, REGLA_NO_NULA, y0, y1, m_relleno, p->trazo, (float)duty, NULL, 0);
     } else {
         ReceptorGuion g;
         memset(&g, 0, sizeof g);
