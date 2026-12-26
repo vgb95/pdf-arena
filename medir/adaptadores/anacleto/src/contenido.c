@@ -1573,10 +1573,6 @@ static void clip_registra_ext(Interprete *it, const RutaContenido *r, int regla,
     it->caja_clip = rect_interseca(it->caja_clip, r->caja);
 }
 
-static void clip_registra(Interprete *it, const RutaContenido *r, int regla) {
-    clip_registra_ext(it, r, regla, 0);
-}
-
 // Copia la ruta a la arena de recortes (se rebobina al salir del ámbito).
 static void clip_apunta_ext(Interprete *it, const RutaContenido *r, int regla, int de_form) {
     RutaContenido *c = (RutaContenido *)arena_toma(&it->arena_clip, sizeof(RutaContenido));
