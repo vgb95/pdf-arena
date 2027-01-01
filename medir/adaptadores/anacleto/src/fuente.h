@@ -102,6 +102,11 @@ double fuente_avance_cid(Fuente *f, int cid);
 // equivalentes (misma familia y estilo) comparten la sustituta cargada.
 Fuente *fuente_estandar14(const char *nombre_base);
 
+// Devuelve los bits de estilo reales de la fuente sustituta cargada (bit 0 =
+// negrita, bit 1 = cursiva), o 0 si f es NULL, no es TIPO_ESTANDAR14 o no hay
+// sustituta cargada.
+int fuente_estilo_sustituta(const Fuente *f);
+
 // Índice de fuente estándar 14 (0..13) según BaseFont (admite prefijo ABCDEF+
 // y alias comunes como Arial/TimesNewRoman), o -1 si no corresponde.
 int fuente_std14_indice(const char *nombre_base);

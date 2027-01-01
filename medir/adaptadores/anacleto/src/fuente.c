@@ -279,7 +279,8 @@ typedef struct {
     uint32_t nsubrs;
     double default_width;
     double nominal_width;
-    double fontmatrix;  // 0 si hereda la FontMatrix de la fuente
+    double fm[6];  // matriz completa FontMatrix (has_fm != 0 si está definida)
+    int has_fm;
 } CffFD;
 
 // Zonas de la tabla CFF ya localizadas.
@@ -301,8 +302,8 @@ typedef struct {
     uint8_t tiene_enc;
     double default_width;
     double nominal_width;
-    double top_fontmatrix;
-    int has_top_fontmatrix;
+    double top_fm[6];
+    int has_top_fm;
     int es_cid;
     CffFD *fds;
     uint32_t nfds;
@@ -334,7 +335,7 @@ typedef struct {
     const uint8_t **subrs;
     size_t *subrs_n;
     int nsubrs;
-    double fontmatrix;
+    double fm[6];
     char *enc[256];
 } T1;
 
@@ -392,6 +393,7 @@ struct Fuente {
     // 14 estándar
     int familia;
     int estilo;  // 0 normal, 1 negrita, 2 cursiva, 3 ambas
+    int estilo_sustituta;  // bits reales de la sustituta cargada (0/1/2/3)
     Fuente *sustituta;
     uint8_t *datos_sustituta;  // solo si no hubo hueco para compartirla
     size_t datos_sustituta_tam;
@@ -561,13 +563,16 @@ static int ttf_carga_tablas(Fuente *f, int cara, int estilo_buscado) {
         f->tablas[k].etiqueta = u32(p);
         f->tablas[k].offset = u32(p + 8);
         f->tablas[k].largo = u32(p + 12);
-        if ((size_t)f->tablas[k].offset > f->n ||
-            (size_t)f->tablas[k].largo > f->n - f->tablas[k].offset) {
-            // Descarta entradas corruptas no esenciales (p. ej. issue3405r);
+        if ((size_t)f->tablas[k].offset >= f->n) {
+            // Descarta entradas corruptas fuera del fichero (p. ej. issue3405r);
             // ttf_prepara seguirá rechazando si falta una tabla obligatoria.
             f->tablas[k].etiqueta = 0;
             f->tablas[k].offset = 0;
             f->tablas[k].largo = 0;
+        } else if ((size_t)f->tablas[k].largo > f->n - f->tablas[k].offset) {
+            // Recorta tablas truncadas por pocos bytes (p. ej. bug1050040:
+            // /Length un byte menor que /Length1) en lugar de descartar la tabla.
+            f->tablas[k].largo = (uint32_t)(f->n - f->tablas[k].offset);
         }
     }
     return 0;
@@ -681,9 +686,15 @@ static int ttf_prepara(Fuente *f) {
     if (f->num_glifos <= 0) return -1;
 
     const TablaTTF *hmtx = ttf_tabla(f, "hmtx");
-    if (!hmtx || f->num_hmetrics <= 0 || (size_t)f->num_hmetrics * 4 > hmtx->largo)
-        return -1;
-    f->hmtx = f->datos + hmtx->offset;
+    if (!hmtx || hmtx->largo < 4) {
+        // Algunos PDF incrustan TrueType sin hmtx (los anchos vienen en /Widths).
+        f->hmtx = NULL;
+        f->num_hmetrics = 0;
+    } else {
+        if (f->num_hmetrics < 0 || (size_t)f->num_hmetrics * 4u > hmtx->largo)
+            f->num_hmetrics = (int)(hmtx->largo / 4u);
+        f->hmtx = f->datos + hmtx->offset;
+    }
 
     const TablaTTF *loca = ttf_tabla(f, "loca");
     const TablaTTF *glyf = ttf_tabla(f, "glyf");
@@ -1061,8 +1072,8 @@ typedef struct {
     uint32_t fd_array;
     uint32_t fd_select;
     int es_cid;
-    double fontmatrix;
-    int has_fontmatrix;
+    double fm[6];
+    int has_fm;
     double default_width;
     double nominal_width;
 } CffDict;
@@ -1202,10 +1213,23 @@ static void cff_dict(const uint8_t *p, const uint8_t *fin, CffDict *d) {
                     if (p >= fin) return;
                     int op2 = *p++;
                     if (op2 == 7 && n >= 1) {  // FontMatrix
-                        double fm = n >= 6 ? pila[n - 6] : pila[0];
-                        if (isfinite(fm) && fm != 0.0) {
-                            d->fontmatrix = fm;
-                            d->has_fontmatrix = 1;
+                        if (n >= 6) {
+                            int ok = 1;
+                            for (int i = 0; i < 6; i++) {
+                                if (!isfinite(pila[n - 6 + i])) { ok = 0; break; }
+                            }
+                            if (ok && (pila[n - 6] != 0.0 || pila[n - 5] != 0.0)) {
+                                for (int i = 0; i < 6; i++) d->fm[i] = pila[n - 6 + i];
+                                d->has_fm = 1;
+                            }
+                        } else if (isfinite(pila[0]) && pila[0] != 0.0) {
+                            d->fm[0] = pila[0];
+                            d->fm[1] = 0.0;
+                            d->fm[2] = 0.0;
+                            d->fm[3] = pila[0];
+                            d->fm[4] = 0.0;
+                            d->fm[5] = 0.0;
+                            d->has_fm = 1;
                         }
                     }
                     else if (op2 == 30) d->es_cid = 1;                                        // ROS
@@ -1299,8 +1323,8 @@ static int cff_prepara(Fuente *f, const TablaTTF *tabla) {
     if (f->cff.ncharstrings == 0 || !f->cff.charstrings_off) return -1;
 
     f->cff.es_cid = d.es_cid;
-    f->cff.top_fontmatrix = d.fontmatrix;
-    f->cff.has_top_fontmatrix = d.has_fontmatrix;
+    memcpy(f->cff.top_fm, d.fm, sizeof d.fm);
+    f->cff.has_top_fm = d.has_fm;
     if (d.es_cid && d.fd_array > 0 && (size_t)d.fd_array < (size_t)(fin - c)) {
         const uint8_t *fp = c + d.fd_array;
         const uint8_t *fda_datos = NULL, *fda_off = NULL;
@@ -1316,7 +1340,8 @@ static int cff_prepara(Fuente *f, const TablaTTF *tabla) {
             CffDict fd_d;
             memset(&fd_d, 0, sizeof fd_d);
             cff_dict(fd_ini, fd_fin, &fd_d);
-            f->cff.fds[i].fontmatrix = fd_d.fontmatrix;
+            memcpy(f->cff.fds[i].fm, fd_d.fm, sizeof fd_d.fm);
+            f->cff.fds[i].has_fm = fd_d.has_fm;
             if (fd_d.privado_tam > 0) {
                 if ((uint64_t)fd_d.privado_off + fd_d.privado_tam > (uint64_t)(fin - c))
                     return -1;
@@ -1379,7 +1404,7 @@ static int cff_prepara(Fuente *f, const TablaTTF *tabla) {
         }
     }
     if (f->upem <= 0) {
-        double fm = d.fontmatrix != 0 ? d.fontmatrix : 0.001;
+        double fm = d.has_fm ? d.fm[0] : 0.001;
         if (fm < 0) fm = -fm;
         f->upem = (isfinite(fm) && fm >= 1e-6 && fm <= 1.0) ? (int)(1.0 / fm + 0.5) : 1000;
     }
@@ -1643,12 +1668,15 @@ static int cff_encoding_prepara(Fuente *f, const uint8_t *c, const uint8_t *fin,
 
 // ponytail: escaneo lineal sobre el charset (típico < pocos miles de glifos);
 // si un CJK gigante lo hace cuello de botella, indexar con tabla ordenada/hash.
+// Devuelve GID (0..ncharstrings-1), o -1 si no existe / fuera de rango.
 static int cff_gid_por_cid(const Fuente *f, int cid) {
-    if (!f || !f->cff.es_cid || !f->cff.sid || cid <= 0 || cid > 0xFFFF) return 0;
+    if (!f || !f->cff.es_cid || cid < 0 || cid > 0xFFFF) return -1;
+    if (cid == 0) return f->cff.ncharstrings > 0 ? 0 : -1;
+    if (!f->cff.sid) return -1;
     uint16_t busq = (uint16_t)cid;
     for (uint32_t g = 1; g < f->cff.ncharstrings; g++)
         if (f->cff.sid[g] == busq) return (int)g;
-    return 0;
+    return -1;
 }
 
 static const CffFD *cff_fd_para_gid(const Fuente *f, int gid) {
@@ -1659,17 +1687,45 @@ static const CffFD *cff_fd_para_gid(const Fuente *f, int gid) {
     return fi < f->cff.nfds ? &f->cff.fds[fi] : &f->cff.fds[0];
 }
 
-static double cff_gid_escala(const Fuente *f, int gid) {
+// Multiplica matrices afines vector-fila: aplica primero `a`, luego `b`.
+static void mat_mul6(const double a[6], const double b[6], double out[6]) {
+    out[0] = a[0] * b[0] + a[1] * b[2];
+    out[1] = a[0] * b[1] + a[1] * b[3];
+    out[2] = a[2] * b[0] + a[3] * b[2];
+    out[3] = a[2] * b[1] + a[3] * b[3];
+    out[4] = a[4] * b[0] + a[5] * b[2] + b[4];
+    out[5] = a[4] * b[1] + a[5] * b[3] + b[5];
+}
+
+static void cff_gid_fm(const Fuente *f, int gid, double out[6]) {
     const CffFD *fd = cff_fd_para_gid(f, gid);
-    double top_fm = f->cff.has_top_fontmatrix ? fabs(f->cff.top_fontmatrix) : 0.0;
-    double fd_fm = (fd && fd->fontmatrix != 0.0) ? fabs(fd->fontmatrix) : 0.0;
-    double fm = 0.0;
+    int has_top = f->cff.has_top_fm;
+    int has_fd = fd && fd->has_fm;
     // TechNote #5176 §18.3: cuando Top DICT y Font DICT traen FontMatrix, se
-    // concatenan (producto). Si Top DICT la omite, FD.FontMatrix manda sola.
-    if (top_fm > 0.0 && fd_fm > 0.0) fm = top_fm * fd_fm;
-    else if (top_fm > 0.0) fm = top_fm;
-    else if (fd_fm > 0.0) fm = fd_fm;
-    if (isfinite(fm) && fm >= 1e-6 && fm <= 1.0) return fm;
+    // concatenan (producto FD · Top). Si Top DICT la omite, FD.FontMatrix manda sola.
+    if (has_top && has_fd) {
+        mat_mul6(fd->fm, f->cff.top_fm, out);
+    } else if (has_top) {
+        memcpy(out, f->cff.top_fm, 6 * sizeof(double));
+    } else if (has_fd) {
+        memcpy(out, fd->fm, 6 * sizeof(double));
+    } else {
+        double e = f->upem > 0 ? 1.0 / (double)f->upem : 0.001;
+        out[0] = e; out[1] = 0.0; out[2] = 0.0; out[3] = e; out[4] = 0.0; out[5] = 0.0;
+        return;
+    }
+    double det = out[0] * out[3] - out[1] * out[2];
+    if (!isfinite(det) || fabs(det) < 1e-12 || fabs(out[0]) > 1.0 || fabs(out[3]) > 1.0) {
+        double e = f->upem > 0 ? 1.0 / (double)f->upem : 0.001;
+        out[0] = e; out[1] = 0.0; out[2] = 0.0; out[3] = e; out[4] = 0.0; out[5] = 0.0;
+    }
+}
+
+static double cff_gid_escala(const Fuente *f, int gid) {
+    double fm[6];
+    cff_gid_fm(f, gid, fm);
+    double ax = fabs(fm[0]);
+    if (isfinite(ax) && ax >= 1e-6 && ax <= 1.0) return ax;
     return f->upem > 0 ? 1.0 / (double)f->upem : 0.001;
 }
 
@@ -2403,16 +2459,24 @@ static double t1_numero(const uint8_t *p, const uint8_t *fin, const uint8_t **si
     return visto ? signo * v : 0;
 }
 
-static double t1_fontmatrix(const uint8_t *p, const uint8_t *fin) {
+static void t1_fontmatrix(const uint8_t *p, const uint8_t *fin, double out[6]) {
+    out[0] = 0.001; out[1] = 0.0; out[2] = 0.0; out[3] = 0.001; out[4] = 0.0; out[5] = 0.0;
     const uint8_t *m = t1_busca(p, fin, "/FontMatrix");
-    if (!m) return 0.001;
+    if (!m) return;
     m += 11;
     m = t1_salta(m, fin);
-    if (m < fin && *m == '[') m++;
-    const uint8_t *sig = m;
-    double v = t1_numero(m, fin, &sig);
-    if (sig == m || !(v != 0) || !isfinite(v)) return 0.001;
-    return v;
+    if (m >= fin || *m != '[') return;
+    m++;
+    double tmp[6];
+    for (int i = 0; i < 6; i++) {
+        const uint8_t *sig = m;
+        double v = t1_numero(m, fin, &sig);
+        if (sig == m || !isfinite(v)) return;
+        tmp[i] = v;
+        m = sig;
+    }
+    if (tmp[0] == 0.0 && tmp[1] == 0.0) return;
+    memcpy(out, tmp, sizeof tmp);
 }
 
 static int t1_rd(const uint8_t **p, const uint8_t *fin) {
@@ -2622,8 +2686,8 @@ static int t1_prepara(Fuente *f, const uint8_t *datos, size_t n) {
     size_t plano_n = 0;
     uint8_t *plano = t1_plano(datos, n, &plano_n);
     if (!plano) return -1;
-    f->t1.fontmatrix = t1_fontmatrix(plano, plano + plano_n);
-    double fm = f->t1.fontmatrix < 0 ? -f->t1.fontmatrix : f->t1.fontmatrix;
+    t1_fontmatrix(plano, plano + plano_n, f->t1.fm);
+    double fm = f->t1.fm[0] < 0 ? -f->t1.fm[0] : f->t1.fm[0];
     f->upem = (isfinite(fm) && fm >= 1e-6 && fm <= 1.0) ? (int)(1.0 / fm + 0.5) : 1000;
 
     const uint8_t *fin_plano = plano + plano_n;
@@ -3158,6 +3222,7 @@ static const char *sustituta_mac(int familia, int estilo) {
 struct SustitutaCompartida {
     int familia;
     int estilo;
+    int estilo_real;
     int usos;
     Fuente *fuente;
     uint8_t *datos;
@@ -3178,11 +3243,12 @@ static void carga_sustituta(Fuente *f) {
         if (c->usos > 0 && c->familia == f->familia && c->estilo == f->estilo) {
             c->usos++;
             f->sustituta = c->fuente;
+            f->estilo_sustituta = c->estilo_real;
             f->compartida = c;
             return;
         }
     }
-    const char *candidatas[8];
+    const char *candidatas[16];
     int k = 0;
     const char *mac = sustituta_mac(f->familia, f->estilo);
     switch (f->familia) {
@@ -3190,16 +3256,24 @@ static void carga_sustituta(Fuente *f) {
             candidatas[k++] = "/System/Library/Fonts/Helvetica.ttc";
             if (mac) candidatas[k++] = mac;
             if ((f->estilo & 3) == 3) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSans-BoldItalic.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusSans-BoldItalic.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf";
             } else if (f->estilo & 1) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusSans-Bold.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
             } else if (f->estilo & 2) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSans-Italic.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusSans-Italic.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf";
             }
+            candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf";
             candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
+            candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf";
             candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
             candidatas[k++] = "/usr/share/fonts/truetype/freefont/FreeSans.ttf";
             break;
@@ -3207,16 +3281,24 @@ static void carga_sustituta(Fuente *f) {
             candidatas[k++] = "/System/Library/Fonts/Times.ttc";
             if (mac) candidatas[k++] = mac;
             if ((f->estilo & 3) == 3) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSerif-BoldItalic.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusRoman-BoldItalic.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf";
             } else if (f->estilo & 1) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSerif-Bold.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusRoman-Bold.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf";
             } else if (f->estilo & 2) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSerif-Italic.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusRoman-Italic.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf";
             }
+            candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf";
             candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf";
+            candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusRoman-Regular.otf";
             candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf";
             candidatas[k++] = "/usr/share/fonts/truetype/freefont/FreeSerif.ttf";
             break;
@@ -3224,14 +3306,22 @@ static void carga_sustituta(Fuente *f) {
             candidatas[k++] = "/System/Library/Fonts/Courier.ttc";
             if (mac) candidatas[k++] = mac;
             if ((f->estilo & 3) == 3) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationMono-BoldItalic.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-BoldItalic.otf";
             } else if (f->estilo & 1) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Bold.otf";
                 candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
             } else if (f->estilo & 2) {
+                candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationMono-Italic.ttf";
                 candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf";
+                candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Italic.otf";
             }
+            candidatas[k++] = "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf";
             candidatas[k++] = "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf";
+            candidatas[k++] = "/usr/share/fonts/opentype/urw-base35/NimbusMonoPS-Regular.otf";
             candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
             candidatas[k++] = "/usr/share/fonts/truetype/freefont/FreeMono.ttf";
             break;
@@ -3255,12 +3345,16 @@ static void carga_sustituta(Fuente *f) {
             munmap(datos, n);
             continue;
         }
+        int est_real = ttf_estilo_cara(s, s->base);
+        if (est_real < 0) est_real = 0;
         f->sustituta = s;
+        f->estilo_sustituta = est_real;
         for (int h = 0; h < SUSTITUTAS_COMPARTIDAS; h++) {
             SustitutaCompartida *c = &sustitutas[h];
             if (c->usos > 0) continue;
             c->familia = f->familia;
             c->estilo = f->estilo;
+            c->estilo_real = est_real;
             c->usos = 1;
             c->fuente = s;
             c->datos = datos;
@@ -3302,7 +3396,7 @@ static void suelta_sustituta(Fuente *f) {
 }
 
 Fuente *fuente_sistema_cjk(const char *ordering) {
-    const char *candidatas[16];
+    const char *candidatas[24];
     int k = 0;
     int es_jp = ordering && strstr(ordering, "Japan") != NULL;
     int es_kr = ordering && strstr(ordering, "Korea") != NULL;
@@ -3315,12 +3409,21 @@ Fuente *fuente_sistema_cjk(const char *ordering) {
         candidatas[k++] = "/System/Library/Fonts/STHeiti Light.ttc";
         candidatas[k++] = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
         candidatas[k++] = "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc";
+        candidatas[k++] = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc";
+        candidatas[k++] = "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf";
+        candidatas[k++] = "/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf";
+        candidatas[k++] = "/usr/share/fonts/opentype/ipafont-mincho/ipam.ttf";
+        candidatas[k++] = "/usr/share/fonts/truetype/takao-gothic/TakaoGothic.ttf";
+        candidatas[k++] = "/usr/share/fonts/truetype/takao-gothic/TakaoPGothic.ttf";
+        candidatas[k++] = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf";
     } else if (es_kr) {
         candidatas[k++] = "/System/Library/Fonts/AppleSDGothicNeo.ttc";
         candidatas[k++] = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
         candidatas[k++] = "/System/Library/Fonts/Supplemental/Songti.ttc";
         candidatas[k++] = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
         candidatas[k++] = "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc";
+        candidatas[k++] = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc";
+        candidatas[k++] = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf";
     } else {
         candidatas[k++] = "/System/Library/Fonts/PingFang.ttc";
         candidatas[k++] = "/System/Library/Fonts/Supplemental/Songti.ttc";
@@ -3331,6 +3434,8 @@ Fuente *fuente_sistema_cjk(const char *ordering) {
         candidatas[k++] = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
         candidatas[k++] = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
         candidatas[k++] = "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc";
+        candidatas[k++] = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc";
+        candidatas[k++] = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf";
     }
     candidatas[k++] = "/System/Library/Fonts/Supplemental/STIXTwoText-Regular.otf";
     candidatas[k++] = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
@@ -4234,6 +4339,11 @@ Fuente *fuente_estandar14(const char *nombre_base) {
     return f;
 }
 
+int fuente_estilo_sustituta(const Fuente *f) {
+    if (!f || f->tipo != TIPO_ESTANDAR14 || !f->sustituta) return 0;
+    return f->estilo_sustituta;
+}
+
 void fuente_libre(Fuente *f) {
     if (!f) return;
     suelta_sustituta(f);
@@ -4312,6 +4422,24 @@ static int caja_glifo_estandar(Fuente *f, int unicode, RutaGlifo *r) {
     return 0;
 }
 
+static void glifo_aplica_fm(RutaGlifo *salida, const double fm[6]) {
+    for (size_t k = 0; k < salida->n; k++) {
+        GlifoSegmento *s = &salida->segmentos[k];
+        if (s->tipo == GLIFO_CERRAR) continue;
+        double x = s->destino.x, y = s->destino.y;
+        s->destino.x = fm[0] * x + fm[2] * y + fm[4];
+        s->destino.y = fm[1] * x + fm[3] * y + fm[5];
+        if (s->tipo == GLIFO_CURVA) {
+            double c1x = s->c1.x, c1y = s->c1.y;
+            s->c1.x = fm[0] * c1x + fm[2] * c1y + fm[4];
+            s->c1.y = fm[1] * c1x + fm[3] * c1y + fm[5];
+            double c2x = s->c2.x, c2y = s->c2.y;
+            s->c2.x = fm[0] * c2x + fm[2] * c2y + fm[4];
+            s->c2.y = fm[1] * c2x + fm[3] * c2y + fm[5];
+        }
+    }
+}
+
 // Carga el contorno en `salida` desde salida->n == 0 sin reiniciar la ruta: si
 // ya tenía memoria, se reutiliza. `salida` debe estar inicializada.
 static int glifo_carga(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
@@ -4352,21 +4480,19 @@ static int glifo_carga(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
         int res = f->tipo == TIPO_TYPE1 ? t1_contorno(f, gid, salida)
                                         : cff_contorno(f, gid, salida);
         if (res != 0) return -1;
-        double e = f->tipo == TIPO_CFF ? cff_gid_escala(f, gid)
-                                       : (f->upem > 0 ? 1.0 / (double)f->upem : 0.001);
-        for (size_t k = 0; k < salida->n; k++) {
-            GlifoSegmento *s = &salida->segmentos[k];
-            s->destino.x *= e;
-            s->destino.y *= e;
-            s->c1.x *= e;
-            s->c1.y *= e;
-            s->c2.x *= e;
-            s->c2.y *= e;
+        double fm[6];
+        if (f->tipo == TIPO_CFF) {
+            cff_gid_fm(f, gid, fm);
+        } else {
+            memcpy(fm, f->t1.fm, sizeof fm);
         }
+        glifo_aplica_fm(salida, fm);
     } else {
-        int dibujado = f->sustituta ? glifo_carga(f->sustituta, unicode, salida, NULL) : 0;
-        if (dibujado < 0) return -1;
-        if (dibujado == 0) {
+        if (f->sustituta) {
+            int dibujado = glifo_carga(f->sustituta, unicode, salida, NULL);
+            if (dibujado < 0) return -1;
+            if (dibujado == 0) return 0;
+        } else {
             if (unicode < 0x20 || unicode == 0x7F) return 0;
             salida->n = 0;
             if (caja_glifo_estandar(f, unicode, salida) != 0) return -1;
@@ -4396,11 +4522,13 @@ static void glifo_normaliza(RutaGlifo *salida, int upem) {
     }
 }
 
-int fuente_glifo_gid(Fuente *f, int gid, RutaGlifo *salida, Rect *caja) {
+static int fuente_glifo_gid_interno(Fuente *f, int gid, RutaGlifo *salida, Rect *caja,
+                                    int permitir_notdef) {
     if (!f || !salida) return 0;
     glifo_inicia(salida);
     if (caja) *caja = rect_vacio();
-    if (gid < 1 || gid >= f->num_glifos) return 0;
+    int min_gid = permitir_notdef ? 0 : 1;
+    if (gid < min_gid || gid >= f->num_glifos) return 0;
     int res;
     if (f->tipo == TIPO_TTF && f->glyf) {
         int componentes = GLIFO_COMPONENTES_MAX;
@@ -4414,21 +4542,20 @@ int fuente_glifo_gid(Fuente *f, int gid, RutaGlifo *salida, Rect *caja) {
     }
     if (res != 0) return -1;
     if (f->tipo == TIPO_CFF) {
-        double e = cff_gid_escala(f, gid);
-        for (size_t k = 0; k < salida->n; k++) {
-            GlifoSegmento *s = &salida->segmentos[k];
-            s->destino.x *= e;
-            s->destino.y *= e;
-            s->c1.x *= e;
-            s->c1.y *= e;
-            s->c2.x *= e;
-            s->c2.y *= e;
-        }
+        double fm[6];
+        cff_gid_fm(f, gid, fm);
+        glifo_aplica_fm(salida, fm);
+    } else if (f->tipo == TIPO_TYPE1) {
+        glifo_aplica_fm(salida, f->t1.fm);
     } else {
         glifo_normaliza(salida, f->upem);
     }
     if (caja) *caja = glifo_caja(salida);
     return salida->n > 0 ? 1 : 0;
+}
+
+int fuente_glifo_gid(Fuente *f, int gid, RutaGlifo *salida, Rect *caja) {
+    return fuente_glifo_gid_interno(f, gid, salida, caja, 0);
 }
 
 double fuente_avance_gid(Fuente *f, int gid) {
@@ -4437,8 +4564,11 @@ double fuente_avance_gid(Fuente *f, int gid) {
         return (double)ttf_avance_gid(f, gid) / (double)f->upem;
     if (f->tipo == TIPO_CFF)
         return cff_ancho_gid(f, gid) * cff_gid_escala(f, gid);
-    if (f->tipo == TIPO_TYPE1)
+    if (f->tipo == TIPO_TYPE1) {
+        double ax = fabs(f->t1.fm[0]);
+        if (isfinite(ax) && ax >= 1e-6 && ax <= 1.0) return t1_ancho_gid(f, gid) * ax;
         return f->upem > 0 ? t1_ancho_gid(f, gid) / (double)f->upem : 0;
+    }
     (void)gid;
     return 1.0;
 }
@@ -4455,44 +4585,53 @@ int fuente_glifo_cid(Fuente *f, int cid, RutaGlifo *salida, Rect *caja) {
         return 0;
     }
     int gid = cff_gid_por_cid(f, cid);
-    if (gid <= 0) {
+    if (gid < 0) {
         glifo_inicia(salida);
         if (caja) *caja = rect_vacio();
         return 0;
     }
-    return fuente_glifo_gid(f, gid, salida, caja);
+    return fuente_glifo_gid_interno(f, gid, salida, caja, 1);
 }
 
 double fuente_avance_cid(Fuente *f, int cid) {
     if (!fuente_es_cff_cid(f)) return 0;
     int gid = cff_gid_por_cid(f, cid);
-    if (gid <= 0) return 0;
+    if (gid < 0) return 0;
     return fuente_avance_gid(f, gid);
 }
 
-// Parsea nombres Adobe de GID/CID numéricos: "g<digits>", "gid<digits>",
-// "CID+<digits>" y "G<2..4 hex digits>" (Cairo/Skia/Word).
+// Parsea nombres Adobe de GID/CID numéricos: "g<4 hex>", "g<digits>",
+// "gid<digits>", "CID+<digits>" y "G<1..4 hex digits>" (Cairo/Skia/Word).
 static int parse_gid_numerico(const char *nombre, int *es_cid_out) {
     if (!nombre) return 0;
     const char *p = NULL;
     int es_cid = 0;
-    if (nombre[0] == 'G' && nombre[1] != '\0') {
+    if ((nombre[0] == 'G' || nombre[0] == 'g') && nombre[1] != '\0') {
         p = nombre + 1;
         size_t len = strlen(p);
-        if (len < 2 || len > 4) return 0;
-        uint32_t val = 0;
-        for (size_t i = 0; i < len; i++) {
-            char ch = p[i];
-            uint32_t d;
-            if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
-            else if (ch >= 'A' && ch <= 'F') d = (uint32_t)(ch - 'A' + 10);
-            else if (ch >= 'a' && ch <= 'f') d = (uint32_t)(ch - 'a' + 10);
-            else return 0;
-            val = (val << 4) | d;
+        int es_hex = (nombre[0] == 'G' && len >= 1 && len <= 4) ||
+                     (nombre[0] == 'g' && len == 4);
+        if (es_hex) {
+            uint32_t val = 0;
+            int ok = 1;
+            for (size_t i = 0; i < len; i++) {
+                char ch = p[i];
+                uint32_t d;
+                if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
+                else if (ch >= 'A' && ch <= 'F') d = (uint32_t)(ch - 'A' + 10);
+                else if (ch >= 'a' && ch <= 'f') d = (uint32_t)(ch - 'a' + 10);
+                else { ok = 0; break; }
+                val = (val << 4) | d;
+            }
+            if (ok) {
+                if (val == 0) return 0;
+                if (es_cid_out) *es_cid_out = 0;
+                return (int)val;
+            }
+            if (nombre[0] == 'G') return 0;
+        } else if (nombre[0] == 'G') {
+            return 0;
         }
-        if (val == 0) return 0;
-        if (es_cid_out) *es_cid_out = 0;
-        return (int)val;
     }
     if (nombre[0] == 'g' && nombre[1] >= '0' && nombre[1] <= '9') {
         p = nombre + 1;

@@ -49,6 +49,12 @@ El protocolo del adaptador es el de `medir/adaptadores/comun.h`.
 - Dibujo contra MuPDF en variantes pequeñas de los monstruos: `python3 medir/test_anacleto.py --generar`
   (en CI; genera los PDFs, no en local)
 
+## Novedades en 0.9.0
+
+- **Fuentes y sustitución (`fuente.h`, `fuente.c`)**: soporte de rutas `liberation2` y `urw-base35` antes de `DejaVu` en Linux (métricas exactas Helvetica/Times/Courier sin engrosamiento) y nuevas rutas CJK (`NotoSerifCJK`, `ipafont`, `takao`, `DroidSansFallback`); nueva API `fuente_estilo_sustituta()` con los bits de estilo reales de la cara cargada; recorte de tablas TrueType truncadas en `ttf_carga_tablas()` y tolerancia a `hmtx` ausente o corta en `ttf_prepara()`; `FontMatrix` afín 2×2 completa en Type 1 y CFF; supresión de cajas `.notdef` cuando hay fuente sustituta cargada; soporte de nombres `g<4 hex>` y `G<1..4 hex>` y renderizado explícito de CID 0 en `fuente_glifo_cid()`.
+- **Anotaciones y transparencia (`anacleto.c`, `contenido.c`)**: evitar doble aplicación de `/CA` y aislamiento de `/BM` cuando `/AP /N` existe; ejecución aislada de `/AP` tras aplicar `/Rect`, `M` y `/BBox` en el dispositivo para tolerar `Q` desequilibrados; grupo de objeto con `opacidad_r` (`ca`) en imágenes no máscara (`/I1 Do` e inline `BI..ID..EI`) evitando doble opacidad.
+- **Rendimiento (`contenido.c`)**: ruta rápida de enteros/decimales ajustada en `numero_rapido()`.
+
 ## Novedades en 0.8.0
 
 - **Conformidad ISO y color**: soporte de espacios por defecto (`/DefaultGray`, `/DefaultRGB`, `/DefaultCMYK`) en paletas, tintas planas e imágenes entre páginas, imágenes en línea con espacios con nombre (`DeviceN`), imágenes y predictores PNG de hasta 32 tintas, `3 Tr` en fuentes Type 3, patrones en trazos de texto, anclaje de mosaicos heredados, prioridad de `/SMask` de imagen, recorte de `/BBox` giradas en sombreados, grupos knockout en bloques de texto `BT..ET`, guiones dinámicos sin recorte a 64 elementos y evaluación directa por píxel en sombreados tipo 1 sin lote.

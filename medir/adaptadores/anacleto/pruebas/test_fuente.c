@@ -1570,6 +1570,93 @@ static void prueba_regresion_afii_post_t2_t1_fi_fl(void) {
     }
 }
 
+static void prueba_v090(void) {
+    // 1. fuente_estilo_sustituta contract.
+    comprueba(fuente_estilo_sustituta(NULL) == 0, "estilo_sustituta NULL == 0");
+    Fuente *h = fuente_estandar14("Helvetica");
+    if (h) {
+        int est = fuente_estilo_sustituta(h);
+        comprueba(est >= 0 && est <= 3, "estilo_sustituta rango 0..3");
+        fuente_libre(h);
+    }
+
+    // 2. uni0020 maps to space (0x20).
+    comprueba(nombre_glifo_a_unicode("uni0020") == 0x20, "uni0020 -> 0x20");
+
+    // 3. g<4 hex> and G<1..4 hex> on synthetic TTF.
+    uint8_t ttf[512];
+    size_t nt = ttf_sintetico(ttf, 0);
+    Fuente *f = fuente_ttf(ttf, nt);
+    comprueba(f != NULL, "v090 ttf carga");
+    if (f) {
+        RutaGlifo g;
+        Rect c = rect_vacio();
+        comprueba(fuente_glifo_nombre(f, "g0001", &g, &c) == 1, "g0001 resuelve GID 1");
+        glifo_libre(&g);
+        comprueba(fuente_glifo_nombre(f, "G1", &g, &c) == 1, "G1 resuelve GID 1");
+        glifo_libre(&g);
+        comprueba(fuente_estilo_sustituta(f) == 0, "estilo_sustituta TTF == 0");
+        fuente_libre(f);
+    }
+
+    // 4. Truncated TTF table clamped instead of discarded.
+    if (nt > 4) {
+        Fuente *ft = fuente_ttf(ttf, nt - 1);
+        comprueba(ft != NULL, "v090 ttf truncado 1 byte carga");
+        if (ft) fuente_libre(ft);
+    }
+
+    // 5. Type 1 with non-zero shear FontMatrix [0.001 0 0.0002 0.001 0 0].
+    {
+        static const uint8_t cs_nd[] = {139, 248, 136, 13, 14};
+        static const uint8_t cs_a[] = {139, 248, 136, 13, 139, 139, 21, 247, 92, 7, 9, 14};
+        uint8_t nd[4 + sizeof cs_nd];
+        uint8_t ca[4 + sizeof cs_a];
+        memset(nd, 0, 4);
+        memset(ca, 0, 4);
+        memcpy(nd + 4, cs_nd, sizeof cs_nd);
+        memcpy(ca + 4, cs_a, sizeof cs_a);
+        t1_cifra(nd, sizeof nd, 4330);
+        t1_cifra(ca, sizeof ca, 4330);
+        uint8_t priv[512];
+        int np = snprintf((char *)priv, sizeof priv,
+                          "xxxxdup /Private 8 dict dup begin\n/lenIV 4 def\n"
+                          "/CharStrings 2 dict dup begin\n/.notdef %zu RD ",
+                          sizeof nd);
+        memcpy(priv + np, nd, sizeof nd);
+        np += (int)sizeof nd;
+        np += snprintf((char *)priv + np, sizeof priv - (size_t)np, " ND\n/A %zu RD ",
+                       sizeof ca);
+        memcpy(priv + np, ca, sizeof ca);
+        np += (int)sizeof ca;
+        np += snprintf((char *)priv + np, sizeof priv - (size_t)np, " ND\nend\nend\n");
+        uint8_t eexec[512];
+        memcpy(eexec, priv, (size_t)np);
+        t1_cifra(eexec, (size_t)np, 55665);
+        uint8_t t1buf[1536];
+        int nc = snprintf((char *)t1buf, sizeof t1buf,
+                          "%%!PS-AdobeFont-1.0: SlantTest\n"
+                          "/FontMatrix [0.001 0 0.0002 0.001 0 0] def\n"
+                          "currentfile eexec\n");
+        static const char hexd[] = "0123456789ABCDEF";
+        for (int i = 0; i < np; i++) {
+            t1buf[nc + 2 * i] = (uint8_t)hexd[eexec[i] >> 4];
+            t1buf[nc + 2 * i + 1] = (uint8_t)hexd[eexec[i] & 15];
+        }
+        Fuente *ft1 = fuente_type1(t1buf, (size_t)nc + (size_t)np * 2);
+        comprueba(ft1 != NULL, "Type 1 slant FontMatrix carga");
+        if (ft1) {
+            RutaGlifo g;
+            Rect c = rect_vacio();
+            comprueba(fuente_glifo_nombre(ft1, "A", &g, &c) == 1, "Type 1 slant dibuja");
+            // x' = 0.001 * 0 + 0.0002 * 200 = 0.04 (sheared right at top).
+            casi_igual(c.x1, 0.04, 1e-6, "Type 1 slant aplica fm[2]");
+            glifo_libre(&g);
+            fuente_libre(ft1);
+        }
+    }
+}
+
 int main(void) {
     prueba_rutas();
     prueba_codificaciones();
@@ -1591,6 +1678,7 @@ int main(void) {
     prueba_g_digits_cff_enc_y_subr_endchar();
     prueba_regresion_afii_post_t2_t1_fi_fl();
     prueba_incrustada();
+    prueba_v090();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

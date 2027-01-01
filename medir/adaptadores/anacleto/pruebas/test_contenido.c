@@ -163,6 +163,7 @@ static void cb_imagen(void *ctx, const ImagenPintada *imagen, const Clip *clip) 
     Grabador *g = (Grabador *)ctx;
     (void)clip;
     g->n_imagen++;
+    g->ultima_opacidad = imagen->opacidad;
     g->ultimo_ancho = imagen->ancho;
     g->ultimo_alto = imagen->alto;
     g->ultimos_componentes = imagen->componentes;
@@ -2064,6 +2065,54 @@ static void prueba_contorno_con_mosaico(void) {
     pdf_cerrar(doc);
 }
 
+static void prueba_v090_opacidad_imagen(void) {
+    Grabador g;
+    memset(&g, 0, sizeof g);
+    Salida s;
+    memset(&s, 0, sizeof s);
+    size_t off[6] = {0};
+    salida_texto(&s, "%%PDF-1.7\n");
+    off[1] = s.n;
+    salida_texto(&s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = s.n;
+    salida_texto(&s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = s.n;
+    salida_texto(&s,
+                 "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                 "/Resources << /ExtGState << /GS1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+    static const char cont[] = "/GS1 gs BI /W 1 /H 1 /CS /G /BPC 8 ID A EI";
+    off[4] = s.n;
+    salida_texto(&s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                 sizeof cont - 1, cont);
+    off[5] = s.n;
+    salida_texto(&s, "5 0 obj\n<< /Type /ExtGState /ca 0.5 >>\nendobj\n");
+    size_t inicio = s.n;
+    salida_texto(&s, "xref\n0 6\n0000000000 65535 f \n");
+    for (int i = 1; i <= 5; i++) salida_texto(&s, "%010zu 00000 n \n", off[i]);
+    salida_texto(&s, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", inicio);
+
+    char ruta[4096];
+    int listo = salida_temporal(&s, ruta, sizeof ruta);
+    comprueba(&g, listo, "v090_opacidad_imagen: pdf temporal");
+    if (!listo) return;
+    PdfDoc *doc = NULL;
+    AEstado e = pdf_abrir(ruta, &doc);
+    unlink(ruta);
+    comprueba(&g, e == A_OK && doc != NULL, "v090_opacidad_imagen: abrir pdf");
+    if (!doc) return;
+    PdfPagina *pag = pdf_pagina(doc, 1);
+    if (pag) {
+        Dispositivo d = dispositivo_grabador();
+        e = contenido_ejecutar(doc, pag, &d, &g);
+        comprueba(&g, e == A_OK && g.n_imagen == 1 && g.n_grupos == 1 &&
+                          fabs(g.alfas[0] - 0.5) < 1e-6 &&
+                          fabs(g.ultima_opacidad - 1.0) < 1e-6,
+                  "v090_opacidad_imagen: grupo aplica ca=0.5 e imagen recibe 1.0");
+        pdf_pagina_libre(pag);
+    }
+    pdf_cerrar(doc);
+}
+
 int main(void) {
     prueba_camino();
     prueba_ctm();
@@ -2112,6 +2161,7 @@ int main(void) {
     prueba_texto_se_tapa();
     prueba_mascara_de_imagen_manda();
     prueba_contorno_con_mosaico();
+    prueba_v090_opacidad_imagen();
     printf("pruebas de contenido: %d fallos\n", fallos_totales);
     return fallos_totales ? 1 : 0;
 }

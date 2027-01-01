@@ -4108,6 +4108,10 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     const char *sub = nombre_de(dget(it, xo, "Subtype"));
     if (sub && !strcmp(sub, "Image")) {
         if (it->disp->imagen) {
+            ImagenPintada im;
+            memset(&im, 0, sizeof im);
+            im.objeto = xo;
+            im.con_mascara = bool_de(dget(it, xo, "ImageMask"), 0) ? 1 : 0;
             const PdfObj *im_smask = dget(it, xo, "SMask");
             int tiene_im_smask = im_smask && (pdf_tipo(im_smask) == PDF_STREAM ||
                                               pdf_tipo(im_smask) == PDF_DICT);
@@ -4117,18 +4121,19 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
                 it->estado.smask = NULL;
                 it->estado.smask_lum = 0;
             }
-            int grupo = abre_grupo_objeto(it, 1.0);
+            // Non-mask images with ca < 1.0 apply opacity via the object group
+            // so the device does not double-apply im.opacidad inside it.
+            double alfa_im = (!im.con_mascara && it->estado.opacidad_r < 1.0)
+                                 ? it->estado.opacidad_r
+                                 : 1.0;
+            int grupo = abre_grupo_objeto(it, alfa_im);
             if (tiene_im_smask) {
                 it->estado.smask = sm_orig;
                 it->estado.smask_lum = sml_orig;
             }
-            ImagenPintada im;
-            memset(&im, 0, sizeof im);
-            im.objeto = xo;
-            im.con_mascara = bool_de(dget(it, xo, "ImageMask"), 0) ? 1 : 0;
             im.matriz = it->estado.ctm;
             im.color = it->estado.relleno;
-            im.opacidad = it->estado.opacidad_r;
+            im.opacidad = (!im.con_mascara && grupo) ? 1.0 : it->estado.opacidad_r;
             if (im.con_mascara && it->estado.hay_patron_r && it->estado.patron_r) {
                 im.hay_patron = 1;
                 im.patron = patron_relleno_actual(it);
@@ -5017,7 +5022,10 @@ static int imagen_inline(Interprete *it, Lexico *l) {
     l->pos = pos_fin;
 
     if (it->oc_oculto == 0 && it->disp->imagen) {
-        int grupo = abre_grupo_objeto(it, 1.0);
+        double alfa_im = (!con_mascara && it->estado.opacidad_r < 1.0)
+                             ? it->estado.opacidad_r
+                             : 1.0;
+        int grupo = abre_grupo_objeto(it, alfa_im);
         ImagenPintada im;
         memset(&im, 0, sizeof im);
         im.datos = l->datos + ini;
@@ -5053,7 +5061,7 @@ static int imagen_inline(Interprete *it, Lexico *l) {
         im.n_paleta = n_paleta;
         im.matriz = it->estado.ctm;
         im.color = it->estado.relleno;
-        im.opacidad = it->estado.opacidad_r;
+        im.opacidad = (!con_mascara && grupo) ? 1.0 : it->estado.opacidad_r;
         if (im.con_mascara && it->estado.hay_patron_r && it->estado.patron_r) {
             im.hay_patron = 1;
             im.patron = patron_relleno_actual(it);
@@ -5571,33 +5579,55 @@ static int inicio_numero(unsigned char c) {
 // devuelve 0: bucle() lo leerá con lee_numero() y hará lo mismo de siempre.
 static inline int numero_rapido(const uint8_t *datos, size_t len, size_t *pp, double *out) {
     size_t pos = *pp;
+    if (pos >= len) return 0;
+    unsigned char ch = datos[pos];
     int neg = 0;
-    if (pos < len) {
-        if (datos[pos] == '-') { neg = 1; pos++; }
-        else if (datos[pos] == '+') { pos++; }
+    if (ch == '-') {
+        neg = 1;
+        if (++pos >= len) return 0;
+        ch = datos[pos];
+    } else if (ch == '+') {
+        if (++pos >= len) return 0;
+        ch = datos[pos];
     }
     uint64_t mant = 0;
     int digitos = 0;
-    while (pos < len && digitos < 15) {
-        unsigned d = (unsigned)(datos[pos] - '0');
-        if (d > 9u) break;
-        mant = mant * 10u + d;
-        digitos++;
+    // Fast path: 1..15 ASCII digits followed by separator or EOF.
+    unsigned d = (unsigned)(ch - '0');
+    if (d <= 9u) {
+        mant = d;
+        digitos = 1;
         pos++;
+        size_t lim = pos + 14u;
+        if (lim > len) lim = len;
+        while (pos < lim) {
+            d = (unsigned)(datos[pos] - '0');
+            if (d > 9u) break;
+            mant = mant * 10u + d;
+            digitos++;
+            pos++;
+        }
+        if (pos >= len || ES_SEP[datos[pos]]) {
+            double v = (double)mant;
+            *out = neg ? -v : v;
+            *pp = pos;
+            return 1;
+        }
     }
     if (pos < len && datos[pos] == '.' && digitos < 15) {
         size_t q = pos + 1;
         uint64_t m = mant;
         int max_f = 18 - digitos;
         if (max_f > 9) max_f = 9;
-        int frac_f = 0;
-        while (q < len && frac_f < max_f) {
-            unsigned d = (unsigned)(datos[q] - '0');
+        size_t lim = q + (size_t)max_f;
+        if (lim > len) lim = len;
+        while (q < lim) {
+            d = (unsigned)(datos[q] - '0');
             if (d > 9u) break;
             m = m * 10u + d;
-            frac_f++;
             q++;
         }
+        int frac_f = (int)(q - (pos + 1));
         if ((digitos > 0 || frac_f > 0) &&
             (q >= len || ES_SEP[datos[q]])) {
             double v = (double)m / POT10[frac_f];
@@ -5605,14 +5635,6 @@ static inline int numero_rapido(const uint8_t *datos, size_t len, size_t *pp, do
             *pp = q;
             return 1;
         }
-        return 0;
-    }
-    if (digitos > 0 &&
-        (pos >= len || ES_SEP[datos[pos]])) {
-        double v = (double)mant;
-        *out = neg ? -v : v;
-        *pp = pos;
-        return 1;
     }
     return 0;
 }
