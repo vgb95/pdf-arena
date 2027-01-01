@@ -2276,6 +2276,86 @@ static void prueba_trazo_ida_y_vuelta(void) {
     escena_libre(c_rep);
 }
 
+static void prueba_giro_180_sin_saliente(void) {
+    // Trazo cerrado de 2 puntos (giro de 180° en ambos extremos, ISO 32000-1
+    // §8.4.3.4): ni miter ni bisel deben añadir saliente cuadrado +h; redonda
+    // conserva el semicírculo.
+    static const struct {
+        TipoUnion uni;
+        int espera_ext;
+        const char *nombre;
+    } casos[3] = {
+        {UNION_MITER, 0, "giro 180 miter"},
+        {UNION_BISEL, 0, "giro 180 bisel"},
+        {UNION_REDONDA, 1, "giro 180 redonda"},
+    };
+    for (int i = 0; i < 3; i++) {
+        Escena e = escena_u8(60, 40);
+        pintor_grosor(e.p, 10.0);
+        pintor_union(e.p, casos[i].uni);
+        pintor_extremo(e.p, EXTREMO_RECTO);
+        ruta_mover(e.r, 20.0, 20.0);
+        ruta_linea(e.r, 40.0, 20.0);
+        ruta_cerrar(e.r);
+        pintor_trazar(e.p, e.r);
+        espera_alfa(e.l, 30, 20, 255, 0, casos[i].nombre);
+        if (casos[i].espera_ext) {
+            comprueba(pixel(e.l, 42, 20)[3] > 200, "giro 180 redonda: pinta cap derecho");
+            comprueba(pixel(e.l, 18, 20)[3] > 200, "giro 180 redonda: pinta cap izquierdo");
+        } else {
+            espera_alfa(e.l, 42, 20, 0, 0, casos[i].nombre);
+            espera_alfa(e.l, 18, 20, 0, 0, casos[i].nombre);
+        }
+        escena_libre(e);
+    }
+}
+
+static void prueba_a_rgb_paralelo(void) {
+    // 512x512 >= 262144: ejercita tanto la ruta SIMD como las bandas paralelas
+    // de lienzo_a_rgb().
+    const int w = 512, h = 512;
+    Lienzo *l = lienzo_nuevo(w, h);
+    uint8_t *datos = lienzo_datos(l);
+    int paso = lienzo_paso(l);
+    uint8_t *rgb = malloc((size_t)w * (size_t)h * 3u);
+    comprueba(datos != NULL && rgb != NULL, "a_rgb_paralelo: reserva memoria");
+    if (datos && rgb) {
+        for (int y = 0; y < h; y++) {
+            uint8_t *fila = datos + (size_t)y * (size_t)paso;
+            for (int x = 0; x < w; x++) {
+                int k = (x + y) & 3;
+                uint8_t a = (k == 0) ? 0 : (k == 1) ? 128 : (k == 2) ? 255 : (uint8_t)((x * 7 + y) & 255);
+                fila[4 * x + 0] = (uint8_t)((x * 3) & 255);
+                fila[4 * x + 1] = (uint8_t)((y * 5) & 255);
+                fila[4 * x + 2] = (uint8_t)((x + y) & 255);
+                fila[4 * x + 3] = a;
+            }
+        }
+        lienzo_a_rgb(l, rgb);
+        int difs = 0;
+        for (int y = 0; y < h && difs == 0; y++) {
+            const uint8_t *fila = datos + (size_t)y * (size_t)paso;
+            for (int x = 0; x < w; x++) {
+                int a = fila[4 * x + 3];
+                int er = fila[4 * x + 0] + 255 - a;
+                int eg = fila[4 * x + 1] + 255 - a;
+                int eb = fila[4 * x + 2] + 255 - a;
+                if (er > 255) er = 255;
+                if (eg > 255) eg = 255;
+                if (eb > 255) eb = 255;
+                const uint8_t *o = rgb + ((size_t)y * (size_t)w + (size_t)x) * 3u;
+                if (o[0] != er || o[1] != eg || o[2] != eb) {
+                    difs++;
+                    break;
+                }
+            }
+        }
+        comprueba(difs == 0, "a_rgb_paralelo: coincide byte a byte con escalar");
+    }
+    free(rgb);
+    lienzo_libre(l);
+}
+
 int main(void) {
     prueba_diag();
     prueba_nulos();
@@ -2332,6 +2412,8 @@ int main(void) {
     prueba_guion_impar_repetido();
     prueba_devanado_trazos();
     prueba_trazo_ida_y_vuelta();
+    prueba_giro_180_sin_saliente();
+    prueba_a_rgb_paralelo();
     if (fallos == 0) {
         printf("raster: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;

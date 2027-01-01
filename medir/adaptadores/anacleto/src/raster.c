@@ -56,6 +56,13 @@
 #define RASTER_NEON64 0
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <emmintrin.h>
+#define RASTER_SSE2 1
+#else
+#define RASTER_SSE2 0
+#endif
+
 #define UNO 65536
 #define UNO2 ((int64_t)UNO * (int64_t)UNO)
 #define PI 3.14159265358979323846
@@ -211,6 +218,37 @@ static void fila_a_rgb_u8(const uint8_t *f, uint8_t *destino, int ancho) {
         vst3q_u8(destino, rgb);
         destino += 48;
     }
+#elif RASTER_SSE2
+    const __m128i c255_32 = _mm_set1_epi32(255);
+    for (; x + 4 <= ancho; x += 4) {
+        __m128i px = _mm_loadu_si128((const __m128i *)(f + 4 * x));
+        __m128i a_dw = _mm_srli_epi32(px, 24);
+        __m128i a_eq = _mm_cmpeq_epi32(a_dw, c255_32);
+        __m128i out;
+        if (_mm_movemask_epi8(a_eq) == 0xFFFF) {
+            out = px;
+        } else {
+            __m128i inv_dw = _mm_sub_epi32(c255_32, a_dw);
+            __m128i inv16 = _mm_or_si128(inv_dw, _mm_slli_epi32(inv_dw, 8));
+            __m128i inv = _mm_or_si128(inv16, _mm_slli_epi32(inv16, 16));
+            out = _mm_adds_epu8(px, inv);
+        }
+        uint32_t tmp[4];
+        _mm_storeu_si128((__m128i *)tmp, out);
+        destino[0] = (uint8_t)tmp[0];
+        destino[1] = (uint8_t)(tmp[0] >> 8);
+        destino[2] = (uint8_t)(tmp[0] >> 16);
+        destino[3] = (uint8_t)tmp[1];
+        destino[4] = (uint8_t)(tmp[1] >> 8);
+        destino[5] = (uint8_t)(tmp[1] >> 16);
+        destino[6] = (uint8_t)tmp[2];
+        destino[7] = (uint8_t)(tmp[2] >> 8);
+        destino[8] = (uint8_t)(tmp[2] >> 16);
+        destino[9] = (uint8_t)tmp[3];
+        destino[10] = (uint8_t)(tmp[3] >> 8);
+        destino[11] = (uint8_t)(tmp[3] >> 16);
+        destino += 12;
+    }
 #endif
     for (; x < ancho; x++) {
         int a = f[4 * x + 3];
@@ -273,18 +311,62 @@ static void fila_a_rgb_f32(const float *f, uint8_t *destino, int ancho) {
     }
 }
 
-void lienzo_a_rgb(const Lienzo *l, uint8_t *destino) {
-    if (!l || !destino) return;
-    for (int y = 0; y < l->alto; y++) {
+static int nucleos_sistema(void);
+
+typedef struct {
+    const Lienzo *l;
+    uint8_t *destino;
+    int y0, y1;
+} TareaLienzoRgb;
+
+static void lienzo_a_rgb_rango(const Lienzo *l, uint8_t *destino, int y0, int y1) {
+    size_t fila_rgb = (size_t)l->ancho * 3u;
+    uint8_t *dst = destino + (size_t)y0 * fila_rgb;
+    for (int y = y0; y < y1; y++) {
         if (l->formato == LIENZO_U8) {
             const uint8_t *f = (const uint8_t *)l->datos + (size_t)y * (size_t)l->paso;
-            fila_a_rgb_u8(f, destino, l->ancho);
+            fila_a_rgb_u8(f, dst, l->ancho);
         } else {
             const float *f = (const float *)l->datos + (size_t)y * (size_t)(l->paso / 4);
-            fila_a_rgb_f32(f, destino, l->ancho);
+            fila_a_rgb_f32(f, dst, l->ancho);
         }
-        destino += (size_t)l->ancho * 3;
+        dst += fila_rgb;
     }
+}
+
+static void *lienzo_a_rgb_hilo(void *u) {
+    const TareaLienzoRgb *t = u;
+    lienzo_a_rgb_rango(t->l, t->destino, t->y0, t->y1);
+    return NULL;
+}
+
+void lienzo_a_rgb(const Lienzo *l, uint8_t *destino) {
+    if (!l || !destino) return;
+    if ((int64_t)l->ancho * (int64_t)l->alto >= 262144 && l->alto >= 64) {
+        int n_h = nucleos_sistema();
+        if (n_h > 16) n_h = 16;
+        if (n_h > l->alto / 32) n_h = l->alto / 32;
+        if (n_h > 1) {
+            TareaLienzoRgb tareas[16];
+            pthread_t hilos[16] = {0};
+            int creados[16] = {0};
+            for (int h = 0; h < n_h; h++) {
+                tareas[h].l = l;
+                tareas[h].destino = destino;
+                tareas[h].y0 = (int)(((int64_t)h * l->alto) / n_h);
+                tareas[h].y1 = (int)(((int64_t)(h + 1) * l->alto) / n_h);
+            }
+            for (int h = 1; h < n_h; h++)
+                creados[h] = pthread_create(&hilos[h], NULL, lienzo_a_rgb_hilo, &tareas[h]) == 0;
+            lienzo_a_rgb_rango(l, destino, tareas[0].y0, tareas[0].y1);
+            for (int h = 1; h < n_h; h++) {
+                if (creados[h]) pthread_join(hilos[h], NULL);
+                else lienzo_a_rgb_rango(l, destino, tareas[h].y0, tareas[h].y1);
+            }
+            return;
+        }
+    }
+    lienzo_a_rgb_rango(l, destino, 0, l->alto);
 }
 
 // ------------------------------------------------------------------ ruta
@@ -905,10 +987,10 @@ static void mezclar_u8_neon(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
 }
 #endif
 
-#if !RASTER_NEON
+#if !RASTER_NEON && !RASTER_SSE2
 // Color opaco: con cobertura plena no hay nada que mezclar (255*aa + d*(255-aa)
-// con aa = 255 es el color), así que se escribe tal cual. Con NEON no se usa:
-// mezclar_u8_opaco_neon hace el mismo trabajo.
+// con aa = 255 es el color), así que se escribe tal cual. Con NEON/SSE2 no se
+// usa: mezclar_u8_opaco_{neon,sse2} hacen el mismo trabajo.
 static void mezclar_u8_opaco_escalar(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
     int sr = (int)(s & 255), sg = (int)((s >> 8) & 255), sb = (int)((s >> 16) & 255);
     for (int i = 0; i < n; i++) {
@@ -927,6 +1009,63 @@ static void mezclar_u8_opaco_escalar(uint8_t *d, const uint8_t *a, int n, uint32
         }
         d += 4;
     }
+}
+#endif
+
+#if RASTER_SSE2
+// Cuatro píxeles a la vez en SSE2 con la misma división exacta por 255.
+static void mezclar_u8_sse2(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
+    const __m128i cero = _mm_setzero_si128();
+    const __m128i col = _mm_unpacklo_epi8(_mm_set1_epi32((int)s), cero);
+    const __m128i c255 = _mm_set1_epi16(255);
+    const __m128i c1 = _mm_set1_epi16(1);
+    const __m128i vsa = _mm_set1_epi16((short)(s >> 24));
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32_t c4;
+        memcpy(&c4, a + i, 4);
+        if (c4 == 0u) {
+            d += 16;
+            continue;
+        }
+        __m128i alo = _mm_set_epi16(
+            (short)a[i + 1], (short)a[i + 1], (short)a[i + 1], (short)a[i + 1],
+            (short)a[i],     (short)a[i],     (short)a[i],     (short)a[i]);
+        __m128i ahi = _mm_set_epi16(
+            (short)a[i + 3], (short)a[i + 3], (short)a[i + 3], (short)a[i + 3],
+            (short)a[i + 2], (short)a[i + 2], (short)a[i + 2], (short)a[i + 2]);
+        __m128i slo = _mm_mullo_epi16(alo, vsa);
+        __m128i shi = _mm_mullo_epi16(ahi, vsa);
+        slo = _mm_srli_epi16(_mm_add_epi16(slo, _mm_add_epi16(c1, _mm_srli_epi16(slo, 8))), 8);
+        shi = _mm_srli_epi16(_mm_add_epi16(shi, _mm_add_epi16(c1, _mm_srli_epi16(shi, 8))), 8);
+        __m128i ilo = _mm_sub_epi16(c255, slo);
+        __m128i ihi = _mm_sub_epi16(c255, shi);
+        __m128i dv = _mm_loadu_si128((const __m128i *)d);
+        __m128i dlo = _mm_unpacklo_epi8(dv, cero);
+        __m128i dhi = _mm_unpackhi_epi8(dv, cero);
+        __m128i tlo = _mm_add_epi16(_mm_mullo_epi16(col, alo), _mm_mullo_epi16(dlo, ilo));
+        __m128i thi = _mm_add_epi16(_mm_mullo_epi16(col, ahi), _mm_mullo_epi16(dhi, ihi));
+        tlo = _mm_srli_epi16(_mm_add_epi16(tlo, _mm_add_epi16(c1, _mm_srli_epi16(tlo, 8))), 8);
+        thi = _mm_srli_epi16(_mm_add_epi16(thi, _mm_add_epi16(c1, _mm_srli_epi16(thi, 8))), 8);
+        _mm_storeu_si128((__m128i *)d, _mm_packus_epi16(tlo, thi));
+        d += 16;
+    }
+    if (i < n) mezclar_u8_escalar(d, a + i, n - i, s);
+}
+
+static void mezclar_u8_opaco_sse2(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
+    const __m128i col = _mm_set1_epi32((int)s);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32_t c4;
+        memcpy(&c4, a + i, 4);
+        if (c4 == 0xFFFFFFFFu)
+            _mm_storeu_si128((__m128i *)d, col);
+        else if (c4 != 0u)
+            mezclar_u8_sse2(d, a + i, 4, s);
+        d += 16;
+    }
+    if (i < n) mezclar_u8_escalar(d, a + i, n - i, s);
 }
 #endif
 
@@ -951,6 +1090,8 @@ static void mezclar_u8(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
     if ((s >> 24) == 255) {
 #if RASTER_NEON
         mezclar_u8_opaco_neon(d, a, n, s);
+#elif RASTER_SSE2
+        mezclar_u8_opaco_sse2(d, a, n, s);
 #else
         mezclar_u8_opaco_escalar(d, a, n, s);
 #endif
@@ -958,6 +1099,8 @@ static void mezclar_u8(uint8_t *d, const uint8_t *a, int n, uint32_t s) {
     }
 #if RASTER_NEON
     mezclar_u8_neon(d, a, n, s);
+#elif RASTER_SSE2
+    mezclar_u8_sse2(d, a, n, s);
 #else
     mezclar_u8_escalar(d, a, n, s);
 #endif
@@ -969,6 +1112,16 @@ static void llenar_u8(uint8_t *d, int n, uint32_t s) {
     uint32x4_t col = vdupq_n_u32(s);
     int i = 0;
     for (; i + 4 <= n; i += 4) vst1q_u8(d + 4 * i, vreinterpretq_u8_u32(col));
+    for (; i < n; i++) memcpy(d + 4 * i, &s, 4);
+#elif RASTER_SSE2
+    __m128i col = _mm_set1_epi32((int)s);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm_storeu_si128((__m128i *)(d + 4 * i), col);
+        _mm_storeu_si128((__m128i *)(d + 4 * i + 16), col);
+    }
+    for (; i + 4 <= n; i += 4)
+        _mm_storeu_si128((__m128i *)(d + 4 * i), col);
     for (; i < n; i++) memcpy(d + 4 * i, &s, 4);
 #else
     for (int i = 0; i < n; i++) memcpy(d + 4 * i, &s, 4);
@@ -2663,7 +2816,6 @@ static int agujas_construir(const Ruta *r, Matriz m, Aguja **out, int *out_n) {
 
 #define PUENTES_MIN_CMD 49152
 #define PUENTES_ARISTAS_TOPE ((size_t)1 << 24)
-#define PUENTES_SONDAS_MAX 128u
 
 static inline uint32_t f32_bits_canon(float v) {
     uint32_t b;
@@ -2719,7 +2871,9 @@ static size_t cancelar_aristas_opuestas(AristaDir *edges, size_t ne, int *ok) {
         return ne;
     }
     size_t mask = ht_sz - 1;
-    size_t max_sondas = ht_sz < PUENTES_SONDAS_MAX ? ht_sz : PUENTES_SONDAS_MAX;
+    // Factor de carga <= 0.5: recorrer hasta ht_sz garantiza cancelar toda
+    // pareja opuesta sin perder aristas bajo cadenas de lápidas.
+    size_t max_sondas = ht_sz;
     for (size_t i = 0; i < ne; i++) {
         uint32_t ax, ay, bx, by;
         int8_t dir;
@@ -2862,7 +3016,9 @@ static void cancelar_cubo(TareaCancelarCubos *t, int b) {
         return;
     }
     size_t mask = ht_sz - 1;
-    size_t max_sondas = ht_sz < PUENTES_SONDAS_MAX ? ht_sz : PUENTES_SONDAS_MAX;
+    // Factor de carga <= 0.5: recorrer hasta ht_sz garantiza cancelar toda
+    // pareja opuesta sin perder aristas bajo cadenas de lápidas.
+    size_t max_sondas = ht_sz;
     const uint32_t *part = t->part_idx + t->bucket_off[b];
     for (size_t li = 0; li < nb; li++) {
         size_t i = (size_t)part[li];
@@ -3468,28 +3624,22 @@ static int puentes_scan_franja(const TareaPuentesScan *t, int by0, int by1) {
     int c0 = t->c0, c1 = t->c1;
     if (rows <= 0 || ancho <= 0) return 1;
 
-    // Sobremuestreo vertical SY=4 con subdivisión exacta en B subcolumnas por
-    // píxel: elimina el aliasing vertical de una sola línea por fila (ovillo) y
-    // mantiene la cobertura X continua exacta reduciendo 8x los cubos por subfila.
-    const int SY = 4;
+    // Sobremuestreo vertical SY=8 con cubos a nivel de píxel y cobertura X
+    // continua exacta dentro de cada píxel (iguala lineas=8 en ovillo con
+    // arrays de cubos residentes en caché L1).
+    const int SY = 8;
     if (rows > INT_MAX / (SY * 2)) return 0;
     int sub_rows = rows * SY;
-    int B = ancho <= 1024 ? 8
-          : (ancho <= 2048 ? 4 : (ancho <= 4096 ? 2 : 1));
-    if (ancho > (INT_MAX / 2) / B - 1 || c1 > (INT_MAX / 2) / B - 2) B = 1;
     if (ancho > INT_MAX / 2 - 1 || c1 > INT_MAX / 2 - 2) return 0;
-    int nsub = ancho * B;
-    int sub_c0 = c0 * B;
-    double dB = (double)B;
     double dSY = (double)SY;
-    double inv_B_SY = 1.0 / (dB * dSY);
+    double inv_SY = 1.0 / dSY;
 
     int32_t *cabeza = a_malloc((size_t)sub_rows * sizeof *cabeza);
     int32_t *left_diff = a_calloc((size_t)sub_rows, sizeof *left_diff);
-    int32_t *w_diff = a_calloc((size_t)(nsub + 1), sizeof *w_diff);
-    uint32_t *n_pos = a_calloc((size_t)nsub, sizeof *n_pos);
-    uint32_t *n_neg = a_calloc((size_t)nsub, sizeof *n_neg);
-    int32_t *off = a_malloc((size_t)nsub * sizeof *off);
+    int32_t *w_diff = a_calloc((size_t)(ancho + 1), sizeof *w_diff);
+    uint32_t *n_pos = a_calloc((size_t)ancho, sizeof *n_pos);
+    uint32_t *n_neg = a_calloc((size_t)ancho, sizeof *n_neg);
+    int32_t *off = a_malloc((size_t)ancho * sizeof *off);
     double *cov_row = a_malloc((size_t)ancho * sizeof *cov_row);
     if (!cabeza || !left_diff || !w_diff || !n_pos || !n_neg || !off || !cov_row) {
         free(cabeza); free(left_diff); free(w_diff);
@@ -3499,7 +3649,10 @@ static int puentes_scan_franja(const TareaPuentesScan *t, int by0, int by1) {
     for (int i = 0; i < sub_rows; i++) cabeza[i] = -1;
 
     // 1. Recolectar aristas que cruzan las subfilas [0, sub_rows) de [by0, by1).
-    size_t cap_e = 4096, ne = 0;
+    size_t cap_e = t->ns / 4;
+    if (cap_e < 4096) cap_e = 4096;
+    if (cap_e > 262144) cap_e = 262144;
+    size_t ne = 0;
     PuenteAct *pool_e = a_malloc(cap_e * sizeof *pool_e);
     if (!pool_e) {
         free(cabeza); free(left_diff); free(w_diff);
@@ -3627,49 +3780,57 @@ static int puentes_scan_franja(const TareaPuentesScan *t, int by0, int by1) {
                 if (x < dc0) {
                     w_left += dir;
                 } else if (x < dc1_p1) {
-                    double sx = x * dB;
-                    int sc = (int)floor(sx) - sub_c0;
-                    if ((unsigned)sc < (unsigned)nsub) {
-                        w_diff[sc + 1] += dir;
-                        if (dir > 0) n_pos[sc]++;
-                        else n_neg[sc]++;
-                        double fx = sx - (double)(sc + sub_c0);
+                    int col = (int)floor(x) - c0;
+                    if ((unsigned)col < (unsigned)ancho) {
+                        w_diff[col + 1] += dir;
+                        if (dir > 0) n_pos[col]++;
+                        else n_neg[col]++;
+                        double fx = x - (double)(col + c0);
                         rev[n_rev].fx = (float)fx;
-                        rev[n_rev].col_dir = (int32_t)(((uint32_t)sc << 1) | (uint32_t)(dir > 0));
+                        rev[n_rev].col_dir = (int32_t)(((uint32_t)col << 1) | (uint32_t)(dir > 0));
                         n_rev++;
                     }
                 }
             }
 
-            // Prefijo de devanado y detección exacta de subcolumnas triviales.
+            if (n_rev == 0) {
+                int inside = (t->regla == REGLA_NO_NULA) ? (w_left != 0) : ((w_left & 1) != 0);
+                if (inside) {
+                    for (int col = 0; col < ancho; col++) cov_row[col] += 1.0;
+                    row_hay_tinta = 1;
+                }
+                continue;
+            }
+
+            // Prefijo de devanado y detección exacta de píxeles triviales.
             int32_t w_in = w_left;
             size_t total_sort = 0;
-            for (int sc = 0; sc < nsub; sc++) {
-                w_in += w_diff[sc];
-                w_diff[sc] = 0;
-                uint32_t np = n_pos[sc];
-                uint32_t nn = n_neg[sc];
+            for (int col = 0; col < ancho; col++) {
+                w_in += w_diff[col];
+                w_diff[col] = 0;
+                uint32_t np = n_pos[col];
+                uint32_t nn = n_neg[col];
                 uint32_t cnt = np + nn;
                 if (t->regla == REGLA_NO_NULA) {
                     if (w_in == 0 && cnt == 0) {
-                        off[sc] = -1;
+                        off[col] = -1;
                     } else if ((w_in > 0 && (uint32_t)w_in > nn) ||
                                (w_in < 0 && (uint32_t)(-w_in) > np)) {
-                        off[sc] = -2;
+                        off[col] = -2;
                     } else {
-                        off[sc] = (int32_t)total_sort;
+                        off[col] = (int32_t)total_sort;
                         total_sort += cnt;
                     }
                 } else {
                     if (cnt == 0) {
-                        off[sc] = (w_in & 1) ? -2 : -1;
+                        off[col] = (w_in & 1) ? -2 : -1;
                     } else {
-                        off[sc] = (int32_t)total_sort;
+                        off[col] = (int32_t)total_sort;
                         total_sort += cnt;
                     }
                 }
             }
-            w_diff[nsub] = 0;
+            w_diff[ancho] = 0;
 
             if (total_sort > 0) {
                 if (total_sort > cap_ev) {
@@ -3681,12 +3842,12 @@ static int puentes_scan_franja(const TareaPuentesScan *t, int by0, int by1) {
                     cap_ev = ncap;
                 }
                 for (size_t i = 0; i < n_rev; i++) {
-                    int sc = rev[i].col_dir >> 1;
-                    int32_t p = off[sc];
+                    int col = rev[i].col_dir >> 1;
+                    int32_t p = off[col];
                     if (p >= 0) {
                         ev_pool[p].fx = rev[i].fx;
                         ev_pool[p].dir = (rev[i].col_dir & 1) ? 1 : -1;
-                        off[sc] = p + 1;
+                        off[col] = p + 1;
                     }
                 }
             }
@@ -3694,52 +3855,46 @@ static int puentes_scan_franja(const TareaPuentesScan *t, int by0, int by1) {
             w_in = w_left;
             int32_t cur = 0;
             for (int col = 0; col < ancho; col++) {
-                double col_cov = 0.0;
-                int sc0 = col * B;
-                for (int sb = 0; sb < B; sb++) {
-                    int sc = sc0 + sb;
-                    uint32_t np = n_pos[sc];
-                    uint32_t nn = n_neg[sc];
-                    uint32_t cnt = np + nn;
-                    n_pos[sc] = 0;
-                    n_neg[sc] = 0;
-                    int32_t o = off[sc];
-                    if (o == -1) {
-                        w_in += (int32_t)np - (int32_t)nn;
-                    } else if (o == -2) {
-                        col_cov += 1.0;
-                        w_in += (int32_t)np - (int32_t)nn;
-                    } else {
-                        PuenteEv *ev = ev_pool + cur;
-                        if (cnt > 1) ordenar_puente_ev(ev, cnt);
-                        double cov = 0.0;
-                        int w = w_in;
-                        double prev_x = 0.0;
-                        for (uint32_t j = 0; j < cnt; j++) {
-                            double fx = (double)ev[j].fx;
-                            if (fx < 0.0) fx = 0.0;
-                            if (fx > 1.0) fx = 1.0;
-                            if (fx > prev_x) {
-                                int inside = (t->regla == REGLA_NO_NULA) ? (w != 0) : ((w & 1) != 0);
-                                if (inside) cov += fx - prev_x;
-                                prev_x = fx;
-                            }
-                            w += ev[j].dir;
-                        }
-                        if (prev_x < 1.0) {
-                            int inside = (t->regla == REGLA_NO_NULA) ? (w != 0) : ((w & 1) != 0);
-                            if (inside) cov += 1.0 - prev_x;
-                        }
-                        if (cov < 0.0) cov = 0.0;
-                        if (cov > 1.0) cov = 1.0;
-                        col_cov += cov;
-                        w_in = w;
-                        cur += (int32_t)cnt;
-                    }
-                }
-                if (col_cov > 0.0) {
-                    cov_row[col] += col_cov;
+                uint32_t np = n_pos[col];
+                uint32_t nn = n_neg[col];
+                uint32_t cnt = np + nn;
+                n_pos[col] = 0;
+                n_neg[col] = 0;
+                int32_t o = off[col];
+                if (o == -1) {
+                    w_in += (int32_t)np - (int32_t)nn;
+                } else if (o == -2) {
+                    cov_row[col] += 1.0;
                     row_hay_tinta = 1;
+                    w_in += (int32_t)np - (int32_t)nn;
+                } else {
+                    PuenteEv *ev = ev_pool + cur;
+                    if (cnt > 1) ordenar_puente_ev(ev, cnt);
+                    double cov = 0.0;
+                    int w = w_in;
+                    double prev_x = 0.0;
+                    for (uint32_t j = 0; j < cnt; j++) {
+                        double fx = (double)ev[j].fx;
+                        if (fx < 0.0) fx = 0.0;
+                        if (fx > 1.0) fx = 1.0;
+                        if (fx > prev_x) {
+                            int inside = (t->regla == REGLA_NO_NULA) ? (w != 0) : ((w & 1) != 0);
+                            if (inside) cov += fx - prev_x;
+                            prev_x = fx;
+                        }
+                        w += ev[j].dir;
+                    }
+                    if (prev_x < 1.0) {
+                        int inside = (t->regla == REGLA_NO_NULA) ? (w != 0) : ((w & 1) != 0);
+                        if (inside) cov += 1.0 - prev_x;
+                    }
+                    if (cov > 0.0) {
+                        if (cov > 1.0) cov = 1.0;
+                        cov_row[col] += cov;
+                        row_hay_tinta = 1;
+                    }
+                    w_in = w;
+                    cur += (int32_t)cnt;
                 }
             }
         }
@@ -3750,7 +3905,7 @@ static int puentes_scan_franja(const TareaPuentesScan *t, int by0, int by1) {
         uint8_t racha[256];
         int nr = 0, racha0 = 0;
         for (int col = 0; col < ancho; col++) {
-            int a = (int)(cov_row[col] * inv_B_SY * 255.0 + 0.5);
+            int a = (int)(cov_row[col] * inv_SY * 255.0 + 0.5);
             if (a > 255) a = 255;
             if (a && !op_uno) {
                 a = (int)((float)a * t->opacidad + 0.5f);
@@ -4606,20 +4761,11 @@ static void tz_union(Trazador *t, Punto p, Punto d1) {
     if (t->dedup && dedup_union_vista(t->dedup, p, d0, d1)) return;
     Punto n0 = pto_perp(d0), n1 = pto_perp(d1);
     if (dot < -1.0 + 1e-6) {
-        // giro de 180°: media vuelta alrededor del vértice
+        // Giro de 180°: solo la unión redonda emite semicírculo; en inglete o
+        // bisel el inglete excede siempre el límite y cae a bisel sin saliente
+        // (ISO 32000-1 §8.4.3.4).
         if (t->union_ == UNION_REDONDA) {
             tz_arco(t, p, pto_suma(p, pto_escala(n0, h)), h, -2 * PI);
-        } else {
-            Punto o0 = pto_suma(p, pto_escala(n0, h));
-            Punto o1 = pto_suma(p, pto_escala(n0, -h));
-            Punto e0 = pto_suma(o0, pto_escala(d0, h));
-            Punto e1 = pto_suma(o1, pto_escala(d0, h));
-            ruta_mover(t->contorno, p.x, p.y);
-            ruta_linea(t->contorno, o0.x, o0.y);
-            ruta_linea(t->contorno, e0.x, e0.y);
-            ruta_linea(t->contorno, e1.x, e1.y);
-            ruta_linea(t->contorno, o1.x, o1.y);
-            ruta_cerrar(t->contorno);
         }
         return;
     }

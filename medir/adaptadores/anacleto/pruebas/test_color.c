@@ -1192,6 +1192,24 @@ static void prueba_color_por_defecto(void) {
     pdf_cerrar(d);
 }
 
+static int tinte_nueve_a_cmyk(void *ctx, int n_in, const float *in, int n_out, float *out) {
+    (void)ctx;
+    if (n_in != 9 || n_out != 4) return 0;
+    for (int i = 0; i < 4; i++) out[i] = in[i];
+    return 1;
+}
+
+static void prueba_devicen_nueve(void) {
+    // Verifica que DeviceN con 9 salidas hacia DeviceCMYK conserva todas las
+    // componentes sin truncar.
+    const float entrada[9] = {0.87f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    ColorEspacio *cs = color_devicen(color_cmyk(), 9, tinte_nueve_a_cmyk, NULL);
+    comprueba(cs != NULL, "DeviceN 9 salidas se crea");
+    comprueba(color_componentes(cs) == 9, "DeviceN 9 salidas conserva n=9");
+    espera_rgb("DeviceN 9 -> CMYK SWOP v2", cs, entrada, 9, 33, 185, 241, 1);
+    color_espacio_libre(cs);
+}
+
 int main(void) {
     prueba_gray();
     prueba_rgb();
@@ -1221,6 +1239,7 @@ int main(void) {
     prueba_funciones_cien();
     prueba_funcion_por_canal();
     prueba_color_por_defecto();
+    prueba_devicen_nueve();
     if (fallos == 0) {
         printf("color: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;

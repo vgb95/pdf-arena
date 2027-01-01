@@ -1364,6 +1364,8 @@ static ColorEspacio *espacio_pdf(PdfDoc *d, const PdfObj *obj, int profundidad,
         }
         return NULL;  // Pattern y nombres desconocidos no son un color
     }
+    if (obj_array_p(obj) && obj_largo(obj) == 1)
+        return espacio_pdf(d, obj_indice(d, obj, 0), profundidad + 1, def, en_def);
     if (!obj_array_p(obj) || obj_largo(obj) < 2) return NULL;
     familia = obj_indice(d, obj, 0);
     if (!obj_nombre_p(familia)) return NULL;
