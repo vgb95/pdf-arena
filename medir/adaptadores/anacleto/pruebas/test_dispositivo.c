@@ -1872,6 +1872,138 @@ static void prueba_wave5_wt2(void) {
     }
 }
 
+static void prueba_v090_wt1(void) {
+    // 1. Subcaminos disjuntos en un único `f` (rect + círculo + triángulo) + borde `s`.
+    {
+        const char *pat_s =
+            "1 1 1 rg -12 -70 100 100 re f "
+            "1 0 0 1 -12 -70 cm "
+            "0.2 0.9 0.1 rg "
+            "19 56 m 85 56 l 85 44 l 19 44 l h "
+            "52 56 22 10 re "
+            "45 74 m 45 78.9706 40.9706 83 36 83 c "
+            "31.0294 83 27 78.9706 27 74 c "
+            "27 69.0294 31.0294 65 36 65 c "
+            "40.9706 65 45 69.0294 45 74 c h "
+            "59 67 m 77 67 l 72 85 l h f "
+            "0 0 0 RG 3 w 1.5 1.5 m 1.5 98.5 l 98.5 98.5 l 98.5 1.5 l s";
+        const char *cont = "q /Pattern cs /P1 scn 0 0 100 100 re f Q";
+        Buf b = {0};
+        size_t off[6] = {0};
+        b_texto(&b, "%PDF-1.4\n");
+        off[1] = b.n; b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        off[2] = b.n; b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        off[3] = b.n; b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                                  "/Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+        off[4] = b.n; b_printf(&b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                               strlen(cont), cont);
+        off[5] = b.n; b_printf(&b, "5 0 obj\n<< /Type /Pattern /PatternType 1 /PaintType 1 "
+                                   "/TilingType 2 /BBox [-12 -70 88 30] /XStep 100 /YStep 100 "
+                                   "/Matrix [1 0 0 1 12 70] /Resources << >> /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                               strlen(pat_s), pat_s);
+        cerrar_pdf_buf(&b, off, 5);
+        Lienzo *lz = ejecutar_pdf_mem(&b, 100, 100);
+        free(b.p);
+        COMPROBAR(lz != NULL, "v090_wt1 babel: lienzo");
+        if (lz) {
+            int paso = lienzo_paso(lz);
+            const uint8_t *dat = lienzo_datos_const(lz);
+            // Centro del círculo en PDF (36, 74) -> y = 100 - 74 - 1 = 25, x = 36.
+            const uint8_t *pc = dat + (size_t)25 * (size_t)paso + (size_t)36 * 4u;
+            COMPROBAR(pc[1] > 180 && pc[0] < 100 && pc[2] < 100,
+                      "v090_wt1 babel: circulo verde (%u,%u,%u,%u)", pc[0], pc[1], pc[2], pc[3]);
+            // Borde inferior en PDF y=1.5 -> fila ~98, x=50.
+            const uint8_t *pb = dat + (size_t)98 * (size_t)paso + (size_t)50 * 4u;
+            COMPROBAR(pb[0] < 60 && pb[1] < 60 && pb[2] < 60 && pb[3] > 200,
+                      "v090_wt1 babel: borde s (%u,%u,%u,%u)", pb[0], pb[1], pb[2], pb[3]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 2. Micro-guiones con recorte poligonal arbitrario (d->hay_recorte_forma != 0).
+    {
+        const char *cont =
+            "q 1 1 1 rg 0 0 60 60 re f "
+            "10 10 m 50 10 l 30 50 l h W n "
+            "0 0 1 RG 10 w [0.05 0.05] 0 d "
+            "0 20 m 60 20 l S Q";
+        Buf b = {0};
+        size_t off[5] = {0};
+        b_texto(&b, "%PDF-1.4\n");
+        off[1] = b.n; b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        off[2] = b.n; b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        off[3] = b.n; b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] "
+                                  "/Contents 4 0 R >>\nendobj\n");
+        off[4] = b.n; b_printf(&b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                               strlen(cont), cont);
+        cerrar_pdf_buf(&b, off, 4);
+        Lienzo *lz = ejecutar_pdf_mem(&b, 60, 60);
+        free(b.p);
+        COMPROBAR(lz != NULL, "v090_wt1 guiones: lienzo");
+        if (lz) {
+            int paso = lienzo_paso(lz);
+            const uint8_t *dat = lienzo_datos_const(lz);
+            // Dentro del triángulo (30, 20) -> fila 39, x=30: mezcla ~50% azul sobre blanco.
+            const uint8_t *pin = dat + (size_t)39 * (size_t)paso + (size_t)30 * 4u;
+            // Fuera del triángulo (5, 20) -> fila 39, x=5: blanco intacto.
+            const uint8_t *pout = dat + (size_t)39 * (size_t)paso + (size_t)5 * 4u;
+            COMPROBAR(pin[2] > 200 && pin[0] > 80 && pin[0] < 180,
+                      "v090_wt1 guiones: dentro (%u,%u,%u,%u)", pin[0], pin[1], pin[2], pin[3]);
+            COMPROBAR(pout[0] > 240 && pout[1] > 240 && pout[2] > 240,
+                      "v090_wt1 guiones: fuera (%u,%u,%u,%u)", pout[0], pout[1], pout[2], pout[3]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 3. Reutilización de caché de imagen con escalas fraccionarias cercanas.
+    {
+        const int iw = 260, ih = 260;
+        const size_t nbytes = (size_t)iw * (size_t)ih * 3u;
+        uint8_t *px = malloc(nbytes);
+        COMPROBAR(px != NULL, "v090_wt1 img_cache: malloc");
+        if (px) {
+            for (size_t i = 0; i < (size_t)iw * (size_t)ih; i++) {
+                px[i * 3u + 0u] = 40;
+                px[i * 3u + 1u] = 160;
+                px[i * 3u + 2u] = 220;
+            }
+            const char *cont =
+                "q 20 0 0 20 5 5 cm /Im1 Do Q "
+                "q 19.6 0 0 19.6 35 35 cm /Im1 Do Q";
+            Buf b = {0};
+            size_t off[6] = {0};
+            b_texto(&b, "%PDF-1.4\n");
+            off[1] = b.n; b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+            off[2] = b.n; b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+            off[3] = b.n; b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] "
+                                      "/Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+            off[4] = b.n; b_printf(&b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                                   strlen(cont), cont);
+            off[5] = b.n; b_printf(&b, "5 0 obj\n<< /Type /XObject /Subtype /Image "
+                                       "/Width %d /Height %d /ColorSpace /DeviceRGB "
+                                       "/BitsPerComponent 8 /Length %zu >>\nstream\n",
+                                   iw, ih, nbytes);
+            b_datos(&b, px, nbytes);
+            b_texto(&b, "\nendstream\nendobj\n");
+            cerrar_pdf_buf(&b, off, 5);
+            free(px);
+            Lienzo *lz = ejecutar_pdf_mem(&b, 60, 60);
+            free(b.p);
+            COMPROBAR(lz != NULL, "v090_wt1 img_cache: lienzo");
+            if (lz) {
+                int paso = lienzo_paso(lz);
+                const uint8_t *dat = lienzo_datos_const(lz);
+                const uint8_t *p1 = dat + (size_t)45 * (size_t)paso + (size_t)15 * 4u;
+                const uint8_t *p2 = dat + (size_t)15 * (size_t)paso + (size_t)45 * 4u;
+                COMPROBAR(p1[2] > 200 && p2[2] > 200 && p1[1] == p2[1],
+                          "v090_wt1 img_cache: copias (%u,%u,%u) vs (%u,%u,%u)",
+                          p1[0], p1[1], p1[2], p2[0], p2[1], p2[2]);
+                lienzo_libre(lz);
+            }
+        }
+    }
+}
+
 int main(void) {
     prueba_conversion();
     prueba_mascara_de_grupo();
@@ -1886,6 +2018,7 @@ int main(void) {
     prueba_pool_no_aislado_limpio_v070();
     prueba_regresiones_v080();
     prueba_wave5_wt2();
+    prueba_v090_wt1();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

@@ -86,7 +86,7 @@
 
 // Caché por fuente de bitmaps alfa 8 bits para glifos rellenos (4×4 fases subpíxel).
 #define GLIFO_CACHE_SLOTS 4096
-#define GLIFO_CACHE_MAX_LADO 128
+#define GLIFO_CACHE_MAX_LADO 256
 #define GLIFO_CACHE_BYTES_MAX (32u * 1024u * 1024u)
 
 // Guardia de ciclos para Forms y Patrones recursivos (pila dinámica).
@@ -230,10 +230,11 @@ typedef struct {
 typedef struct {
     uint32_t id;
     int32_t ma, mb, mc, md;
-    uint8_t tipo_id;  // 0: unicode, 1: gid, 2: cid
-    uint8_t subpx_x;  // 0..3
-    uint8_t subpx_y;  // 0..3
-    uint8_t pad;
+    uint8_t tipo_id;    // 0: unicode, 1: gid, 2: cid, 3: fast; |4: trazo
+    uint8_t subpx_x;    // 0..3
+    uint8_t subpx_y;    // 0..3
+    uint8_t trazo_est;  // 0 para relleno; extremo | (union << 2) para trazo
+    uint32_t trazo_gw;  // 0 para relleno; grosor_px * 64 cuantizado para trazo
 } GlifoBitKey;
 
 typedef struct {
@@ -552,7 +553,11 @@ struct DispositivoAnacleto {
     int poly_ws_cap;
     size_t circ_acc_cap;
     int circ_orig_y0, circ_orig_y1;
+    int circ_x0, circ_x1;
     int circ_y0, circ_y1;
+    int circ_prev_valido;
+    size_t circ_prev_n_clips;
+    Lienzo *circ_prev_destino;
     uint32_t circ_color;
     size_t circ_n_clips;
     Lienzo *circ_destino;
@@ -915,11 +920,30 @@ static void lienzo_devolver(DispositivoAnacleto *d, Lienzo *l, Rect sucio, Pinto
 }
 
 // Anota en la zona sucia del destino actual lo que se acaba de pintar.
-static void marcar_sucio(DispositivoAnacleto *d, Rect area) {
+static inline void marcar_sucio(DispositivoAnacleto *d, Rect area) {
     if (!d->destino) return;
-    Rect r = rect_interseca(area, rect_trasladar(rect_lienzo(d->destino), d->origen.x, d->origen.y));
-    if (rect_vacio_p(r)) return;
-    d->sucio = rect_union(d->sucio, rect_trasladar(r, -d->origen.x, -d->origen.y));
+    double ox = d->origen.x, oy = d->origen.y;
+    double lx0 = area.x0 - ox, ly0 = area.y0 - oy;
+    double lx1 = area.x1 - ox, ly1 = area.y1 - oy;
+    if (!(lx1 > lx0) || !(ly1 > ly0)) return;
+    if (lx0 >= d->sucio.x0 && ly0 >= d->sucio.y0 &&
+        lx1 <= d->sucio.x1 && ly1 <= d->sucio.y1)
+        return;
+    double lw = (double)lienzo_ancho(d->destino);
+    double lh = (double)lienzo_alto(d->destino);
+    if (lx0 < 0.0) lx0 = 0.0;
+    if (ly0 < 0.0) ly0 = 0.0;
+    if (lx1 > lw) lx1 = lw;
+    if (ly1 > lh) ly1 = lh;
+    if (!(lx1 > lx0) || !(ly1 > ly0)) return;
+    if (rect_vacio_p(d->sucio)) {
+        d->sucio = (Rect){lx0, ly0, lx1, ly1};
+    } else {
+        if (lx0 < d->sucio.x0) d->sucio.x0 = lx0;
+        if (ly0 < d->sucio.y0) d->sucio.y0 = ly0;
+        if (lx1 > d->sucio.x1) d->sucio.x1 = lx1;
+        if (ly1 > d->sucio.y1) d->sucio.y1 = ly1;
+    }
 }
 
 // ------------------------------------------------------------------ texturas
@@ -1350,10 +1374,12 @@ static void textura_componer(DispositivoAnacleto *d, const Textura *t, Rect area
         trans_mezcla(&destino, &fuente, x, y, modo, alfa, mascara);
         return;
     }
-    // Reescalado bilineal sobre el nivel mipmap adecuado (premultiplicado).
+    // Para modos de fusión no lineales (f(avg(a,b)) != avg(f(a),f(b))), evitar
+    // el pre-promediado por mipmaps o bilineal antes de aplicar el modo.
     const uint8_t *src_datos = t->datos;
     int sw = t->ancho, sh = t->alto;
-    textura_elegir_mip(t, (double)w, (double)h, &src_datos, &sw, &sh);
+    if (modo == TRANS_NORMAL)
+        textura_elegir_mip(t, (double)w, (double)h, &src_datos, &sw, &sh);
     if (w == sw && h == sh) {
         LienzoTrans fuente = {sw, sh, (ptrdiff_t)sw * 4, (uint8_t *)src_datos};
         trans_mezcla(&destino, &fuente, x, y, modo, alfa, mascara);
@@ -1361,38 +1387,54 @@ static void textura_componer(DispositivoAnacleto *d, const Textura *t, Rect area
     }
     uint8_t *tmp = a_malloc((size_t)w * (size_t)h * 4);
     if (!tmp) return;
-    for (int fy = 0; fy < h; fy++) {
-        double sy = ((double)fy + 0.5) * sh / h - 0.5;
-        int y0 = (int)floor(sy);
-        double fyf = sy - y0;
-        int y1 = y0 + 1;
-        if (y0 < 0) {
-            y0 = 0;
-            fyf = 0;
-        }
-        if (y0 >= sh) y0 = sh - 1;
-        if (y1 >= sh) y1 = sh - 1;
-        for (int fx = 0; fx < w; fx++) {
-            double sx = ((double)fx + 0.5) * sw / w - 0.5;
-            int x0 = (int)floor(sx);
-            double fxf = sx - x0;
-            int x1 = x0 + 1;
-            if (x0 < 0) {
-                x0 = 0;
-                fxf = 0;
+    if (modo != TRANS_NORMAL) {
+        for (int fy = 0; fy < h; fy++) {
+            int sy = (int)(((double)fy + 0.5) * sh / h);
+            if (sy < 0) sy = 0;
+            else if (sy >= sh) sy = sh - 1;
+            const uint8_t *srow = src_datos + (size_t)sy * (size_t)sw * 4u;
+            uint8_t *drow = tmp + (size_t)fy * (size_t)w * 4u;
+            for (int fx = 0; fx < w; fx++) {
+                int sx = (int)(((double)fx + 0.5) * sw / w);
+                if (sx < 0) sx = 0;
+                else if (sx >= sw) sx = sw - 1;
+                memcpy(drow + (size_t)fx * 4u, srow + (size_t)sx * 4u, 4u);
             }
-            if (x0 >= sw) x0 = sw - 1;
-            if (x1 >= sw) x1 = sw - 1;
-            const uint8_t *p00 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
-            const uint8_t *p10 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
-            const uint8_t *p01 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
-            const uint8_t *p11 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
-            uint8_t *out = tmp + ((size_t)fy * (size_t)w + (size_t)fx) * 4u;
-            for (int c = 0; c < 4; c++) {
-                double arriba = p00[c] + (p10[c] - p00[c]) * fxf;
-                double abajo = p01[c] + (p11[c] - p01[c]) * fxf;
-                double v = arriba + (abajo - arriba) * fyf;
-                out[c] = (uint8_t)(v + 0.5);
+        }
+    } else {
+        for (int fy = 0; fy < h; fy++) {
+            double sy = ((double)fy + 0.5) * sh / h - 0.5;
+            int y0 = (int)floor(sy);
+            double fyf = sy - y0;
+            int y1 = y0 + 1;
+            if (y0 < 0) {
+                y0 = 0;
+                fyf = 0;
+            }
+            if (y0 >= sh) y0 = sh - 1;
+            if (y1 >= sh) y1 = sh - 1;
+            for (int fx = 0; fx < w; fx++) {
+                double sx = ((double)fx + 0.5) * sw / w - 0.5;
+                int x0 = (int)floor(sx);
+                double fxf = sx - x0;
+                int x1 = x0 + 1;
+                if (x0 < 0) {
+                    x0 = 0;
+                    fxf = 0;
+                }
+                if (x0 >= sw) x0 = sw - 1;
+                if (x1 >= sw) x1 = sw - 1;
+                const uint8_t *p00 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
+                const uint8_t *p10 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
+                const uint8_t *p01 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
+                const uint8_t *p11 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
+                uint8_t *out = tmp + ((size_t)fy * (size_t)w + (size_t)fx) * 4u;
+                for (int c = 0; c < 4; c++) {
+                    double arriba = p00[c] + (p10[c] - p00[c]) * fxf;
+                    double abajo = p01[c] + (p11[c] - p01[c]) * fxf;
+                    double v = arriba + (abajo - arriba) * fyf;
+                    out[c] = (uint8_t)(v + 0.5);
+                }
             }
         }
     }
@@ -1534,7 +1576,21 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
         int usar_fp = tw <= 16384 && th <= 16384 &&
                       fabs(dtx) < 32768.0 && fabs(dty) < 32768.0 &&
                       fabs(tx) < 1e9 && fabs(ty) < 1e9;
-        if (usar_fp) {
+        if (usar_fp && modo != TRANS_NORMAL) {
+            int64_t tx_fp = (int64_t)llround((tx + 0.5) * 65536.0);
+            int64_t ty_fp = (int64_t)llround((ty + 0.5) * 65536.0);
+            int64_t dtx_fp = (int64_t)llround(dtx * 65536.0);
+            int64_t dty_fp = (int64_t)llround(dty * 65536.0);
+            int64_t tw_lim = (int64_t)tw << 16;
+            int64_t th_lim = (int64_t)th << 16;
+            for (int fx = 0; fx < w; fx++, tx_fp += dtx_fp, ty_fp += dty_fp, out += 4) {
+                if (tx_fp < 0 || tx_fp >= tw_lim || ty_fp < 0 || ty_fp >= th_lim)
+                    continue;
+                int x0 = (int)((uint64_t)tx_fp >> 16);
+                int y0 = (int)((uint64_t)ty_fp >> 16);
+                memcpy(out, datos + (size_t)y0 * (size_t)tpaso + (size_t)x0 * 4u, 4u);
+            }
+        } else if (usar_fp) {
             int64_t tx_fp = (int64_t)llround(tx * 65536.0);
             int64_t ty_fp = (int64_t)llround(ty * 65536.0);
             int64_t dtx_fp = (int64_t)llround(dtx * 65536.0);
@@ -3322,13 +3378,21 @@ static void circ_flush(DispositivoAnacleto *d) {
             uint8_t *base = lienzo_datos(l);
             int paso = lienzo_paso(l);
             const ClipMascara *cm = d->circ_clip_mask;
+            int fx0 = d->circ_x0;
+            int fx1 = d->circ_x1;
+            if (fx0 < 0) fx0 = 0;
+            if (fx1 >= w) fx1 = w - 1;
+            if (fx0 > fx1) {
+                fx0 = 0;
+                fx1 = -1;
+            }
             for (int y = d->circ_orig_y0; y <= d->circ_orig_y1; y++) {
                 float *acc_row = d->circ_acc + (size_t)y * (size_t)w * 4u;
                 uint8_t *dst_row = base + (size_t)y * (size_t)paso;
                 const uint8_t *m_row = (cm && cm->alfa && y >= cm->y0 && y < cm->y0 + cm->h)
                                            ? cm->alfa + (size_t)(y - cm->y0) * (size_t)cm->w
                                            : NULL;
-                for (int x = 0; x < w; x++) {
+                for (int x = fx0; x <= fx1; x++) {
                     float *acc = acc_row + (size_t)x * 4u;
                     float a = acc[3];
                     if (a > 0.0f) {
@@ -3367,12 +3431,21 @@ static void circ_flush(DispositivoAnacleto *d) {
                         }
                     }
                 }
-                memset(acc_row, 0, (size_t)w * 4u * sizeof(float));
+                if (fx0 <= fx1)
+                    memset(acc_row + (size_t)fx0 * 4u, 0,
+                           (size_t)(fx1 - fx0 + 1) * 4u * sizeof(float));
             }
         } else {
-            for (int y = d->circ_orig_y0; y <= d->circ_orig_y1; y++) {
-                float *acc_row = d->circ_acc + (size_t)y * (size_t)w * 4u;
-                memset(acc_row, 0, (size_t)w * 4u * sizeof(float));
+            int fx0 = d->circ_x0;
+            int fx1 = d->circ_x1;
+            if (fx0 < 0) fx0 = 0;
+            if (fx1 >= w) fx1 = w - 1;
+            if (fx0 <= fx1) {
+                for (int y = d->circ_orig_y0; y <= d->circ_orig_y1; y++) {
+                    float *acc_row = d->circ_acc + (size_t)y * (size_t)w * 4u;
+                    memset(acc_row + (size_t)fx0 * 4u, 0,
+                           (size_t)(fx1 - fx0 + 1) * 4u * sizeof(float));
+                }
             }
         }
     }
@@ -3384,8 +3457,13 @@ static void circ_flush(DispositivoAnacleto *d) {
     d->circ_n_clips = 0;
     d->circ_orig_y0 = 0;
     d->circ_orig_y1 = -1;
+    d->circ_x0 = 0;
+    d->circ_x1 = -1;
     d->circ_y0 = 0;
     d->circ_y1 = -1;
+    d->circ_prev_valido = 0;
+    d->circ_prev_n_clips = 0;
+    d->circ_prev_destino = NULL;
 }
 
 // ------------------------------------------------------------------ relleno subpíxel
@@ -4004,7 +4082,11 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                     d->ult_poly_valido = 0;
                     return;
                 }
-                if (!d->circ_activo && poly_asegurar_buffers(d, lw, lh, 1)) {
+                if (!d->circ_activo &&
+                    d->circ_prev_valido &&
+                    d->circ_prev_destino == d->destino &&
+                    clip->n == d->circ_prev_n_clips + 1 &&
+                    poly_asegurar_buffers(d, lw, lh, 1)) {
                     ClipMascara *outer_cm = NULL;
                     if (!clip_anteriores_rect_alineado(clip, e->ctm)) {
                         Clip outer = {clip->recortes, clip->n - 1, clip->caja};
@@ -4064,6 +4146,8 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                         d->circ_h = lh;
                         d->circ_orig_y0 = ny0;
                         d->circ_orig_y1 = ny1;
+                        d->circ_x0 = (int)floor(fmax(0.0, area.x0));
+                        d->circ_x1 = (int)ceil(fmin((double)lw - 1.0, area.x1));
                         d->circ_y0 = ny0;
                         d->circ_y1 = ny1;
                         d->circ_color = rgba;
@@ -4071,10 +4155,16 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                         d->circ_destino = d->destino;
                         d->circ_clip_mask = outer_cm;
                         d->ult_poly_valido = 0;
+                        d->circ_prev_valido = 0;
                         marcar_sucio(d, area);
                         return;
                     }
                     clip_mascara_unref(outer_cm);
+                }
+                if (!d->circ_activo) {
+                    d->circ_prev_valido = 1;
+                    d->circ_prev_n_clips = clip->n;
+                    d->circ_prev_destino = d->destino;
                 }
                 goto circ_caer_normal;
             }
@@ -4298,7 +4388,10 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                 d->ult_circ_valido = 0;
                 return;
             }
-            if (!d->circ_activo) {
+            if (!d->circ_activo &&
+                d->circ_prev_valido &&
+                d->circ_prev_destino == d->destino &&
+                clip->n == d->circ_prev_n_clips + 1) {
                 ClipMascara *outer_cm = NULL;
                 if (!clip_anteriores_rect_alineado(clip, e->ctm)) {
                     Clip outer = {clip->recortes, clip->n - 1, clip->caja};
@@ -4374,6 +4467,8 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                     d->circ_h = lh;
                     d->circ_orig_y0 = ny0;
                     d->circ_orig_y1 = ny1;
+                    d->circ_x0 = (int)floor(fmax(0.0, area.x0));
+                    d->circ_x1 = (int)ceil(fmin((double)lw - 1.0, area.x1));
                     d->circ_y0 = ny0;
                     d->circ_y1 = ny1;
                     d->circ_color = rgba;
@@ -4381,14 +4476,21 @@ static void rellenar(void *base, const RutaContenido *r, int regla, Color color,
                     d->circ_destino = d->destino;
                     d->circ_clip_mask = outer_cm;
                     d->ult_circ_valido = 0;
+                    d->circ_prev_valido = 0;
                     marcar_sucio(d, area);
                     return;
                 }
                 clip_mascara_unref(outer_cm);
+            } else if (!d->circ_activo) {
+                d->circ_prev_valido = 1;
+                d->circ_prev_n_clips = clip->n;
+                d->circ_prev_destino = d->destino;
             }
         }
     }
 circ_caer_normal:
+    if (!d->circ_activo && (!clip || clip->n == 0 || !d->circ_prev_valido))
+        d->circ_prev_valido = 0;
     // circ_flush vacía también el acumulador de guiones y puntos.
     // si ninguno de los dos está activo.
     if (d->circ_activo || d->guion_activo || d->punto_activo ||
@@ -4956,7 +5058,7 @@ static int trazar_guion_micro(DispositivoAnacleto *d, Estado *e, const RutaConte
                               int n_guion, Rect area, const Clip *clip, int clip_rect) {
     if (n_guion <= 0 || !r || r->n != 2 ||
         r->seg[0].tipo != SEG_MOVER || r->seg[1].tipo != SEG_LINEA ||
-        extremo != EXTREMO_RECTO || d->hay_recorte_forma ||
+        extremo != EXTREMO_RECTO ||
         !d->destino || lienzo_formato(d->destino) != LIENZO_U8)
         return 0;
 
@@ -6192,14 +6294,17 @@ static uint32_t glifo_bit_slot(const GlifoBitKey *k) {
     h = clave_mezcla(h, (uint64_t)(uint32_t)k->mb);
     h = clave_mezcla(h, (uint64_t)(uint32_t)k->mc);
     h = clave_mezcla(h, (uint64_t)(uint32_t)k->md);
-    h = clave_mezcla(h, ((uint64_t)k->tipo_id << 8) | ((uint64_t)k->subpx_x << 4) | k->subpx_y);
+    h = clave_mezcla(h, ((uint64_t)k->tipo_id << 16) | ((uint64_t)k->trazo_est << 8) |
+                            ((uint64_t)k->subpx_x << 4) | k->subpx_y);
+    if (k->trazo_gw) h = clave_mezcla(h, (uint64_t)k->trazo_gw);
     return (uint32_t)(h & (GLIFO_CACHE_SLOTS - 1u));
 }
 
 static int glifo_bit_igual(const GlifoBitKey *a, const GlifoBitKey *b) {
     return a->id == b->id && a->ma == b->ma && a->mb == b->mb &&
            a->mc == b->mc && a->md == b->md && a->tipo_id == b->tipo_id &&
-           a->subpx_x == b->subpx_x && a->subpx_y == b->subpx_y;
+           a->subpx_x == b->subpx_x && a->subpx_y == b->subpx_y &&
+           a->trazo_est == b->trazo_est && a->trazo_gw == b->trazo_gw;
 }
 
 static int glifo_key_armar(uint32_t id, uint8_t tipo_id, Matriz gm, Punto origen,
@@ -6218,8 +6323,9 @@ static int glifo_key_armar(uint32_t id, uint8_t tipo_id, Matriz gm, Punto origen
     int sx, sy;
     double fx, fy;
     if (gpx >= 20.0) {
-        sx = (gx - ixd) >= 0.5 ? 1 : 0;
-        fx = sx ? 0.75 : 0.25;
+        ixd = floor(gx + 0.5);
+        sx = 0;
+        fx = 0.0;
         iyd = floor(gy + 0.5);
         sy = 0;
         fy = 0.0;
@@ -6240,7 +6346,8 @@ static int glifo_key_armar(uint32_t id, uint8_t tipo_id, Matriz gm, Punto origen
     out->tipo_id = tipo_id;
     out->subpx_x = (uint8_t)sx;
     out->subpx_y = (uint8_t)sy;
-    out->pad = 0;
+    out->trazo_est = 0;
+    out->trazo_gw = 0;
     *out_ix = (int)ixd;
     *out_iy = (int)iyd;
     *out_fx = fx;
@@ -6366,7 +6473,7 @@ static int glifo_bit_guardar_y_blit(DispositivoAnacleto *d, FuenteGuardada *fg,
     size_t nbytes = (size_t)bw * (size_t)bh;
     uint32_t slot = glifo_bit_slot(key);
     GlifoBit *ent = &fg->glifos_cache[slot];
-    if (nbytes > 8192u && !(ent->ocupado == 2 && glifo_bit_igual(&ent->key, key))) {
+    if (nbytes > 65536u && !(ent->ocupado == 2 && glifo_bit_igual(&ent->key, key))) {
         if (ent->ocupado != 1) {
             ent->key = *key;
             ent->ocupado = 2;
@@ -6418,6 +6525,114 @@ static int glifo_bit_guardar_y_blit(DispositivoAnacleto *d, FuenteGuardada *fg,
         free(ent->alfa);
     }
     ent->key = *key;
+    ent->ocupado = 1;
+    ent->ox = (int16_t)bx0;
+    ent->oy = (int16_t)by0;
+    ent->w = (uint16_t)bw;
+    ent->h = (uint16_t)bh;
+    ent->avance = avance;
+    ent->alfa = alfa;
+    d->glifo_cache_bytes += nbytes;
+    glifo_bit_blit(d, ent, ix, iy, recorte_op, c, sucio_acc);
+    return 1;
+}
+
+static int glifo_bit_trazo_blit(DispositivoAnacleto *d, FuenteGuardada *fg,
+                                uint32_t kid, uint8_t ktipo, Matriz gm,
+                                const RutaGlifo *g, Rect caja, Matriz gm_draw,
+                                double grosor_px, int extremo_t, int union_t,
+                                double inglete_t, double avance, Rect recorte_op,
+                                Color c, Rect *sucio_acc) {
+    if (!d || !fg || !g || !d->destino || lienzo_formato(d->destino) != LIENZO_U8)
+        return 0;
+    GlifoBitKey key;
+    int ix = 0, iy = 0;
+    double fx_q = 0.0, fy_q = 0.0;
+    if (!glifo_key_armar(kid, (uint8_t)(ktipo | 4u), gm, d->origen,
+                         &key, &ix, &iy, &fx_q, &fy_q))
+        return 0;
+    int ext_c = (extremo_t >= 0 && extremo_t <= 2) ? extremo_t : 0;
+    int uni_c = (union_t >= 0 && union_t <= 2) ? union_t : 0;
+    key.trazo_est = (uint8_t)((ext_c & 3) | ((uni_c & 3) << 2));
+    key.trazo_gw = (uint32_t)llround(grosor_px * 64.0);
+    if (key.trazo_gw == 0u) key.trazo_gw = 1u;
+
+    if (fg->glifos_cache) {
+        const GlifoBit *ent = &fg->glifos_cache[glifo_bit_slot(&key)];
+        if (ent->ocupado == 1 && glifo_bit_igual(&ent->key, &key)) {
+            if (ent->alfa)
+                glifo_bit_blit(d, ent, ix, iy, recorte_op, c, sucio_acc);
+            return 1;
+        }
+    }
+
+    Rect caja_q = caja_transformada(caja, (Matriz){gm_draw.a, gm_draw.b, gm_draw.c, gm_draw.d,
+                                                   fx_q, fy_q});
+    if (rect_vacio_p(caja_q) || !rect_finito(caja_q)) return 0;
+    double pad = grosor_px * (uni_c == 0 ? 1.5 : 0.6) + 1.5;
+    int bx0 = (int)floor(caja_q.x0 - pad) - 1;
+    int by0 = (int)floor(caja_q.y0 - pad) - 1;
+    int bx1 = (int)ceil(caja_q.x1 + pad) + 1;
+    int by1 = (int)ceil(caja_q.y1 + pad) + 1;
+    int bw = bx1 - bx0, bh = by1 - by0;
+    if (bx0 < -32768 || bx0 > 32767 || by0 < -32768 || by0 > 32767) return 0;
+    if (bw <= 0 || bh <= 0 || bw > GLIFO_CACHE_MAX_LADO || bh > GLIFO_CACHE_MAX_LADO)
+        return 0;
+    size_t nbytes = (size_t)bw * (size_t)bh;
+    if (nbytes > 65536u) return 0;
+
+    if (!fg->glifos_cache) {
+        fg->glifos_cache = a_calloc(GLIFO_CACHE_SLOTS, sizeof *fg->glifos_cache);
+        if (!fg->glifos_cache) return 0;
+    }
+    if (!d->glifo_scratch) {
+        d->glifo_scratch = lienzo_nuevo(GLIFO_CACHE_MAX_LADO, GLIFO_CACHE_MAX_LADO);
+        if (!d->glifo_scratch) return 0;
+    }
+    if (!d->glifo_pintor) {
+        d->glifo_pintor = pintor_nuevo(d->glifo_scratch);
+        if (!d->glifo_pintor) return 0;
+    }
+    uint32_t slot = glifo_bit_slot(&key);
+    GlifoBit *ent = &fg->glifos_cache[slot];
+    size_t bytes_viejos = ent->ocupado == 1 && ent->alfa ? (size_t)ent->w * (size_t)ent->h : 0;
+    if (d->glifo_cache_bytes - bytes_viejos + nbytes > GLIFO_CACHE_BYTES_MAX) return 0;
+
+    uint8_t *alfa = a_malloc(nbytes);
+    if (!alfa) return 0;
+    lienzo_limpiar_zona(d->glifo_scratch, (Rect){0, 0, (double)bw, (double)bh});
+    Matriz m_loc = {gm_draw.a, gm_draw.b, gm_draw.c, gm_draw.d,
+                    fx_q - (double)bx0, fy_q - (double)by0};
+    Ruta *rr = ruta_de_glifo(g, m_loc);
+    if (!rr) {
+        free(alfa);
+        return 0;
+    }
+    pintor_matriz(d->glifo_pintor, matriz_identidad());
+    pintor_clip_reiniciar(d->glifo_pintor);
+    pintor_clip_rect(d->glifo_pintor, (Rect){0, 0, (double)bw, (double)bh});
+    pintor_color_trazo(d->glifo_pintor, (Color){1, 1, 1, 1});
+    pintor_grosor(d->glifo_pintor, grosor_px);
+    pintor_extremo(d->glifo_pintor, (TipoExtremo)ext_c);
+    pintor_union(d->glifo_pintor, (TipoUnion)uni_c);
+    pintor_limite_miter(d->glifo_pintor, inglete_t > 0.0 ? inglete_t : 10.0);
+    pintor_sin_guion(d->glifo_pintor);
+    pintor_trazar(d->glifo_pintor, rr);
+    ruta_libre(rr);
+
+    const uint8_t *sd = lienzo_datos_const(d->glifo_scratch);
+    int spaso = lienzo_paso(d->glifo_scratch);
+    for (int y = 0; y < bh; y++) {
+        const uint8_t *srow = sd + (size_t)y * (size_t)spaso;
+        uint8_t *drow = alfa + (size_t)y * (size_t)bw;
+        for (int x = 0; x < bw; x++) drow[x] = srow[x * 4 + 3];
+    }
+
+    if (ent->ocupado == 1 && ent->alfa) {
+        d->glifo_cache_bytes -= bytes_viejos;
+        free(ent->alfa);
+    }
+    ent->key = key;
     ent->ocupado = 1;
     ent->ox = (int16_t)bx0;
     ent->oy = (int16_t)by0;
@@ -6699,8 +6914,17 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     int usar_glifo_cache = (fg != NULL && rellena && !traza && !recorta &&
                             clip_rect && !aislar_el && d->destino &&
                             lienzo_formato(d->destino) == LIENZO_U8);
-    int syn_bold = (fg != NULL && fg->es_fallback && fg->es_negrita);
-    double syn_slant = (fg != NULL && fg->es_fallback && fg->es_cursiva) ? 0.212 : 0.0;
+    int usar_glifo_cache_trazo = (fg != NULL && traza && !recorta &&
+                                  clip_rect && !aislar_el &&
+                                  (!t->guion_trazo || t->n_guion_trazo == 0) &&
+                                  grosor_px > 0.0 && grosor_px < 1024.0 &&
+                                  (union_t != 0 || fabs(inglete_t - 10.0) < 1e-6) &&
+                                  d->destino && lienzo_formato(d->destino) == LIENZO_U8);
+    int est_sust = (fg != NULL && fg->es_fallback) ? fuente_estilo_sustituta(f) : 0;
+    int syn_bold = (fg != NULL && fg->es_fallback && fg->es_negrita && !(est_sust & 1));
+    double syn_slant = (fg != NULL && fg->es_fallback && fg->es_cursiva && !(est_sust & 2))
+                           ? 0.212
+                           : 0.0;
     Rect sucio_texto = rect_vacio();
     double avance = 0, avance_y = 0;
     for (size_t i = 0; i < t->n;) {
@@ -7164,6 +7388,49 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                                         d, fg, &gk, ix_c, iy_c, fx_c, fy_c,
                                         &g, caja, gm_draw, syn_bold, av, recorte,
                                         c_relleno, &sucio_texto);
+                                }
+                            } else if (usar_glifo_cache_trazo && cache_ok_id && !rellena) {
+                                pintado_cache = glifo_bit_trazo_blit(
+                                    d, fg, cache_id, cache_tipo, gm, &g, caja, gm_draw,
+                                    grosor_px, extremo_t, union_t, inglete_t, av, recorte,
+                                    c_trazo, &sucio_texto);
+                            } else if (usar_glifo_cache_trazo && cache_ok_id && rellena) {
+                                GlifoBitKey gk;
+                                int ix_c = 0, iy_c = 0;
+                                double fx_c = 0.0, fy_c = 0.0;
+                                int ok_r = 0;
+                                if (glifo_key_armar(cache_id, cache_tipo, gm, d->origen,
+                                                    &gk, &ix_c, &iy_c, &fx_c, &fy_c)) {
+                                    const GlifoBit *ent = fg->glifos_cache
+                                                              ? &fg->glifos_cache[glifo_bit_slot(&gk)]
+                                                              : NULL;
+                                    if (ent && ent->ocupado == 1 && glifo_bit_igual(&ent->key, &gk)) {
+                                        if (ent->alfa)
+                                            glifo_bit_blit(d, ent, ix_c, iy_c, recorte,
+                                                           c_relleno, &sucio_texto);
+                                        ok_r = 1;
+                                    } else {
+                                        ok_r = glifo_bit_guardar_y_blit(
+                                            d, fg, &gk, ix_c, iy_c, fx_c, fy_c,
+                                            &g, caja, gm_draw, syn_bold, av, recorte,
+                                            c_relleno, &sucio_texto);
+                                    }
+                                }
+                                if (ok_r) {
+                                    pintado_cache = glifo_bit_trazo_blit(
+                                        d, fg, cache_id, cache_tipo, gm, &g, caja, gm_draw,
+                                        grosor_px, extremo_t, union_t, inglete_t, av, recorte,
+                                        c_trazo, &sucio_texto);
+                                    if (!pintado_cache) {
+                                        Estado e_txt = *e;
+                                        e_txt.guion = NULL;
+                                        e_txt.nguion = 0;
+                                        e_txt.fase = 0.0;
+                                        glifo_pintar(d, &g, gm_draw, recorte, c_relleno, c_trazo,
+                                                     0, 1, 0, &e_txt, grosor_px, extremo_t,
+                                                     union_t, inglete_t);
+                                        pintado_cache = 1;
+                                    }
                                 }
                             }
                             if (!pintado_cache) {
@@ -8193,18 +8460,36 @@ static const ImagenReducida *img_cache_buscar(DispositivoAnacleto *d, const PdfO
                                               int ancho, int alto,
                                               const PdfObj *const def_cs[3],
                                               int con_mascara, uint32_t rgba_mask) {
+    const ImagenReducida *mejor = NULL;
+    ImagenCacheSlot *mejor_sl = NULL;
+    int64_t mejor_px = 0;
     for (int i = 0; i < IMAGEN_CACHE_SLOTS; i++) {
         ImagenCacheSlot *sl = &d->img_cache[i];
         if (!sl->valido) continue;
-        if (sl->objeto == obj && sl->ancho == ancho && sl->alto == alto &&
-            sl->default_cs[0] == def_cs[0] && sl->default_cs[1] == def_cs[1] &&
-            sl->default_cs[2] == def_cs[2] && sl->con_mascara == con_mascara &&
-            sl->rgba_mask == rgba_mask) {
+        if (sl->objeto != obj ||
+            sl->default_cs[0] != def_cs[0] || sl->default_cs[1] != def_cs[1] ||
+            sl->default_cs[2] != def_cs[2] || sl->con_mascara != con_mascara ||
+            sl->rgba_mask != rgba_mask)
+            continue;
+        if (sl->ancho == ancho && sl->alto == alto) {
             sl->lru = ++d->img_cache_orden;
             return &sl->red;
         }
+        // Reutilizar una copia ligeramente mayor (<= 2x por lado) evita re-decodificar
+        // imágenes grandes cuando un Form cambia por una fracción de píxel (issue16263).
+        if (sl->ancho >= ancho && sl->alto >= alto &&
+            (int64_t)sl->ancho <= (int64_t)ancho * 2 &&
+            (int64_t)sl->alto <= (int64_t)alto * 2) {
+            int64_t px = (int64_t)sl->ancho * (int64_t)sl->alto;
+            if (!mejor || px < mejor_px) {
+                mejor = &sl->red;
+                mejor_sl = sl;
+                mejor_px = px;
+            }
+        }
     }
-    return NULL;
+    if (mejor_sl) mejor_sl->lru = ++d->img_cache_orden;
+    return mejor;
 }
 
 static void img_cache_guardar(DispositivoAnacleto *d, const PdfObj *obj,
@@ -8763,7 +9048,11 @@ static void imagen(void *base, const ImagenPintada *im, const Clip *clip) {
                 size_t red_bytes = (red.ancho > 0 && red.alto > 0)
                                        ? (size_t)red.ancho * (size_t)red.alto * 4u
                                        : (size_t)-1;
-                if (src_px >= IMAGEN_CACHE_MIN_PIXELS && red_bytes <= IMAGEN_CACHE_MAX_BYTES) {
+                int64_t min_px = (pdf_dict_get(im->objeto, "SMask") ||
+                                  pdf_dict_get(im->objeto, "Mask"))
+                                     ? INT64_C(4096)
+                                     : IMAGEN_CACHE_MIN_PIXELS;
+                if (src_px >= min_px && red_bytes <= IMAGEN_CACHE_MAX_BYTES) {
                     img_cache_guardar(d, im->objeto, req_w, req_h, im->default_cs,
                                       im->con_mascara, rgba_mask, &red);
                 } else {
@@ -10391,6 +10680,25 @@ static int pat_path_rects_solapan(const PatParsePath *path) {
     return 0;
 }
 
+static int pat_path_subcaminos_solapan(const PatParsePath *path) {
+    // Subcaminos poligonales disjuntos (p. ej. babel) son rellenos independientes;
+    // si algún bbox se solapa con otro (p. ej. mosaico_agujero), usar rasterizador.
+    for (int i = 0; i < path->n_polys; i++) {
+        const PatSubPoly *p = &path->polys[i];
+        for (int j = i + 1; j < path->n_polys; j++) {
+            const PatSubPoly *q = &path->polys[j];
+            if (p->x0 < q->x1 && p->x1 > q->x0 && p->y0 < q->y1 && p->y1 > q->y0)
+                return 1;
+        }
+        for (int j = 0; j < path->n_rects; j++) {
+            PatSubRect r = path->rects[j];
+            if (p->x0 < r.x1 && p->x1 > r.x0 && p->y0 < r.y1 && p->y1 > r.y0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static inline int pat_rects_solapan(double ax0, double ay0, double ax1, double ay1,
                                     double bx0, double by0, double bx1, double by1) {
     return ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0;
@@ -11454,9 +11762,10 @@ static int pat_dag_parsear(DispositivoAnacleto *d, const uint8_t *datos, size_t 
             if (!pat_path_cerrar_actual(&path, st->ctm)) goto fallo;
             if (even_odd && path.n_rects > 1 && pat_path_rects_solapan(&path))
                 goto fallo;
-            // Subcaminos múltiples con polígonos pueden crear agujeros tanto en
-            // par-impar como en no-cero (p. ej. mosaico_agujero): usar rasterizador exacto.
-            if (path.n_polys > 0 && (path.n_rects > 0 || path.n_polys > 1))
+            // Subcaminos múltiples con polígonos que se solapan pueden crear agujeros
+            // tanto en par-impar como en no-cero (p. ej. mosaico_agujero): usar rasterizador exacto.
+            if (path.n_polys > 0 && (path.n_rects > 0 || path.n_polys > 1) &&
+                pat_path_subcaminos_solapan(&path))
                 goto fallo;
             if (!pat_dag_emitir_relleno(d, st, &path, even_odd, &cmds, &n_cmds, &cap_cmds))
                 goto fallo;
@@ -11478,7 +11787,8 @@ static int pat_dag_parsear(DispositivoAnacleto *d, const uint8_t *datos, size_t 
             if (!pat_path_cerrar_actual(&path, st->ctm)) goto fallo;
             if (even_odd && path.n_rects > 1 && pat_path_rects_solapan(&path))
                 goto fallo;
-            if (path.n_polys > 0 && (path.n_rects > 0 || path.n_polys > 1))
+            if (path.n_polys > 0 && (path.n_rects > 0 || path.n_polys > 1) &&
+                pat_path_subcaminos_solapan(&path))
                 goto fallo;
             if (!pat_dag_emitir_relleno(d, st, &path, even_odd, &cmds, &n_cmds, &cap_cmds))
                 goto fallo;
@@ -13629,7 +13939,8 @@ static void grupo_fin(void *base) {
                 double dev_h = bh_loc * hypot(g.m_local_dev.c, g.m_local_dev.d);
                 const uint8_t *md = tx->datos;
                 int mw = tx->ancho, mh = tx->alto;
-                textura_elegir_mip(tx, dev_w, dev_h, &md, &mw, &mh);
+                if (g.modo == TRANS_NORMAL)
+                    textura_elegir_mip(tx, dev_w, dev_h, &md, &mw, &mh);
                 textura_componer_afin(d, md, mw, mh, (ptrdiff_t)mw * 4,
                                       tx->bbox_local, g.m_local_dev, g.area,
                                       g.modo, g.alfa,
@@ -13800,8 +14111,15 @@ static void grupo_fin(void *base) {
                                     double bh_loc = g.bbox_local.y1 - g.bbox_local.y0;
                                     double dev_w = bw_loc * hypot(g.m_local_dev.a, g.m_local_dev.b);
                                     double dev_h = bh_loc * hypot(g.m_local_dev.c, g.m_local_dev.d);
-                                    textura_elegir_mip(gt, dev_w, dev_h, &comp_datos, &comp_w, &comp_h);
-                                    comp_paso = (ptrdiff_t)comp_w * 4;
+                                    if (g.modo == TRANS_NORMAL) {
+                                        textura_elegir_mip(gt, dev_w, dev_h, &comp_datos, &comp_w, &comp_h);
+                                        comp_paso = (ptrdiff_t)comp_w * 4;
+                                    } else {
+                                        comp_datos = gt->datos;
+                                        comp_w = gt->ancho;
+                                        comp_h = gt->alto;
+                                        comp_paso = (ptrdiff_t)comp_w * 4;
+                                    }
                                 }
                             }
                         }
