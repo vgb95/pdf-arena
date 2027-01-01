@@ -25,6 +25,13 @@
 #define JPEG_NEON 0
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(JPEG_SIN_SSE2)
+#include <emmintrin.h>
+#define JPEG_SSE2 1
+#else
+#define JPEG_SSE2 0
+#endif
+
 // Interruptor de la ruta NEON, solo para las pruebas.
 #if JPEG_NEON
 static int neon_activo = 1;
@@ -560,6 +567,7 @@ static void idct_bloque_neon(const int16_t *coef, const TablaCuant *q, uint8_t *
 }
 #endif  // JPEG_NEON
 
+#if !JPEG_SSE2
 // Descuantiza, aplica la IDCT y escribe el bloque 8x8 en dst. La
 // descuantización se hace al cargar cada columna: no hay copia intermedia del
 // bloque.
@@ -592,16 +600,145 @@ static void idct_bloque_escalar(const int16_t *coef, const TablaCuant *q, uint8_
         for (i = 0; i < 8; i++) d[i] = limita8((int)out[i] + 128);
     }
 }
+#endif  // !JPEG_SSE2
+
+#if JPEG_SSE2
+// IDCT 1D de 4 carriles en SSE2 puro (sin SSE4.1): usa _mm_madd_epi16 sobre
+// entradas ya acotadas a [-16384, 16383] (columnas) o [-32768, 32767] (filas).
+// Cada producto y suma cabe en int32_t sin desbordamiento (máx |sum| <= 1.42e9).
+static inline void idct_1d_sse2(const __m128i in[8], __m128i out[8], int desplaza) {
+    const __m128i c5793_0 = _mm_set_epi16(0, 5793, 0, 5793, 0, 5793, 0, 5793);
+    const __m128i c2_c6 = _mm_set_epi16(3135, 7568, 3135, 7568, 3135, 7568, 3135, 7568);
+    const __m128i c6_mc2 = _mm_set_epi16(-7568, 3135, -7568, 3135, -7568, 3135, -7568, 3135);
+    const __m128i red = _mm_set1_epi32(1 << (desplaza - 1));
+
+    __m128i h = _mm_madd_epi16(_mm_unpacklo_epi16(in[0], in[0]), c5793_0);
+    __m128i a = _mm_madd_epi16(_mm_unpacklo_epi16(in[4], in[4]), c5793_0);
+    __m128i ha_pos = _mm_add_epi32(h, a);
+    __m128i ha_neg = _mm_sub_epi32(h, a);
+    __m128i p26 = _mm_unpacklo_epi16(in[2], in[6]);
+    __m128i x = _mm_madd_epi16(p26, c2_c6);
+    __m128i y = _mm_madd_epi16(p26, c6_mc2);
+    __m128i e0 = _mm_add_epi32(ha_pos, x);
+    __m128i e3 = _mm_sub_epi32(ha_pos, x);
+    __m128i e1 = _mm_add_epi32(ha_neg, y);
+    __m128i e2 = _mm_sub_epi32(ha_neg, y);
+
+    __m128i p13 = _mm_unpacklo_epi16(in[1], in[3]);
+    __m128i p57 = _mm_unpacklo_epi16(in[5], in[7]);
+    __m128i o0 = _mm_add_epi32(
+        _mm_madd_epi16(p13, _mm_set_epi16(6811, 8035, 6811, 8035, 6811, 8035, 6811, 8035)),
+        _mm_madd_epi16(p57, _mm_set_epi16(1598, 4551, 1598, 4551, 1598, 4551, 1598, 4551)));
+    __m128i o1 = _mm_add_epi32(
+        _mm_madd_epi16(p13, _mm_set_epi16(-1598, 6811, -1598, 6811, -1598, 6811, -1598, 6811)),
+        _mm_madd_epi16(p57, _mm_set_epi16(-4551, -8035, -4551, -8035, -4551, -8035, -4551, -8035)));
+    __m128i o2 = _mm_add_epi32(
+        _mm_madd_epi16(p13, _mm_set_epi16(-8035, 4551, -8035, 4551, -8035, 4551, -8035, 4551)),
+        _mm_madd_epi16(p57, _mm_set_epi16(6811, 1598, 6811, 1598, 6811, 1598, 6811, 1598)));
+    __m128i o3 = _mm_add_epi32(
+        _mm_madd_epi16(p13, _mm_set_epi16(-4551, 1598, -4551, 1598, -4551, 1598, -4551, 1598)),
+        _mm_madd_epi16(p57, _mm_set_epi16(-8035, 6811, -8035, 6811, -8035, 6811, -8035, 6811)));
+
+    out[0] = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(e0, o0), red), desplaza);
+    out[7] = _mm_srai_epi32(_mm_add_epi32(_mm_sub_epi32(e0, o0), red), desplaza);
+    out[1] = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(e1, o1), red), desplaza);
+    out[6] = _mm_srai_epi32(_mm_add_epi32(_mm_sub_epi32(e1, o1), red), desplaza);
+    out[2] = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(e2, o2), red), desplaza);
+    out[5] = _mm_srai_epi32(_mm_add_epi32(_mm_sub_epi32(e2, o2), red), desplaza);
+    out[3] = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(e3, o3), red), desplaza);
+    out[4] = _mm_srai_epi32(_mm_add_epi32(_mm_sub_epi32(e3, o3), red), desplaza);
+}
+
+static void idct_bloque_sse2(const int16_t *coef, const TablaCuant *q, uint8_t *dst,
+                             int stride) {
+    int16_t filas[64];
+    int16_t tmp[64];
+    int i, col;
+
+    // Descuantiza y acota de forma segura (soporta uint16_t arbitrario en q).
+    for (i = 0; i < 64; i++)
+        tmp[i] = (int16_t)acota_coef((int32_t)coef[i] * (int32_t)q->v[i]);
+
+    // Paso 1: 8 columnas en dos lotes de 4.
+    for (col = 0; col < 8; col += 4) {
+        __m128i in[8], out[8];
+        for (i = 0; i < 8; i++)
+            in[i] = _mm_loadl_epi64((const __m128i *)(const void *)(tmp + i * 8 + col));
+        idct_1d_sse2(in, out, 11);
+        for (i = 0; i < 8; i++) {
+            __m128i s16 = _mm_packs_epi32(out[i], out[i]);
+            _mm_storel_epi64((__m128i *)(void *)(filas + i * 8 + col), s16);
+        }
+    }
+
+    // Paso 2: 8 filas en dos lotes de 4 (transpuestas desde filas[]).
+    const __m128i c128 = _mm_set1_epi32(128);
+    for (int r = 0; r < 8; r += 4) {
+        __m128i in[8], out[8];
+        for (i = 0; i < 8; i++) {
+            in[i] = _mm_set_epi16(0, 0, 0, 0,
+                                  filas[(r + 3) * 8 + i],
+                                  filas[(r + 2) * 8 + i],
+                                  filas[(r + 1) * 8 + i],
+                                  filas[(r + 0) * 8 + i]);
+        }
+        idct_1d_sse2(in, out, 17);
+        // Transpone 4x8 (out[0..7] con 4 filas en cada vector) a 4 filas de 8 bytes.
+        __m128i t0 = _mm_packs_epi32(_mm_add_epi32(out[0], c128), _mm_add_epi32(out[1], c128));
+        __m128i t1 = _mm_packs_epi32(_mm_add_epi32(out[2], c128), _mm_add_epi32(out[3], c128));
+        __m128i t2 = _mm_packs_epi32(_mm_add_epi32(out[4], c128), _mm_add_epi32(out[5], c128));
+        __m128i t3 = _mm_packs_epi32(_mm_add_epi32(out[6], c128), _mm_add_epi32(out[7], c128));
+        // Ahora t0=(r0c0,r1c0,r2c0,r3c0, r0c1,r1c1,r2c1,r3c1), etc.
+        __m128i u0 = _mm_unpacklo_epi16(t0, t1);  // c0,c2 interleaved for r0..r3
+        __m128i u1 = _mm_unpackhi_epi16(t0, t1);  // c1,c3
+        __m128i u2 = _mm_unpacklo_epi16(t2, t3);  // c4,c6
+        __m128i u3 = _mm_unpackhi_epi16(t2, t3);  // c5,c7
+        __m128i v0 = _mm_unpacklo_epi16(u0, u1);  // c0,c1,c2,c3 for r0,r1
+        __m128i v1 = _mm_unpackhi_epi16(u0, u1);  // c0,c1,c2,c3 for r2,r3
+        __m128i v2 = _mm_unpacklo_epi16(u2, u3);  // c4,c5,c6,c7 for r0,r1
+        __m128i v3 = _mm_unpackhi_epi16(u2, u3);  // c4,c5,c6,c7 for r2,r3
+        __m128i r0 = _mm_unpacklo_epi64(v0, v2);
+        __m128i r1 = _mm_unpackhi_epi64(v0, v2);
+        __m128i r2 = _mm_unpacklo_epi64(v1, v3);
+        __m128i r3 = _mm_unpackhi_epi64(v1, v3);
+        _mm_storel_epi64((__m128i *)(void *)(dst + (size_t)(r + 0) * (size_t)stride),
+                         _mm_packus_epi16(r0, r0));
+        _mm_storel_epi64((__m128i *)(void *)(dst + (size_t)(r + 1) * (size_t)stride),
+                         _mm_packus_epi16(r1, r1));
+        _mm_storel_epi64((__m128i *)(void *)(dst + (size_t)(r + 2) * (size_t)stride),
+                         _mm_packus_epi16(r2, r2));
+        _mm_storel_epi64((__m128i *)(void *)(dst + (size_t)(r + 3) * (size_t)stride),
+                         _mm_packus_epi16(r3, r3));
+    }
+}
+#endif  // JPEG_SSE2
 
 static void idct_bloque(const int16_t *coef, const TablaCuant *q, uint8_t *dst,
                         int stride) {
+    // Ruta rápida solo-DC: si los 63 coeficientes AC son cero, todos los píxeles
+    // valen exactamente lo mismo que en idct_1d.
+    uint16_t ac = 0;
+    for (int i = 1; i < 64; i++) ac |= (uint16_t)coef[i];
+    if (ac == 0) {
+        int32_t in0 = acota_coef((int32_t)coef[0] * (int32_t)q->v[0]);
+        int32_t dc_col = (in0 * 5793 + 1024) >> 11;
+        int32_t dc = (dc_col * 5793 + 65536) >> 17;
+        uint8_t px = limita8((int)dc + 128);
+        for (int r = 0; r < 8; r++)
+            memset(dst + (size_t)r * (size_t)stride, px, 8);
+        return;
+    }
 #if JPEG_NEON
     if (NEON_ACTIVO()) {
         idct_bloque_neon(coef, q, dst, stride);
         return;
     }
 #endif
+#if JPEG_SSE2
+    idct_bloque_sse2(coef, q, dst, stride);
+#else
     idct_bloque_escalar(coef, q, dst, stride);
+#endif
 }
 
 #ifdef ANACLETO_PRUEBAS

@@ -1191,6 +1191,36 @@ static int bloque_datos_u16(Decod *d, Lector *l, EmisorU16 *e) {
                     p += k;
                     nbits += (int)(k * 8);
                 }
+                // pack3: hasta 3 literales por búsqueda en la raíz de 11 bits.
+                if (nbits >= HUFF_RAPIDO && out <= ofin && pos + 3u <= e->limite) {
+                    uint32_t pk = d->lit_pack3[bits & mascara];
+                    if (pk != 0) {
+                        unsigned cnt = (pk >> 6) & 3u;
+                        unsigned b_used = pk & 63u;
+                        out[0] = (uint8_t)(pk >> 8);
+                        if (cnt >= 2u) out[1] = (uint8_t)(pk >> 16);
+                        if (cnt == 3u) out[2] = (uint8_t)(pk >> 24);
+                        out += cnt;
+                        pos += cnt;
+                        bits >>= b_used;
+                        nbits -= (int)b_used;
+                        if (nbits >= HUFF_RAPIDO && out <= ofin && pos + 3u <= e->limite) {
+                            pk = d->lit_pack3[bits & mascara];
+                            if (pk != 0) {
+                                cnt = (pk >> 6) & 3u;
+                                b_used = pk & 63u;
+                                out[0] = (uint8_t)(pk >> 8);
+                                if (cnt >= 2u) out[1] = (uint8_t)(pk >> 16);
+                                if (cnt == 3u) out[2] = (uint8_t)(pk >> 24);
+                                out += cnt;
+                                pos += cnt;
+                                bits >>= b_used;
+                                nbits -= (int)b_used;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 el = d->lit.tabla[bits & mascara];
                 if (el.bits == 0 || el.extra != 0 || nbits < (int)el.bits) {
                     bits = bits0;
@@ -2996,14 +3026,22 @@ static void resolver_u16_bloque(const uint16_t *sim, uint8_t *dst, size_t n, con
     size_t i = 0;
     while (i + 32u <= n) {
         uint16_t orv = 0;
+        const uint16_t *s = sim + i;
+        uint8_t *d = dst + i;
         size_t k;
-        for (k = 0; k < 32u; k++) orv = (uint16_t)(orv | sim[i + k]);
+        for (k = 0; k < 32u; k += 4u)
+            orv = (uint16_t)(orv | s[k] | s[k + 1u] | s[k + 2u] | s[k + 3u]);
         if ((orv & 0x8000u) == 0) {
-            for (k = 0; k < 32u; k++) dst[i + k] = (uint8_t)sim[i + k];
+            for (k = 0; k < 32u; k += 4u) {
+                d[k] = (uint8_t)s[k];
+                d[k + 1u] = (uint8_t)s[k + 1u];
+                d[k + 2u] = (uint8_t)s[k + 2u];
+                d[k + 3u] = (uint8_t)s[k + 3u];
+            }
         } else {
             for (k = 0; k < 32u; k++) {
-                uint16_t v = sim[i + k];
-                dst[i + k] = (v & 0x8000u) ? win[v & 0x7FFFu] : (uint8_t)v;
+                uint16_t v = s[k];
+                d[k] = (v & 0x8000u) ? win[v & 0x7FFFu] : (uint8_t)v;
             }
         }
         i += 32u;

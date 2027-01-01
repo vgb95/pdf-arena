@@ -767,7 +767,6 @@ static void test_paleta_pclr_cmap(void) {
 
     uint8_t *out = NULL; int w = 0, h = 0, c = 0;
     AEstado st = jpx_decodificar(jp2.p, jp2.n, &out, &w, &h, &c);
-    buf_free(&jp2);
     EXIGIR(st == A_OK && w == 4 && h == 4 && c == 3, "paleta ok");
     for (int i = 0; i < 16; i++) {
         EXIGIR(out[i * 3 + 0] == pal[idx[i]][0] &&
@@ -776,6 +775,16 @@ static void test_paleta_pclr_cmap(void) {
                "paleta rgb exacto");
     }
     free(out);
+
+    // Modo crudo: omite pclr/colr=sRGB y devuelve índices 1 canal intactos.
+    uint8_t *raw = NULL; int rw = 0, rh = 0, rc = 0;
+    AEstado rst = jpx_decodificar_crudo(jp2.p, jp2.n, &raw, &rw, &rh, &rc);
+    buf_free(&jp2);
+    EXIGIR(rst == A_OK && rw == 4 && rh == 4 && rc == 1, "paleta cruda 1 canal ok");
+    if (raw) {
+        EXIGIR(memcmp(raw, idx, sizeof idx) == 0, "paleta cruda índices exactos");
+        free(raw);
+    }
 }
 
 static void test_cmyk_y_cdef(void) {

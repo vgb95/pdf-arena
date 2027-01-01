@@ -13,4 +13,11 @@ AEstado jpx_decodificar(const uint8_t *datos, size_t n,
                         uint8_t **out_datos, int *out_w, int *out_h,
                         int *out_comp);
 
+// Igual que jpx_decodificar(), pero omite la expansión de paleta JP2 (pclr)
+// y devuelve índices enteros crudos 0..(2^bpc - 1) sin reescalar a 0..255.
+// Pensada para imágenes PDF cuyo diccionario declara /ColorSpace [/Indexed ...].
+AEstado jpx_decodificar_crudo(const uint8_t *datos, size_t n,
+                              uint8_t **out_datos, int *out_w, int *out_h,
+                              int *out_comp);
+
 #endif  // ANACLETO_JPX_H

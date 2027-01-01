@@ -1118,15 +1118,18 @@ static PdfObj *crear_flujo(PdfDoc *d, PdfObj *dic, size_t inicio, size_t fin_max
                            uint32_t obj_num, uint16_t obj_gen, uint8_t cifrado) {
     if (inicio > fin_max || fin_max > d->tam) return NULL;
     size_t largo = 0;
+    size_t l_len = 0;
+    int l_valida = 0;
     int conocida = 0;
     const PdfObj *lo = dict_buscar_texto(dic, "Length");
     if (lo && lo->tipo == PDF_REF) lo = pdf_resolver(d, lo);
     if (lo && lo->tipo == PDF_NUM) {
         double v = lo->u.numero;
         if (v >= 0 && isfinite(v) && v <= (double)(fin_max - inicio)) {
-            size_t l = (size_t)v;
-            if (hay_endstream(d, inicio + l, fin_max)) {
-                largo = l;
+            l_len = (size_t)v;
+            l_valida = 1;
+            if (hay_endstream(d, inicio + l_len, fin_max)) {
+                largo = l_len;
                 conocida = 1;
             }
         }
@@ -1153,10 +1156,16 @@ static PdfObj *crear_flujo(PdfDoc *d, PdfObj *dic, size_t inicio, size_t fin_max
                 d->es_cache_valido = 1;
             }
         }
-        if (pos == SIZE_MAX || pos > tope || tope - pos < 9) return NULL;
-        size_t fin = pos;
-        while (fin > inicio && (d->datos[fin - 1] == '\n' || d->datos[fin - 1] == '\r')) fin--;
-        largo = fin - inicio;
+        if (pos == SIZE_MAX || pos > tope || tope - pos < 9) {
+            if (!l_valida) return NULL;
+            // Si falta endstream (flujo truncado) pero /Length es creíble y cabe,
+            // se respeta /Length en lugar de descartar el flujo entero.
+            largo = l_len;
+        } else {
+            size_t fin = pos;
+            while (fin > inicio && (d->datos[fin - 1] == '\n' || d->datos[fin - 1] == '\r')) fin--;
+            largo = fin - inicio;
+        }
     }
     PdfObj *f = obj_nuevo(d, PDF_STREAM);
     if (!f) return NULL;
@@ -5492,6 +5501,8 @@ const uint8_t *pdf_cadena(const PdfObj *o, size_t *n) {
 }
 
 int pdf_array_len(const PdfObj *o) {
+    if (!o) return 0;
+    o = pdf_resolver(o->doc, o);
     if (!o || o->tipo != PDF_ARRAY) return 0;
     return o->u.array.n > (size_t)INT_MAX ? INT_MAX : (int)o->u.array.n;
 }

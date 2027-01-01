@@ -1090,13 +1090,151 @@ static void fila_a_rgb_m(const FuenteImagen *f, const uint8_t *fila, int64_t anc
                          int64_t y, int64_t alto) {
     int con_matte = matte_alfa && f->smask && f->smask->matte &&
                     f->smask->n_matte >= (f->componentes > 0 ? f->componentes : 1);
-    // Ruta rápida: muestras RGB de 8 bits que ya son el color final.
-    if (rgb && !f->mascara && !f->indexed && f->bpc == 8 && f->componentes == 3 &&
-        f->espacio == IM_ESPACIO_RGB && decodifica_identidad(f) && !f->clave_color &&
-        !f->color_convertir_fn && !con_matte) {
-        memcpy(rgb, fila, (size_t)ancho * 3);
-        if (alfa) memset(alfa, 255, (size_t)ancho);
-        return;
+    int dec_id = decodifica_identidad(f);
+    // Rutas rápidas sin color_convertir_fn, clave_color ni matte: evitan a_rgb()
+    // y muestra_bits() por píxel en los formatos más frecuentes.
+    if (!f->color_convertir_fn && !f->clave_color && !con_matte) {
+        if (como_alfa && !rgb && alfa && !f->mascara && !f->indexed) {
+            if (f->bpc == 8 && f->componentes == 1 && f->espacio == IM_ESPACIO_GRAY && dec_id) {
+                memcpy(alfa, fila, (size_t)ancho);
+                return;
+            }
+            if (f->bpc == 1 && f->componentes == 1 && f->espacio == IM_ESPACIO_GRAY) {
+                int inv = (f->decodifica && f->n_decodifica >= 2 &&
+                           f->decodifica[0] == 1.0 && f->decodifica[1] == 0.0);
+                if (dec_id || inv) {
+                    uint8_t b0 = inv ? 255u : 0u;
+                    uint8_t b1 = inv ? 0u : 255u;
+                    int64_t bytes = ancho >> 3;
+                    for (int64_t bi = 0; bi < bytes; bi++) {
+                        uint8_t byte = fila[bi];
+                        uint8_t *d = alfa + (bi << 3);
+                        d[0] = (byte & 0x80u) ? b1 : b0;
+                        d[1] = (byte & 0x40u) ? b1 : b0;
+                        d[2] = (byte & 0x20u) ? b1 : b0;
+                        d[3] = (byte & 0x10u) ? b1 : b0;
+                        d[4] = (byte & 0x08u) ? b1 : b0;
+                        d[5] = (byte & 0x04u) ? b1 : b0;
+                        d[6] = (byte & 0x02u) ? b1 : b0;
+                        d[7] = (byte & 0x01u) ? b1 : b0;
+                    }
+                    for (int64_t x = bytes << 3; x < ancho; x++)
+                        alfa[x] = ((fila[x >> 3] >> (7 - (x & 7))) & 1u) ? b1 : b0;
+                    return;
+                }
+            }
+        }
+        if (rgb && !como_alfa && !f->mascara && !f->indexed) {
+            if (f->bpc == 8 && f->componentes == 3 && f->espacio == IM_ESPACIO_RGB && dec_id) {
+                memcpy(rgb, fila, (size_t)ancho * 3);
+                if (alfa) memset(alfa, 255, (size_t)ancho);
+                return;
+            }
+            if (f->bpc == 8 && f->componentes == 1 && f->espacio == IM_ESPACIO_GRAY && dec_id) {
+                uint8_t *d = rgb;
+                for (int64_t x = 0; x < ancho; x++, d += 3) {
+                    uint8_t v = fila[x];
+                    d[0] = d[1] = d[2] = v;
+                }
+                if (alfa) memset(alfa, 255, (size_t)ancho);
+                return;
+            }
+            if (f->bpc == 1 && f->componentes == 1 && f->espacio == IM_ESPACIO_GRAY) {
+                int inv = (f->decodifica && f->n_decodifica >= 2 &&
+                           f->decodifica[0] == 1.0 && f->decodifica[1] == 0.0);
+                if (dec_id || inv) {
+                    uint8_t b0 = inv ? 255u : 0u;
+                    uint8_t b1 = inv ? 0u : 255u;
+                    int64_t bytes = ancho >> 3;
+                    for (int64_t bi = 0; bi < bytes; bi++) {
+                        uint8_t byte = fila[bi];
+                        uint8_t *d = rgb + (bi << 3) * 3;
+                        for (int bit = 7; bit >= 0; bit--, d += 3) {
+                            uint8_t v = ((byte >> bit) & 1u) ? b1 : b0;
+                            d[0] = d[1] = d[2] = v;
+                        }
+                    }
+                    for (int64_t x = bytes << 3; x < ancho; x++) {
+                        uint8_t v = ((fila[x >> 3] >> (7 - (x & 7))) & 1u) ? b1 : b0;
+                        uint8_t *d = rgb + 3 * x;
+                        d[0] = d[1] = d[2] = v;
+                    }
+                    if (alfa) memset(alfa, 255, (size_t)ancho);
+                    return;
+                }
+            }
+            if (f->bpc == 8 && f->componentes == 4 && f->espacio == IM_ESPACIO_CMYK && dec_id) {
+                float u8f[256];
+                for (int v = 0; v < 256; v++) u8f[v] = (float)((double)v / 255.0);
+                const uint8_t *s = fila;
+                uint8_t *d = rgb;
+                for (int64_t x = 0; x < ancho; x++, s += 4, d += 3) {
+                    float crgb[3];
+                    color_cmyk_a_rgb(u8f[s[0]], u8f[s[1]], u8f[s[2]], u8f[s[3]], crgb);
+                    d[0] = canal((double)crgb[0]);
+                    d[1] = canal((double)crgb[1]);
+                    d[2] = canal((double)crgb[2]);
+                }
+                if (alfa) memset(alfa, 255, (size_t)ancho);
+                return;
+            }
+        }
+        if (rgb && !como_alfa && !f->mascara && f->indexed && f->bpc == 8 &&
+            !f->decodifica && f->n_entradas > 0 && paleta_rgb) {
+            int max_idx = f->n_entradas - 1;
+            uint8_t *d = rgb;
+            for (int64_t x = 0; x < ancho; x++, d += 3) {
+                int idx = fila[x];
+                if (idx > max_idx) idx = max_idx;
+                d[0] = paleta_rgb[idx][0];
+                d[1] = paleta_rgb[idx][1];
+                d[2] = paleta_rgb[idx][2];
+            }
+            if (alfa) memset(alfa, 255, (size_t)ancho);
+            return;
+        }
+        if (f->mascara) {
+            int inv = (f->decodifica && f->n_decodifica >= 2 &&
+                       f->decodifica[0] == 1.0 && f->decodifica[1] == 0.0);
+            if (dec_id || inv) {
+                double ca = f->relleno.a;
+                if (ca < 0.0) ca = 0.0;
+                if (ca > 1.0) ca = 1.0;
+                if (rgb) {
+                    double inv_ca = ca > 0.0 ? 1.0 / ca : 0.0;
+                    uint8_t rr = canal(f->relleno.r * inv_ca);
+                    uint8_t rg = canal(f->relleno.g * inv_ca);
+                    uint8_t rb = canal(f->relleno.b * inv_ca);
+                    uint8_t *d = rgb;
+                    for (int64_t x = 0; x < ancho; x++, d += 3) {
+                        d[0] = rr;
+                        d[1] = rg;
+                        d[2] = rb;
+                    }
+                }
+                if (alfa) {
+                    uint8_t ca_u8 = canal(ca);
+                    uint8_t a0 = inv ? 0u : ca_u8;
+                    uint8_t a1 = inv ? ca_u8 : 0u;
+                    int64_t bytes = ancho >> 3;
+                    for (int64_t bi = 0; bi < bytes; bi++) {
+                        uint8_t byte = fila[bi];
+                        uint8_t *d = alfa + (bi << 3);
+                        d[0] = (byte & 0x80u) ? a1 : a0;
+                        d[1] = (byte & 0x40u) ? a1 : a0;
+                        d[2] = (byte & 0x20u) ? a1 : a0;
+                        d[3] = (byte & 0x10u) ? a1 : a0;
+                        d[4] = (byte & 0x08u) ? a1 : a0;
+                        d[5] = (byte & 0x04u) ? a1 : a0;
+                        d[6] = (byte & 0x02u) ? a1 : a0;
+                        d[7] = (byte & 0x01u) ? a1 : a0;
+                    }
+                    for (int64_t x = bytes << 3; x < ancho; x++)
+                        alfa[x] = ((fila[x >> 3] >> (7 - (x & 7))) & 1u) ? a1 : a0;
+                }
+                return;
+            }
+        }
     }
     int n = f->componentes;
     if (n < 1) n = 1;
@@ -1736,31 +1874,7 @@ static AEstado reducir_fuente_m(const FuenteImagen *f, int64_t ancho_dst, int64_
     int con_alfa = alfa != NULL;
     int con_matte = matte_alfa && f->smask && f->smask->matte &&
                     f->smask->n_matte >= (f->componentes > 0 ? f->componentes : 1);
-    // Formato común (RGB de 8 bits, sin máscara, índice, /Decode efectivo ni
-    // clave de color): las muestras se suman tal cual, sin materializar una
-    // fila RGB intermedia.
-    int comun = !f->mascara && !f->indexed && f->bpc == 8 && decodifica_identidad(f) &&
-                f->componentes == 3 && f->espacio == IM_ESPACIO_RGB && !f->clave_color &&
-                !f->color_convertir_fn && !con_matte;
-    uint8_t *fila_rgb = NULL;
-    uint8_t *fila_alfa = NULL;
-    if (!comun) {
-        fila_rgb = a_malloc((size_t)f->ancho * 3);
-        if (con_alfa) fila_alfa = a_malloc((size_t)f->ancho);
-    }
-    uint64_t *acc = a_calloc((size_t)ancho_dst * 4, sizeof(uint64_t));
-    uint64_t *ncelda = a_calloc((size_t)ancho_dst, sizeof(uint64_t));
-    int64_t *x0 = a_malloc((size_t)ancho_dst * sizeof(int64_t));
-    int64_t *x1 = a_malloc((size_t)ancho_dst * sizeof(int64_t));
     uint8_t paleta_rgb[256][3];
-    if ((!comun && (!fila_rgb || (con_alfa && !fila_alfa))) || !acc || !ncelda || !x0 || !x1)
-        goto fin;
-
-    for (int64_t tx = 0; tx < ancho_dst; tx++) {
-        x0[tx] = tx * f->ancho / ancho_dst;
-        x1[tx] = (tx + 1) * f->ancho / ancho_dst;
-        if (x1[tx] <= x0[tx]) x1[tx] = x0[tx] + 1;
-    }
     memset(paleta_rgb, 0, sizeof paleta_rgb);
     if (f->indexed) {
         int nc = f->color_componentes > 0 ? f->color_componentes : componentes_espacio(f->espacio);
@@ -1778,7 +1892,138 @@ static AEstado reducir_fuente_m(const FuenteImagen *f, int64_t ancho_dst, int64_
         }
     }
 
+    // Ruta directa 1:1: evita los acumuladores y el doble pase cuando la
+    // resolución destino coincide con la fuente y no hay /Matte.
+    if (ancho_dst == f->ancho && alto_dst == f->alto && !matte_alfa) {
+        res = A_OK;
+        for (int64_t y = 0; y < f->alto; y++) {
+            int r = lf_leer(&lf);
+            if (r <= 0) {
+                res = A_ERR_FORMATO;
+                break;
+            }
+            uint8_t *dst_rgb = rgb ? (rgb + (size_t)y * (size_t)ancho_dst * 3) : NULL;
+            uint8_t *dst_alfa = alfa ? (alfa + (size_t)y * (size_t)ancho_dst) : NULL;
+            fila_a_rgb_m(f, lf.fila, f->ancho, dst_rgb, dst_alfa, como_alfa, paleta_rgb,
+                         NULL, 0, 0, y, f->alto);
+        }
+        lf_liberar(&lf);
+        free(flujos);
+        return res;
+    }
+
+    // Formato común (RGB de 8 bits, sin máscara, índice, /Decode efectivo ni
+    // clave de color): las muestras se suman tal cual, sin materializar una
+    // fila RGB intermedia.
+    int comun = !f->mascara && !f->indexed && f->bpc == 8 && decodifica_identidad(f) &&
+                f->componentes == 3 && f->espacio == IM_ESPACIO_RGB && !f->clave_color &&
+                !f->color_convertir_fn && !con_matte;
+    uint8_t *fila_rgb = NULL;
+    uint8_t *fila_alfa = NULL;
+    if (!comun) {
+        fila_rgb = a_malloc((size_t)f->ancho * 3);
+        if (con_alfa) fila_alfa = a_malloc((size_t)f->ancho);
+    }
+    uint64_t *acc = a_calloc((size_t)ancho_dst * 4, sizeof(uint64_t));
+    uint64_t *ncelda = a_calloc((size_t)ancho_dst, sizeof(uint64_t));
+    int64_t *x0 = a_malloc((size_t)ancho_dst * sizeof(int64_t));
+    int64_t *x1 = a_malloc((size_t)ancho_dst * sizeof(int64_t));
+    double *fila_sum_d = NULL;
+    double *acc_d = NULL;
+    int usar_caja_frac = (comun && rgb && !con_alfa &&
+                          (ancho_dst < f->ancho || alto_dst < f->alto));
+    if (usar_caja_frac) {
+        fila_sum_d = a_malloc((size_t)ancho_dst * 3 * sizeof(double));
+        acc_d = a_calloc((size_t)ancho_dst * 3, sizeof(double));
+        if (!fila_sum_d || !acc_d) {
+            free(fila_sum_d);
+            free(acc_d);
+            fila_sum_d = NULL;
+            acc_d = NULL;
+            usar_caja_frac = 0;
+        }
+    }
+    if ((!comun && (!fila_rgb || (con_alfa && !fila_alfa))) || !acc || !ncelda || !x0 || !x1)
+        goto fin;
+
+    for (int64_t tx = 0; tx < ancho_dst; tx++) {
+        x0[tx] = tx * f->ancho / ancho_dst;
+        x1[tx] = (tx + 1) * f->ancho / ancho_dst;
+        if (x1[tx] <= x0[tx]) x1[tx] = x0[tx] + 1;
+    }
+
     res = A_OK;
+    if (usar_caja_frac) {
+        // Reducción de caja exacta con pesos fraccionarios en los bordes de
+        // cada píxel destino: evita el escalonado de fronteras enteras.
+        double sx = (double)f->ancho / (double)ancho_dst;
+        double sy = (double)f->alto / (double)alto_dst;
+        double inv_area = 1.0 / (sx * sy);
+        int64_t fila_dst = 0;
+        double by1 = sy;
+        for (int64_t y = 0; y < f->alto; y++) {
+            int r = lf_leer(&lf);
+            if (r <= 0) {
+                res = A_ERR_FORMATO;
+                break;
+            }
+            const uint8_t *srow = lf.fila;
+            double bx0 = 0.0;
+            for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                double bx1 = (tx + 1 == ancho_dst) ? (double)f->ancho
+                                                   : (double)(tx + 1) * sx;
+                int64_t ix0 = (int64_t)bx0;
+                int64_t ix1 = (int64_t)ceil(bx1);
+                if (ix1 > f->ancho) ix1 = f->ancho;
+                double sr = 0.0, sg = 0.0, sb = 0.0;
+                for (int64_t x = ix0; x < ix1; x++) {
+                    double lo = (double)x > bx0 ? (double)x : bx0;
+                    double hi = (double)(x + 1) < bx1 ? (double)(x + 1) : bx1;
+                    double w = hi - lo;
+                    const uint8_t *p = srow + x * 3;
+                    sr += (double)p[0] * w;
+                    sg += (double)p[1] * w;
+                    sb += (double)p[2] * w;
+                }
+                fila_sum_d[tx * 3] = sr;
+                fila_sum_d[tx * 3 + 1] = sg;
+                fila_sum_d[tx * 3 + 2] = sb;
+                bx0 = bx1;
+            }
+            double y_hi = (double)(y + 1);
+            if (fila_dst + 1 < alto_dst && y_hi > by1) {
+                double w0 = by1 - (double)y;
+                double w1 = y_hi - by1;
+                uint8_t *dst_row = rgb + (size_t)fila_dst * (size_t)ancho_dst * 3;
+                for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                    double vr = (acc_d[tx * 3] + fila_sum_d[tx * 3] * w0) * inv_area;
+                    double vg = (acc_d[tx * 3 + 1] + fila_sum_d[tx * 3 + 1] * w0) * inv_area;
+                    double vb = (acc_d[tx * 3 + 2] + fila_sum_d[tx * 3 + 2] * w0) * inv_area;
+                    dst_row[tx * 3] = canal(vr / 255.0);
+                    dst_row[tx * 3 + 1] = canal(vg / 255.0);
+                    dst_row[tx * 3 + 2] = canal(vb / 255.0);
+                    acc_d[tx * 3] = fila_sum_d[tx * 3] * w1;
+                    acc_d[tx * 3 + 1] = fila_sum_d[tx * 3 + 1] * w1;
+                    acc_d[tx * 3 + 2] = fila_sum_d[tx * 3 + 2] * w1;
+                }
+                fila_dst++;
+                by1 = (fila_dst + 1 == alto_dst) ? (double)f->alto
+                                                 : (double)(fila_dst + 1) * sy;
+            } else {
+                for (int64_t tx = 0; tx < ancho_dst * 3; tx++) acc_d[tx] += fila_sum_d[tx];
+            }
+        }
+        if (res == A_OK) {
+            uint8_t *dst_row = rgb + (size_t)fila_dst * (size_t)ancho_dst * 3;
+            for (int64_t tx = 0; tx < ancho_dst; tx++) {
+                dst_row[tx * 3] = canal(acc_d[tx * 3] * inv_area / 255.0);
+                dst_row[tx * 3 + 1] = canal(acc_d[tx * 3 + 1] * inv_area / 255.0);
+                dst_row[tx * 3 + 2] = canal(acc_d[tx * 3 + 2] * inv_area / 255.0);
+            }
+        }
+        goto fin;
+    }
+
     // Filas por caja con las mismas fronteras que las columnas: la caja ty
     // cubre [ty*alto/alto_dst, (ty+1)*alto/alto_dst). Como alto_dst <= alto,
     // ninguna caja queda vacía.
@@ -1865,6 +2110,8 @@ static AEstado reducir_fuente_m(const FuenteImagen *f, int64_t ancho_dst, int64_
         res = A_ERR_FORMATO;
 
 fin:
+    free(fila_sum_d);
+    free(acc_d);
     free(fila_rgb);
     free(fila_alfa);
     free(acc);
@@ -2535,14 +2782,39 @@ static void bilin_franja(void *vctx, int idx, int partes) {
             if (fila8 && cy == 32768u) {
                 int prev_x0 = -1, prev_x1 = -1;
                 const uint8_t *p00 = row0, *p10 = row0, *p01 = row1, *p11 = row1;
-                for (int px = 0; px < rw; px++) {
+                int px = 0;
+                while (px < rw && cols[px].cov == 0u) px++;
+                // Borde izquierdo parcial.
+                if (px < rw && cols[px].cov != 32768u) {
                     const BilinCol *c = &cols[px];
-                    uint32_t cx = c->cov;
-                    uint32_t fx, ix, r0, r1, g0, g1, b0, b1;
-                    uint8_t sr, sg, sb;
-                    if (cx == 0u) continue;
-                    fx = c->fx;
-                    ix = 32768u - fx;
+                    uint32_t fx = c->fx, ix = 32768u - fx;
+                    p00 = row0 + (size_t)c->x0 * 3u;
+                    p10 = row0 + (size_t)c->x1 * 3u;
+                    p01 = row1 + (size_t)c->x0 * 3u;
+                    p11 = row1 + (size_t)c->x1 * 3u;
+                    prev_x0 = c->x0;
+                    prev_x1 = c->x1;
+                    uint32_t r0 = (uint32_t)p00[0] * ix + (uint32_t)p10[0] * fx;
+                    uint32_t r1 = (uint32_t)p01[0] * ix + (uint32_t)p11[0] * fx;
+                    uint32_t g0 = (uint32_t)p00[1] * ix + (uint32_t)p10[1] * fx;
+                    uint32_t g1 = (uint32_t)p01[1] * ix + (uint32_t)p11[1] * fx;
+                    uint32_t b0 = (uint32_t)p00[2] * ix + (uint32_t)p10[2] * fx;
+                    uint32_t b1 = (uint32_t)p01[2] * ix + (uint32_t)p11[2] * fx;
+                    uint8_t src[3] = {
+                        (uint8_t)(((uint64_t)r0 * iy + (uint64_t)r1 * fy + (1ULL << 29)) >> 30),
+                        (uint8_t)(((uint64_t)g0 * iy + (uint64_t)g1 * fy + (1ULL << 29)) >> 30),
+                        (uint8_t)(((uint64_t)b0 * iy + (uint64_t)b1 * fy + (1ULL << 29)) >> 30),
+                    };
+                    int a = (int)((c->cov * 255u + 16384u) >> 15);
+                    componer_pixel(t->datos8, t->datosf, t->paso, t->px0 + px, py, src, a);
+                    px++;
+                }
+                // Tramo central opaco (sin rama de cobertura por píxel).
+                for (; px < rw && cols[px].cov == 32768u; px++) {
+                    const BilinCol *c = &cols[px];
+                    uint32_t fx = c->fx;
+                    uint32_t ix = 32768u - fx;
+                    uint32_t r0, r1, g0, g1, b0, b1;
                     if (c->x0 != prev_x0 || c->x1 != prev_x1) {
                         p00 = row0 + (size_t)c->x0 * 3u;
                         p10 = row0 + (size_t)c->x1 * 3u;
@@ -2566,17 +2838,40 @@ static void bilin_franja(void *vctx, int idx, int partes) {
                         b0 = (uint32_t)p00[2] * ix + (uint32_t)p10[2] * fx;
                         b1 = (uint32_t)p01[2] * ix + (uint32_t)p11[2] * fx;
                     }
-                    sr = (uint8_t)(((uint64_t)r0 * iy + (uint64_t)r1 * fy + (1ULL << 29)) >> 30);
-                    sg = (uint8_t)(((uint64_t)g0 * iy + (uint64_t)g1 * fy + (1ULL << 29)) >> 30);
-                    sb = (uint8_t)(((uint64_t)b0 * iy + (uint64_t)b1 * fy + (1ULL << 29)) >> 30);
+                    uint8_t *d = fila8 + (size_t)px * 4u;
+                    d[0] = (uint8_t)(((uint64_t)r0 * iy + (uint64_t)r1 * fy + (1ULL << 29)) >> 30);
+                    d[1] = (uint8_t)(((uint64_t)g0 * iy + (uint64_t)g1 * fy + (1ULL << 29)) >> 30);
+                    d[2] = (uint8_t)(((uint64_t)b0 * iy + (uint64_t)b1 * fy + (1ULL << 29)) >> 30);
+                    d[3] = 255;
+                }
+                // Resto (borde derecho parcial).
+                for (; px < rw; px++) {
+                    const BilinCol *c = &cols[px];
+                    uint32_t cx = c->cov;
+                    if (cx == 0u) continue;
+                    uint32_t fx = c->fx, ix = 32768u - fx;
+                    p00 = row0 + (size_t)c->x0 * 3u;
+                    p10 = row0 + (size_t)c->x1 * 3u;
+                    p01 = row1 + (size_t)c->x0 * 3u;
+                    p11 = row1 + (size_t)c->x1 * 3u;
+                    uint32_t r0 = (uint32_t)p00[0] * ix + (uint32_t)p10[0] * fx;
+                    uint32_t r1 = (uint32_t)p01[0] * ix + (uint32_t)p11[0] * fx;
+                    uint32_t g0 = (uint32_t)p00[1] * ix + (uint32_t)p10[1] * fx;
+                    uint32_t g1 = (uint32_t)p01[1] * ix + (uint32_t)p11[1] * fx;
+                    uint32_t b0 = (uint32_t)p00[2] * ix + (uint32_t)p10[2] * fx;
+                    uint32_t b1 = (uint32_t)p01[2] * ix + (uint32_t)p11[2] * fx;
+                    uint8_t src[3] = {
+                        (uint8_t)(((uint64_t)r0 * iy + (uint64_t)r1 * fy + (1ULL << 29)) >> 30),
+                        (uint8_t)(((uint64_t)g0 * iy + (uint64_t)g1 * fy + (1ULL << 29)) >> 30),
+                        (uint8_t)(((uint64_t)b0 * iy + (uint64_t)b1 * fy + (1ULL << 29)) >> 30),
+                    };
                     if (cx == 32768u) {
                         uint8_t *d = fila8 + (size_t)px * 4u;
-                        d[0] = sr;
-                        d[1] = sg;
-                        d[2] = sb;
+                        d[0] = src[0];
+                        d[1] = src[1];
+                        d[2] = src[2];
                         d[3] = 255;
                     } else {
-                        uint8_t src[3] = {sr, sg, sb};
                         int a = (int)((cx * 255u + 16384u) >> 15);
                         componer_pixel(t->datos8, t->datosf, t->paso, t->px0 + px, py, src, a);
                     }

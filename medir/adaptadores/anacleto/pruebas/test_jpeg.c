@@ -1010,6 +1010,32 @@ static void prueba_color_transform(void) {
     }
 }
 
+#ifdef ANACLETO_PRUEBAS
+static void prueba_idct_dc_solo(void) {
+    static const int16_t casos[] = {0, 1, -1, 16, -16, 100, -100, 1024, -1024};
+    uint16_t q[64];
+    int16_t coef[64];
+    uint8_t dst[64];
+    memset(coef, 0, sizeof coef);
+    for (int i = 0; i < 64; i++) q[i] = 1;
+    q[0] = 8;
+    for (size_t c = 0; c < sizeof casos / sizeof casos[0]; c++) {
+        coef[0] = casos[c];
+        int32_t in0 = (int32_t)coef[0] * (int32_t)q[0];
+        if (in0 < -16384) in0 = -16384;
+        if (in0 > 16383) in0 = 16383;
+        int32_t dc_col = (in0 * 5793 + 1024) >> 11;
+        int32_t dc = (dc_col * 5793 + 65536) >> 17;
+        int exp = (int)dc + 128;
+        if (exp < 0) exp = 0;
+        if (exp > 255) exp = 255;
+        jpeg_prueba_idct(coef, q, dst, 8);
+        for (int k = 0; k < 64; k++)
+            COMPRUEBA(dst[k] == (uint8_t)exp, "idct dc-solo distinto del esperado");
+    }
+}
+#endif
+
 int main(void) {
     prueba_basura();
     prueba_gris();
@@ -1031,6 +1057,7 @@ int main(void) {
 #ifdef ANACLETO_PRUEBAS
     prueba_neon_escalar();
     prueba_idct_neon();
+    prueba_idct_dc_solo();
 #endif
 
     // TODO(CI): cuando jpeg_real esté relleno, abrirlo aquí y comparar contra

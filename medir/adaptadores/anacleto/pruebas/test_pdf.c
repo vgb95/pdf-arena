@@ -1895,6 +1895,40 @@ static void prueba_encrypt_corrupto(void) {
     b_liberar(&b);
 }
 
+static void prueba_stream_sin_endstream(void) {
+    Buf b = {0};
+    size_t off[8] = {0};
+    const char *texto = "BT /F1 12 Tf 10 20 Td (OK) Tj ET";
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b,
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] "
+            ">>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n");
+    off[4] = b.n;
+    b_printf(&b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendobj\n",
+             strlen(texto), texto);
+    xref_clasica(&b, off, 5, "");
+
+    PdfDoc *d = abrir_buf(&b, "stream sin endstream");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, 1);
+        if (p) {
+            size_t n = 0;
+            uint8_t *datos = pdf_pagina_contenido(p, &n);
+            COMPROBAR(datos && n == strlen(texto) && memcmp(datos, texto, n) == 0,
+                      "sin endstream respeta /Length (%zu)", n);
+            free(datos);
+            pdf_pagina_libre(p);
+        }
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 int main(void) {
     if (!inflar_disponible())
         printf("test_pdf: aviso: inflar no disponible, algunos flujos no decodificarán\n");
@@ -1911,6 +1945,7 @@ int main(void) {
     prueba_encrypt_corrupto();
     prueba_cabecera_desplazada();
     prueba_longitud_mala();
+    prueba_stream_sin_endstream();
     prueba_referencia_invalida();
     prueba_indice_paginas();
     prueba_herencia_parent_falso();
