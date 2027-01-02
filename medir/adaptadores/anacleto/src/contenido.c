@@ -4445,7 +4445,17 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
         ru.seg = segs;
         ru.n = 5;
         ru.cap = 5;
+        uint64_t prev_clip_id = it->clip_id;
         clip_apunta_ext(it, &ru, REGLA_NO_CERO, de_form_bbox);
+        uint64_t bh = hash_mix64(prev_clip_id, 0x9e3779b97f4a7c15ull);
+        for (int bi = 0; bi < 4; bi++) {
+            uint64_t bx = 0, by = 0;
+            memcpy(&bx, &segs[bi].p0.x, 8);
+            memcpy(&by, &segs[bi].p0.y, 8);
+            bh = hash_mix64(bh, bx);
+            bh = hash_mix64(bh, by);
+        }
+        it->clip_id = bh;
         if (it->disp->recortar) it->disp->recortar(it->ctx, &ru, REGLA_NO_CERO);
     }
 

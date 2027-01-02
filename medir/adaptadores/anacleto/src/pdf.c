@@ -2184,7 +2184,6 @@ static uint8_t *decodificar_flujo_piso(PdfDoc *d, const PdfObj *f, size_t *n_out
         if (por_razon < ((size_t)64 << 20)) por_razon = (size_t)64 << 20;
         if (por_razon < lim_rl) lim_rl = por_razon;
     }
-    int n_flate = 0;
     for (int i = inicio_filtro; i < nf; i++) {
         const char *nombre = nombre_de_obj(lista[i]);
         if (!nombre) continue;
@@ -2192,10 +2191,7 @@ static uint8_t *decodificar_flujo_piso(PdfDoc *d, const PdfObj *f, size_t *n_out
         Buffer salida = {0};
         int r;
         if (nombre_es(nombre, "FlateDecode", "Fl")) {
-            size_t pf = (++n_flate >= 2 && piso_flate > ((size_t)256 << 20))
-                            ? ((size_t)256 << 20)
-                            : piso_flate;
-            r = filtro_flate(actual, actual_n, &salida, pf);
+            r = filtro_flate(actual, actual_n, &salida, piso_flate);
             if (r) r = aplicar_predictor(&salida, parms);
         } else if (nombre_es(nombre, "ASCIIHexDecode", "AHx")) {
             r = filtro_asciihex(actual, actual_n, &salida);
@@ -2551,6 +2547,56 @@ parsear:
             goto fin;
         }
         resultado = o;
+        if (propio && total > 1 && total <= 1024) {
+            long long nums[1024], offs[1024];
+            size_t n_pares = 0;
+            Lector lh = {d, datos, primero, 0, 0, 0, 0};
+            for (; n_pares < total; n_pares++) {
+                Token t1, t2;
+                if (leer_token(&lh, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) break;
+                if (leer_token(&lh, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) break;
+                nums[n_pares] = t1.ent;
+                offs[n_pares] = t2.ent;
+            }
+            for (size_t i = 0; i < n_pares; i++) {
+                if (nums[i] <= 0 || nums[i] == numobjeto || nums[i] > INT_MAX ||
+                    (uint64_t)nums[i] >= d->xref_n)
+                    continue;
+                int onum = (int)nums[i];
+                if (d->usa_obj_ht) {
+                    if (obj_ht_buscar(d, (uint32_t)onum)) continue;
+                    int en_pila = 0;
+                    for (int rp = 0; rp < d->n_resolviendo_pila; rp++) {
+                        if (d->resolviendo_pila[rp] == (uint32_t)onum) {
+                            en_pila = 1;
+                            break;
+                        }
+                    }
+                    if (en_pila) continue;
+                } else {
+                    if (!d->objetos || d->objetos[onum]) continue;
+                    if (d->resolviendo && d->resolviendo[onum]) continue;
+                }
+                XrefEntrada xe = xref_obtener(d, (size_t)onum);
+                if (xe.tipo != 2 || xe.objstm != numstm) continue;
+                if (offs[i] < 0 || (uint64_t)offs[i] > (uint64_t)(n - primero)) continue;
+                size_t ini2 = primero + (size_t)offs[i];
+                size_t fin2 = n;
+                if (i + 1 < n_pares && offs[i + 1] > offs[i] &&
+                    (uint64_t)offs[i + 1] <= (uint64_t)(n - primero))
+                    fin2 = primero + (size_t)offs[i + 1];
+                if (ini2 >= fin2) continue;
+                ArenaMarca m2 = arena_marca(&d->arena);
+                Lector l2 = {d, datos, fin2, ini2, 0, 0, 0};
+                PdfObj *po = leer_valor_lim(&l2, 256);
+                if (!po || po->tipo == PDF_STREAM) {
+                    arena_rollback(&d->arena, m2);
+                    continue;
+                }
+                if (d->usa_obj_ht) (void)obj_ht_insertar(d, (uint32_t)onum, po);
+                else d->objetos[onum] = po;
+            }
+        }
     }
 
 fin:

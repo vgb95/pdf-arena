@@ -1409,12 +1409,10 @@ static void textura_componer(DispositivoAnacleto *d, const Textura *t, Rect area
         trans_mezcla(&destino, &fuente, x, y, modo, alfa, mascara);
         return;
     }
-    // Para modos de fusión no lineales (f(avg(a,b)) != avg(f(a),f(b))), evitar
-    // el pre-promediado por mipmaps o bilineal antes de aplicar el modo.
+    // Reescalado bilineal sobre el nivel mipmap adecuado (premultiplicado).
     const uint8_t *src_datos = t->datos;
     int sw = t->ancho, sh = t->alto;
-    if (modo == TRANS_NORMAL)
-        textura_elegir_mip(t, (double)w, (double)h, &src_datos, &sw, &sh);
+    textura_elegir_mip(t, (double)w, (double)h, &src_datos, &sw, &sh);
     if (w == sw && h == sh) {
         LienzoTrans fuente = {sw, sh, (ptrdiff_t)sw * 4, (uint8_t *)src_datos};
         trans_mezcla(&destino, &fuente, x, y, modo, alfa, mascara);
@@ -1422,54 +1420,38 @@ static void textura_componer(DispositivoAnacleto *d, const Textura *t, Rect area
     }
     uint8_t *tmp = a_malloc((size_t)w * (size_t)h * 4);
     if (!tmp) return;
-    if (modo != TRANS_NORMAL) {
-        for (int fy = 0; fy < h; fy++) {
-            int sy = (int)(((double)fy + 0.5) * sh / h);
-            if (sy < 0) sy = 0;
-            else if (sy >= sh) sy = sh - 1;
-            const uint8_t *srow = src_datos + (size_t)sy * (size_t)sw * 4u;
-            uint8_t *drow = tmp + (size_t)fy * (size_t)w * 4u;
-            for (int fx = 0; fx < w; fx++) {
-                int sx = (int)(((double)fx + 0.5) * sw / w);
-                if (sx < 0) sx = 0;
-                else if (sx >= sw) sx = sw - 1;
-                memcpy(drow + (size_t)fx * 4u, srow + (size_t)sx * 4u, 4u);
-            }
+    for (int fy = 0; fy < h; fy++) {
+        double sy = ((double)fy + 0.5) * sh / h - 0.5;
+        int y0 = (int)floor(sy);
+        double fyf = sy - y0;
+        int y1 = y0 + 1;
+        if (y0 < 0) {
+            y0 = 0;
+            fyf = 0;
         }
-    } else {
-        for (int fy = 0; fy < h; fy++) {
-            double sy = ((double)fy + 0.5) * sh / h - 0.5;
-            int y0 = (int)floor(sy);
-            double fyf = sy - y0;
-            int y1 = y0 + 1;
-            if (y0 < 0) {
-                y0 = 0;
-                fyf = 0;
+        if (y0 >= sh) y0 = sh - 1;
+        if (y1 >= sh) y1 = sh - 1;
+        for (int fx = 0; fx < w; fx++) {
+            double sx = ((double)fx + 0.5) * sw / w - 0.5;
+            int x0 = (int)floor(sx);
+            double fxf = sx - x0;
+            int x1 = x0 + 1;
+            if (x0 < 0) {
+                x0 = 0;
+                fxf = 0;
             }
-            if (y0 >= sh) y0 = sh - 1;
-            if (y1 >= sh) y1 = sh - 1;
-            for (int fx = 0; fx < w; fx++) {
-                double sx = ((double)fx + 0.5) * sw / w - 0.5;
-                int x0 = (int)floor(sx);
-                double fxf = sx - x0;
-                int x1 = x0 + 1;
-                if (x0 < 0) {
-                    x0 = 0;
-                    fxf = 0;
-                }
-                if (x0 >= sw) x0 = sw - 1;
-                if (x1 >= sw) x1 = sw - 1;
-                const uint8_t *p00 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
-                const uint8_t *p10 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
-                const uint8_t *p01 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
-                const uint8_t *p11 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
-                uint8_t *out = tmp + ((size_t)fy * (size_t)w + (size_t)fx) * 4u;
-                for (int c = 0; c < 4; c++) {
-                    double arriba = p00[c] + (p10[c] - p00[c]) * fxf;
-                    double abajo = p01[c] + (p11[c] - p01[c]) * fxf;
-                    double v = arriba + (abajo - arriba) * fyf;
-                    out[c] = (uint8_t)(v + 0.5);
-                }
+            if (x0 >= sw) x0 = sw - 1;
+            if (x1 >= sw) x1 = sw - 1;
+            const uint8_t *p00 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4u;
+            const uint8_t *p10 = src_datos + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4u;
+            const uint8_t *p01 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4u;
+            const uint8_t *p11 = src_datos + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4u;
+            uint8_t *out = tmp + ((size_t)fy * (size_t)w + (size_t)fx) * 4u;
+            for (int c = 0; c < 4; c++) {
+                double arriba = p00[c] + (p10[c] - p00[c]) * fxf;
+                double abajo = p01[c] + (p11[c] - p01[c]) * fxf;
+                double v = arriba + (abajo - arriba) * fyf;
+                out[c] = (uint8_t)(v + 0.5);
             }
         }
     }
@@ -1611,21 +1593,7 @@ static void textura_componer_afin(DispositivoAnacleto *d, const uint8_t *datos,
         int usar_fp = tw <= 16384 && th <= 16384 &&
                       fabs(dtx) < 32768.0 && fabs(dty) < 32768.0 &&
                       fabs(tx) < 1e9 && fabs(ty) < 1e9;
-        if (usar_fp && modo != TRANS_NORMAL) {
-            int64_t tx_fp = (int64_t)llround((tx + 0.5) * 65536.0);
-            int64_t ty_fp = (int64_t)llround((ty + 0.5) * 65536.0);
-            int64_t dtx_fp = (int64_t)llround(dtx * 65536.0);
-            int64_t dty_fp = (int64_t)llround(dty * 65536.0);
-            int64_t tw_lim = (int64_t)tw << 16;
-            int64_t th_lim = (int64_t)th << 16;
-            for (int fx = 0; fx < w; fx++, tx_fp += dtx_fp, ty_fp += dty_fp, out += 4) {
-                if (tx_fp < 0 || tx_fp >= tw_lim || ty_fp < 0 || ty_fp >= th_lim)
-                    continue;
-                int x0 = (int)((uint64_t)tx_fp >> 16);
-                int y0 = (int)((uint64_t)ty_fp >> 16);
-                memcpy(out, datos + (size_t)y0 * (size_t)tpaso + (size_t)x0 * 4u, 4u);
-            }
-        } else if (usar_fp) {
+        if (usar_fp) {
             int64_t tx_fp = (int64_t)llround(tx * 65536.0);
             int64_t ty_fp = (int64_t)llround(ty * 65536.0);
             int64_t dtx_fp = (int64_t)llround(dtx * 65536.0);
@@ -7202,10 +7170,7 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     Matriz base_texto = matriz_mul(t->matriz, e->ctm);
     double s1 = base_texto.a * base_texto.a + base_texto.b * base_texto.b;
     double s2 = base_texto.c * base_texto.c + base_texto.d * base_texto.d;
-    if (s1 < 0.04 && s2 < 0.04) {
-        double smax = s1 > s2 ? s1 : s2;
-        if (t->n <= 32u && (double)t->n * smax < 0.0005) return;
-    }
+    if (s1 < 0.04 && s2 < 0.04 && t->n <= 64u) return;
     Rect recorte_op = recorte_operacion(d, e, clip);
     if (rect_vacio_p(recorte_op)) return;
 
@@ -14675,8 +14640,7 @@ static void grupo_fin(void *base) {
                 double dev_h = bh_loc * hypot(g.m_local_dev.c, g.m_local_dev.d);
                 const uint8_t *md = tx->datos;
                 int mw = tx->ancho, mh = tx->alto;
-                if (g.modo == TRANS_NORMAL)
-                    textura_elegir_mip(tx, dev_w, dev_h, &md, &mw, &mh);
+                textura_elegir_mip(tx, dev_w, dev_h, &md, &mw, &mh);
                 textura_componer_afin(d, md, mw, mh, (ptrdiff_t)mw * 4,
                                       tx->bbox_local, g.m_local_dev, g.area,
                                       g.modo, g.alfa,
@@ -14879,15 +14843,8 @@ static void grupo_fin(void *base) {
                                     double bh_loc = g.bbox_local.y1 - g.bbox_local.y0;
                                     double dev_w = bw_loc * hypot(g.m_local_dev.a, g.m_local_dev.b);
                                     double dev_h = bh_loc * hypot(g.m_local_dev.c, g.m_local_dev.d);
-                                    if (g.modo == TRANS_NORMAL) {
-                                        textura_elegir_mip(gt, dev_w, dev_h, &comp_datos, &comp_w, &comp_h);
-                                        comp_paso = (ptrdiff_t)comp_w * 4;
-                                    } else {
-                                        comp_datos = gt->datos;
-                                        comp_w = gt->ancho;
-                                        comp_h = gt->alto;
-                                        comp_paso = (ptrdiff_t)comp_w * 4;
-                                    }
+                                    textura_elegir_mip(gt, dev_w, dev_h, &comp_datos, &comp_w, &comp_h);
+                                    comp_paso = (ptrdiff_t)comp_w * 4;
                                 }
                             }
                         }
