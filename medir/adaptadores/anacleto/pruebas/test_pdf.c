@@ -2108,6 +2108,47 @@ static void prueba_doble_flate(void) {
     b_liberar(&b);
 }
 
+static void prueba_contenidos_fallo_repetido(void) {
+    const char *mal = "esto no es flate valido";
+    const char *bien = "q Q";
+    Buf b = {0};
+    size_t off[6] = {0};
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b,
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] "
+            ">>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b,
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents "
+            "[4 0 R 4 0 R 4 0 R 4 0 R 5 0 R] >>\nendobj\n");
+    off[4] = b.n;
+    b_printf(&b, "4 0 obj\n<< /Length %zu /Filter /FlateDecode >>\nstream\n%s\nendstream\nendobj\n",
+             strlen(mal), mal);
+    off[5] = b.n;
+    b_printf(&b, "5 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+             strlen(bien), bien);
+    xref_clasica(&b, off, 6, "");
+
+    PdfDoc *d = abrir_buf(&b, "contenidos fallo repetido");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "contenidos fallo repetido: abre pagina");
+        if (p) {
+            size_t n = 0;
+            uint8_t *datos = pdf_pagina_contenido(p, &n);
+            COMPROBAR(datos && n == strlen(bien) && memcmp(datos, bien, n) == 0,
+                      "contenidos fallo repetido: decodifica flujo valido tras fallos");
+            free(datos);
+            pdf_pagina_libre(p);
+        }
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 int main(void) {
     if (!inflar_disponible())
         printf("test_pdf: aviso: inflar no disponible, algunos flujos no decodificarán\n");
@@ -2134,6 +2175,7 @@ int main(void) {
     prueba_inflar_prefijo();
     prueba_objstm_prefijo_espacios();
     prueba_doble_flate();
+    prueba_contenidos_fallo_repetido();
     prueba_descenso_repetido();
     prueba_errores();
     if (fallos) {

@@ -14,7 +14,7 @@
 #define CMAP_MAX_ENTRADAS 65536u
 #define CMAP_MAX_HEX_BYTES 64u
 #define CMAP_MAX_POOL ((size_t)1u << 20)
-#define CMAP_MAX_HERENCIA 16
+#define CMAP_MAX_HERENCIA 64
 
 // Tablas predefinidas de Adobe (cmap_datos.c, BSD-3-Clause).
 int cmap_predef_buscar_id(const char *nombre, int *wmode_out);

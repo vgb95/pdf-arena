@@ -1657,6 +1657,74 @@ static void prueba_v090(void) {
     }
 }
 
+static void prueba_gid_canonico(void) {
+    uint8_t head[54];
+    memset(head, 0, sizeof head);
+    pon_u16b(head + 18, 1000);
+    pon_u16b(head + 50, 0);  // loca corta
+
+    uint8_t hhea[36];
+    memset(hhea, 0, sizeof hhea);
+    pon_u16b(hhea + 4, 800);
+    pon_u16b(hhea + 6, (uint16_t)(int16_t)-200);
+    pon_u16b(hhea + 34, 4);
+
+    uint8_t maxp[6];
+    memset(maxp, 0, sizeof maxp);
+    pon_u16b(maxp + 4, 4);  // 4 glifos: GID 1 y GID 3 comparten slice (0, 24)
+
+    uint8_t hmtx[16];
+    memset(hmtx, 0, sizeof hmtx);
+    pon_u16b(hmtx + 0, 500);
+    pon_u16b(hmtx + 4, 600);
+    pon_u16b(hmtx + 8, 600);
+    pon_u16b(hmtx + 12, 600);
+
+    uint8_t glyf[24];
+    memset(glyf, 0, sizeof glyf);
+    pon_u16b(glyf + 0, 1);
+    pon_u16b(glyf + 10, 3);
+    glyf[14] = 0x01 | 0x10 | 0x20;
+    glyf[15] = 0x01 | 0x02 | 0x10 | 0x20;
+    glyf[16] = 0x01 | 0x04 | 0x10 | 0x20;
+    glyf[17] = 0x01 | 0x02 | 0x20;
+    glyf[18] = 200;
+    glyf[19] = 200;
+    glyf[20] = 200;
+
+    uint8_t loca[10];
+    pon_u16b(loca + 0, 0);
+    pon_u16b(loca + 2, 0);
+    pon_u16b(loca + 4, 12);  // GID 1: (0, 24)
+    pon_u16b(loca + 6, 0);
+    pon_u16b(loca + 8, 12);  // GID 3: (0, 24)
+
+    TabSint tabs[6] = {
+        {"glyf", glyf, sizeof glyf},
+        {"head", head, sizeof head},
+        {"hhea", hhea, sizeof hhea},
+        {"hmtx", hmtx, sizeof hmtx},
+        {"loca", loca, sizeof loca},
+        {"maxp", maxp, sizeof maxp},
+    };
+    uint8_t ttf[512];
+    size_t nt = arma_sfnt(ttf, tabs, 6);
+    Fuente *f = fuente_ttf(ttf, nt);
+    comprueba(f != NULL, "gid_canonico ttf carga");
+    if (!f) return;
+    int c1 = fuente_gid_canonico(f, 1);
+    int c3 = fuente_gid_canonico(f, 3);
+    comprueba(c1 == 1 && c3 == c1, "gid_canonico agrupa GIDs con igual loca (o1, o2)");
+    RutaGlifo g1, g3;
+    Rect r1 = rect_vacio(), r3 = rect_vacio();
+    comprueba(fuente_glifo_gid(f, 1, &g1, &r1) == 1, "gid_canonico GID 1 dibuja");
+    comprueba(fuente_glifo_gid(f, 3, &g3, &r3) == 1, "gid_canonico GID 3 dibuja");
+    comprueba(g1.n == g3.n, "gid_canonico mismos segmentos");
+    glifo_libre(&g1);
+    glifo_libre(&g3);
+    fuente_libre(f);
+}
+
 int main(void) {
     prueba_rutas();
     prueba_codificaciones();
@@ -1679,6 +1747,7 @@ int main(void) {
     prueba_regresion_afii_post_t2_t1_fi_fl();
     prueba_incrustada();
     prueba_v090();
+    prueba_gid_canonico();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

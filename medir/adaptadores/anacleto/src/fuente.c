@@ -411,6 +411,16 @@ struct Fuente {
     uint8_t *ttf_curva;
     int ttf_capacidad;
     RutaGlifo trabajo;
+
+    // caché de GID canónico y contorno crudo por slice loca (o1, o2)
+    struct {
+        uint32_t o1, o2;
+        int gid;
+    } loca_canon[64];
+    uint32_t glyf_cache_o1, glyf_cache_o2;
+    RutaGlifo glyf_cache_ruta;
+    Rect glyf_cache_caja;
+    int glyf_cache_ok;
 };
 
 // ------------------------------------------------------------------ caché
@@ -4355,6 +4365,7 @@ void fuente_libre(Fuente *f) {
     if (!f) return;
     suelta_sustituta(f);
     glifo_libre(&f->trabajo);
+    glifo_libre(&f->glyf_cache_ruta);
     free(f->ttf_banderas);
     free(f->ttf_puntos);
     free(f->ttf_curva);
@@ -4529,6 +4540,24 @@ static void glifo_normaliza(RutaGlifo *salida, int upem) {
     }
 }
 
+int fuente_gid_canonico(Fuente *f, int gid) {
+    if (!f || f->tipo != TIPO_TTF || !f->glyf || !f->loca || gid <= 0 ||
+        gid >= f->num_glifos)
+        return gid;
+    uint32_t o1 = ttf_loca(f, gid);
+    uint32_t o2 = ttf_loca(f, gid + 1);
+    if (o2 <= o1 || (size_t)o2 > (size_t)(f->glyf_fin - f->glyf)) return gid;
+    uint32_t slot =
+        ((o1 * UINT32_C(2654435761)) ^ (o2 * UINT32_C(2246822519))) & 63u;
+    if (f->loca_canon[slot].o2 > f->loca_canon[slot].o1 &&
+        f->loca_canon[slot].o1 == o1 && f->loca_canon[slot].o2 == o2)
+        return f->loca_canon[slot].gid;
+    f->loca_canon[slot].o1 = o1;
+    f->loca_canon[slot].o2 = o2;
+    f->loca_canon[slot].gid = gid;
+    return gid;
+}
+
 static int fuente_glifo_gid_interno(Fuente *f, int gid, RutaGlifo *salida, Rect *caja,
                                     int permitir_notdef) {
     if (!f || !salida) return 0;
@@ -4536,6 +4565,20 @@ static int fuente_glifo_gid_interno(Fuente *f, int gid, RutaGlifo *salida, Rect 
     if (caja) *caja = rect_vacio();
     int min_gid = permitir_notdef ? 0 : 1;
     if (gid < min_gid || gid >= f->num_glifos) return 0;
+    uint32_t o1 = 0, o2 = 0;
+    int tiene_loca = 0;
+    if (f->tipo == TIPO_TTF && f->glyf && f->loca) {
+        o1 = ttf_loca(f, gid);
+        o2 = ttf_loca(f, gid + 1);
+        if (o2 > o1 && (size_t)o2 <= (size_t)(f->glyf_fin - f->glyf)) {
+            tiene_loca = 1;
+            if (f->glyf_cache_ok && f->glyf_cache_o1 == o1 && f->glyf_cache_o2 == o2) {
+                if (copia_ruta(&f->glyf_cache_ruta, salida) != 0) return -1;
+                if (caja) *caja = f->glyf_cache_caja;
+                return salida->n > 0 ? 1 : 0;
+            }
+        }
+    }
     int res;
     if (f->tipo == TIPO_TTF && f->glyf) {
         int componentes = GLIFO_COMPONENTES_MAX;
@@ -4557,7 +4600,21 @@ static int fuente_glifo_gid_interno(Fuente *f, int gid, RutaGlifo *salida, Rect 
     } else {
         glifo_normaliza(salida, f->upem);
     }
-    if (caja) *caja = glifo_caja(salida);
+    Rect caja_local = rect_vacio();
+    if (caja || (tiene_loca && salida->n >= 32)) caja_local = glifo_caja(salida);
+    if (caja) *caja = caja_local;
+    if (tiene_loca && salida->n >= 32) {
+        glifo_libre(&f->glyf_cache_ruta);
+        f->glyf_cache_ok = 0;
+        if (copia_ruta(salida, &f->glyf_cache_ruta) == 0) {
+            f->glyf_cache_o1 = o1;
+            f->glyf_cache_o2 = o2;
+            f->glyf_cache_caja = caja_local;
+            f->glyf_cache_ok = 1;
+        } else {
+            glifo_libre(&f->glyf_cache_ruta);
+        }
+    }
     return salida->n > 0 ? 1 : 0;
 }
 
@@ -4681,7 +4738,8 @@ int fuente_glifo_nombre(Fuente *f, const char *nombre, RutaGlifo *salida, Rect *
         if ((f->tipo == TIPO_TTF || f->tipo == TIPO_CFF) && num_id < f->num_glifos)
             return fuente_glifo_gid(f, num_id, salida, caja);
     }
-    if (f->tipo == TIPO_TTF || f->tipo == TIPO_ESTANDAR14) {
+    if (f->tipo == TIPO_TTF || f->tipo == TIPO_ESTANDAR14 ||
+        f->tipo == TIPO_TYPE1 || f->tipo == TIPO_CFF) {
         int u = nombre_glifo_a_unicode(nombre);
         if (u > 0) {
             if (f->tipo == TIPO_TTF) {

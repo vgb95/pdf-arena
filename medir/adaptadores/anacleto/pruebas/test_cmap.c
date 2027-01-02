@@ -546,6 +546,35 @@ static void prueba_cid_a_unicode(void) {
     comprueba(cmap_cid_a_unicode("Japan1", 999999u) == 0u, "CID fuera de rango -> 0");
 }
 
+static void prueba_veinte_padres(void) {
+    CMap *nodos[21] = {0};
+    nodos[0] = parse_str(
+        "begincmap\n"
+        "1 begincodespacerange <0000> <FFFF> endcodespacerange\n"
+        "1 begincidchar <1234> 777 endcidchar\n"
+        "endcmap\n");
+    comprueba(nodos[0] != NULL, "veinte_padres raiz parse");
+    int ok = nodos[0] != NULL;
+    for (int i = 1; i <= 20; i++) {
+        nodos[i] = parse_str("begincmap\nendcmap\n");
+        if (!nodos[i]) {
+            ok = 0;
+            break;
+        }
+        cmap_establecer_padre(nodos[i], nodos[i - 1]);
+    }
+    comprueba(ok, "veinte_padres cadena de 20 padres construida");
+    if (ok) {
+        uint32_t cid = 0;
+        size_t cons = 0;
+        const uint8_t cod[] = {0x12, 0x34};
+        comprueba(cmap_decodificar(nodos[20], cod, sizeof cod, &cid, &cons) == 1 &&
+                      cid == 777u && cons == 2,
+                  "veinte_padres resuelve en el ancestro 20");
+    }
+    for (int i = 20; i >= 0; i--) cmap_libre(nodos[i]);
+}
+
 int main(void) {
     prueba_type0_cmap();
     prueba_espacios_mixtos_y_bytes();
@@ -557,6 +586,7 @@ int main(void) {
     prueba_predef_cjk_y_1byte();
     prueba_usecmap_herencia_y_notdef();
     prueba_cid_a_unicode();
+    prueba_veinte_padres();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

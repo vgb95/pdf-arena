@@ -1282,7 +1282,16 @@ static void funcion_eval(const Funcion *f, int n_in, const float *in, int n_out,
         int k = 0;
         float b0, b1, t, entrada;
         float sub[COLOR_MAX];
-        while (k < f->n_subs - 1 && k < f->n_limites && x[0] >= f->limites[k]) k++;
+        int n_lim = f->n_subs - 1 < f->n_limites ? f->n_subs - 1 : f->n_limites;
+        if (f->limites && n_lim > 0) {
+            int lo = 0, hi = n_lim;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (x[0] >= f->limites[mid]) lo = mid + 1;
+                else hi = mid;
+            }
+            k = lo;
+        }
         b0 = k > 0 && f->limites ? f->limites[k - 1] : (f->dominio ? f->dominio[0] : 0.0f);
         b1 = k < f->n_limites && f->limites ? f->limites[k] : (f->dominio ? f->dominio[1] : 1.0f);
         t = b1 > b0 ? (x[0] - b0) / (b1 - b0) : 0.0f;

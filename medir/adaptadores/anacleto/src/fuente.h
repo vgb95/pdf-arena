@@ -86,6 +86,10 @@ int fuente_glifo_gid(Fuente *f, int gid, RutaGlifo *salida, Rect *caja);
 double fuente_avance_gid(Fuente *f, int gid);
 int fuente_glifo_nombre(Fuente *f, const char *nombre, RutaGlifo *salida, Rect *caja);
 
+// Devuelve un GID canónico estable cuando varios GIDs comparten los mismos
+// bytes de contorno (p. ej. tabla loca TrueType con desplazamientos repetidos).
+int fuente_gid_canonico(Fuente *f, int gid);
+
 // CFF CID-keyed (CIDFontType0C con operador ROS 12 30): mapa CID -> GID vía
 // charset y FDArray/FDSelect (formatos 0 y 3).
 int fuente_es_cff_cid(const Fuente *f);

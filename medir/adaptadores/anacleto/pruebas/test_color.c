@@ -1251,9 +1251,9 @@ static void prueba_costura_seis_mil(void) {
         const float x1[1] = {0.9f};
         uint8_t rgb[3];
         color_convertir(cs, x0, 1, rgb);
-        comprueba(rgb[0] >= 250, "costura_seis_mil: primera mitad usa subfunción 0 (tinte 0 -> blanco)");
+        comprueba(rgb[0] <= 5, "costura_seis_mil: primera mitad usa subfunción 0 (tinte 0 -> negro)");
         color_convertir(cs, x1, 1, rgb);
-        comprueba(rgb[0] <= 5, "costura_seis_mil: segunda mitad usa subfunción 1 (tinte 1 -> negro)");
+        comprueba(rgb[0] >= 250, "costura_seis_mil: segunda mitad usa subfunción 1 (tinte 1 -> blanco)");
         color_espacio_libre(cs);
     }
     pdf_cerrar(d);

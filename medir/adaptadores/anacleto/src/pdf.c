@@ -2184,6 +2184,7 @@ static uint8_t *decodificar_flujo_piso(PdfDoc *d, const PdfObj *f, size_t *n_out
         if (por_razon < ((size_t)64 << 20)) por_razon = (size_t)64 << 20;
         if (por_razon < lim_rl) lim_rl = por_razon;
     }
+    int n_flate = 0;
     for (int i = inicio_filtro; i < nf; i++) {
         const char *nombre = nombre_de_obj(lista[i]);
         if (!nombre) continue;
@@ -2191,7 +2192,10 @@ static uint8_t *decodificar_flujo_piso(PdfDoc *d, const PdfObj *f, size_t *n_out
         Buffer salida = {0};
         int r;
         if (nombre_es(nombre, "FlateDecode", "Fl")) {
-            r = filtro_flate(actual, actual_n, &salida, piso_flate);
+            size_t pf = (++n_flate >= 2 && piso_flate > ((size_t)256 << 20))
+                            ? ((size_t)256 << 20)
+                            : piso_flate;
+            r = filtro_flate(actual, actual_n, &salida, pf);
             if (r) r = aplicar_predictor(&salida, parms);
         } else if (nombre_es(nombre, "ASCIIHexDecode", "AHx")) {
             r = filtro_asciihex(actual, actual_n, &salida);
@@ -5619,28 +5623,85 @@ uint8_t *pdf_pagina_contenido(const PdfPagina *p, size_t *n) {
             if (por_razon < ((size_t)768 << 20)) por_razon = (size_t)768 << 20;
             if (por_razon < lim_cont) lim_cont = por_razon;
         }
+        enum { MAX_CACHE_CONT = 16 };
+        struct {
+            const PdfObj *obj;
+            uint8_t *datos;
+            size_t len;
+            int fallido;
+        } cache[MAX_CACHE_CONT];
+        memset(cache, 0, sizeof cache);
+        int n_cache = 0;
         int primera = 1;
         for (int i = 0; i < k; i++) {
             const PdfObj *parte = pdf_array_get(c, i);
             if (!parte || pdf_tipo(parte) != PDF_STREAM) continue;
+            uint8_t *datos = NULL;
             size_t m = 0;
-            uint8_t *datos = pdf_stream_piso(parte, &m, (size_t)768 << 20);
-            if (!datos) continue;
+            int en_cache = 0;
+            int hit = -1;
+            for (int ci = 0; ci < n_cache; ci++) {
+                if (cache[ci].obj == parte) {
+                    hit = ci;
+                    break;
+                }
+            }
+            if (hit >= 0) {
+                if (cache[hit].fallido) continue;
+                datos = cache[hit].datos;
+                m = cache[hit].len;
+                en_cache = 1;
+            } else {
+                datos = pdf_stream_piso(parte, &m, (size_t)768 << 20);
+                if (!datos) {
+                    int slot = n_cache < MAX_CACHE_CONT ? n_cache++ : 0;
+                    free(cache[slot].datos);
+                    cache[slot].obj = parte;
+                    cache[slot].datos = NULL;
+                    cache[slot].len = 0;
+                    cache[slot].fallido = 1;
+                    continue;
+                }
+                int repetida = 0;
+                for (int j = i + 1; j < k && j <= i + 64; j++) {
+                    if (pdf_array_get(c, j) == parte) {
+                        repetida = 1;
+                        break;
+                    }
+                }
+                if (repetida && m <= ((size_t)64 << 20) && n_cache < MAX_CACHE_CONT) {
+                    cache[n_cache].obj = parte;
+                    cache[n_cache].datos = datos;
+                    cache[n_cache].len = m;
+                    cache[n_cache].fallido = 0;
+                    n_cache++;
+                    en_cache = 1;
+                }
+            }
             if (primera) {
                 if (m > lim_cont) {
-                    free(datos);
+                    if (!en_cache) free(datos);
                     b.p = NULL;
                     b.n = b.cap = 0;
                     break;
                 }
-                b.p = datos;
-                b.n = m;
-                b.cap = m;
+                if (en_cache) {
+                    if (!buffer_agregar(&b, datos, m)) {
+                        free(b.p);
+                        b.p = NULL;
+                        b.n = b.cap = 0;
+                        break;
+                    }
+                } else {
+                    b.p = datos;
+                    b.n = m;
+                    b.cap = m;
+                }
                 primera = 0;
                 continue;
             }
             if (m > lim_cont || b.n + 1 > lim_cont - m) {
-                free(datos);
+                if (!en_cache) free(datos);
                 free(b.p);
                 b.p = NULL;
                 b.n = b.cap = 0;
@@ -5648,7 +5709,7 @@ uint8_t *pdf_pagina_contenido(const PdfPagina *p, size_t *n) {
             }
             int bien = buffer_agregar(&b, (const uint8_t *)"\n", 1);
             if (bien) bien = buffer_agregar(&b, datos, m);
-            free(datos);
+            if (!en_cache) free(datos);
             if (!bien) {
                 // Se llegó al tope: mejor contenido vacío que medio contenido.
                 free(b.p);
@@ -5657,6 +5718,7 @@ uint8_t *pdf_pagina_contenido(const PdfPagina *p, size_t *n) {
                 break;
             }
         }
+        for (int ci = 0; ci < n_cache; ci++) free(cache[ci].datos);
     } else if (c && pdf_tipo(c) == PDF_STREAM) {
         size_t m = 0;
         uint8_t *datos = pdf_stream_piso(c, &m, (size_t)768 << 20);
