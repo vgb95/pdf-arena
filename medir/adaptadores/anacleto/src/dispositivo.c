@@ -308,6 +308,7 @@ struct FuncionPdf {
     int cap_hijos;
     double *limites;
     double *codifica_hijos;
+    uint8_t compartidos;  // 1=hijos, 2=limites, 4=codifica_hijos (propiedad de SombraPdf)
     // Tipo 4 (calculadora PostScript).
     JitFunc *jit;
     const uint8_t *codigo;  // flujo de la función, para el intérprete de respaldo
@@ -321,10 +322,29 @@ typedef struct Flujo {
     struct Flujo *siguiente;
 } Flujo;
 
+typedef struct FuncionHijosCache {
+    const PdfObj *obj;
+    FuncionPdf **hijos;
+    int n;
+    int cargando;
+    struct FuncionHijosCache *siguiente;
+} FuncionHijosCache;
+
+typedef struct FuncionNumsCache {
+    const PdfObj *obj;
+    int n_req;
+    uint8_t es_encode;
+    double *vals;
+    struct FuncionNumsCache *siguiente;
+} FuncionNumsCache;
+
 // Todo lo que vive durante un sombreado: funciones, flujos y espacio de color.
 typedef struct {
     FuncionPdf *funciones;
     int n_funciones;
+    FuncionPdf **func_ht;            // 4096 entradas, reserva perezosa si n_funciones >= 16
+    FuncionHijosCache *cache_hijos;
+    FuncionNumsCache *cache_nums;
     Flujo *flujos;
     FuncionPdf *funcion;  // la del /Function del sombreado
     ColorEspacio *espacio;
@@ -7838,14 +7858,15 @@ static double limita(double v, double a, double b) {
     return v < a ? a : (v > b ? b : v);
 }
 
-static void funcion_eval(const FuncionPdf *f, const double *in, int n_in, double *out) {
-    if (!f) return;
+static void funcion_eval_prof(const FuncionPdf *f, const double *in, int n_in,
+                              double *out, int prof) {
+    if (!f || prof > 18) return;
     for (int k = 0; k < f->n_salida; k++) out[k] = 0;
     if (f->tipo == 5) {
         if (!f->hijos) return;
         for (int k = 0; k < f->n_hijos && k < f->n_salida; k++) {
             double tmp_sub[FUNCION_MAX_DIM] = {0};
-            if (f->hijos[k]) funcion_eval(f->hijos[k], in, n_in, tmp_sub);
+            if (f->hijos[k]) funcion_eval_prof(f->hijos[k], in, n_in, tmp_sub, prof + 1);
             out[k] = tmp_sub[0];
         }
         return;
@@ -7951,7 +7972,7 @@ static void funcion_eval(const FuncionPdf *f, const double *in, int n_in, double
             t = limita(t, 0, 1);
             double e0 = f->codifica_hijos[2 * k], e1 = f->codifica_hijos[2 * k + 1];
             double entrada[FUNCION_MAX_DIM] = {e0 + t * (e1 - e0)};
-            funcion_eval(f->hijos[k], entrada, 1, out);
+            funcion_eval_prof(f->hijos[k], entrada, 1, out, prof + 1);
             break;
         }
         case 4: {
@@ -7967,6 +7988,10 @@ static void funcion_eval(const FuncionPdf *f, const double *in, int n_in, double
             break;
         }
     }
+}
+
+static void funcion_eval(const FuncionPdf *f, const double *in, int n_in, double *out) {
+    funcion_eval_prof(f, in, n_in, out, 0);
 }
 
 // Guarda un flujo decodificado para liberarlo al acabar el sombreado.
@@ -7987,6 +8012,58 @@ static uint8_t *flujo_guardar(SombraPdf *sp, const PdfObj *obj, size_t *n) {
 #define FUNCION_PROFUNDIDAD 16
 #define FUNCION_NODOS_MAX 2048
 #define FUNCION_HIJOS_MAX 65536
+#define FUNCION_HT_CAP 4096u
+
+static size_t func_ht_hash(const PdfObj *o) {
+    uint64_t h = ((uint64_t)(uintptr_t)o >> 4) * UINT64_C(11400714819323198485);
+    return (size_t)((h >> 52) & (FUNCION_HT_CAP - 1u));
+}
+
+static void func_ht_insertar(SombraPdf *sp, FuncionPdf *fn) {
+    if (!sp->func_ht || !fn || !fn->obj) return;
+    size_t idx = func_ht_hash(fn->obj);
+    for (size_t paso = 0; paso < FUNCION_HT_CAP; paso++) {
+        size_t pos = (idx + paso) & (FUNCION_HT_CAP - 1u);
+        FuncionPdf *cur = sp->func_ht[pos];
+        if (!cur || cur->obj == fn->obj) {
+            sp->func_ht[pos] = fn;
+            return;
+        }
+    }
+}
+
+static FuncionPdf *func_ht_buscar(const SombraPdf *sp, const PdfObj *o) {
+    if (!o) return NULL;
+    if (sp->func_ht) {
+        size_t idx = func_ht_hash(o);
+        for (size_t paso = 0; paso < FUNCION_HT_CAP; paso++) {
+            size_t pos = (idx + paso) & (FUNCION_HT_CAP - 1u);
+            FuncionPdf *cur = sp->func_ht[pos];
+            if (!cur) return NULL;
+            if (cur->obj == o) return cur;
+        }
+        return NULL;
+    }
+    for (FuncionPdf *prev = sp->funciones; prev; prev = prev->siguiente) {
+        if (prev->obj == o) return prev;
+    }
+    return NULL;
+}
+
+static void func_registrar(SombraPdf *sp, FuncionPdf *fn) {
+    fn->siguiente = sp->funciones;
+    sp->funciones = fn;
+    sp->n_funciones++;
+    if (!sp->func_ht && sp->n_funciones >= 16) {
+        sp->func_ht = a_calloc(FUNCION_HT_CAP, sizeof *sp->func_ht);
+        if (sp->func_ht) {
+            for (FuncionPdf *it = sp->funciones; it; it = it->siguiente)
+                func_ht_insertar(sp, it);
+        }
+    } else if (sp->func_ht) {
+        func_ht_insertar(sp, fn);
+    }
+}
 
 static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
                                int profundidad);
@@ -7997,9 +8074,8 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
     if (!obj || profundidad > FUNCION_PROFUNDIDAD) return NULL;
     const PdfObj *o = pdf_resolver(doc, obj);
     if (!o) return NULL;
-    for (FuncionPdf *prev = sp->funciones; prev; prev = prev->siguiente) {
-        if (prev->obj == o) return prev->cargando ? NULL : prev;
-    }
+    FuncionPdf *prev = func_ht_buscar(sp, o);
+    if (prev) return prev->cargando ? NULL : prev;
     if (sp->n_funciones >= FUNCION_NODOS_MAX) return NULL;
     if (pdf_tipo(o) == PDF_ARRAY) {
         int m = pdf_array_len(o);
@@ -8010,9 +8086,7 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
         f->obj = o;
         f->cargando = 1;
         f->tipo = 5;
-        f->siguiente = sp->funciones;
-        sp->funciones = f;
-        sp->n_funciones++;
+        func_registrar(sp, f);
         f->hijos = a_calloc((size_t)m, sizeof *f->hijos);
         if (!f->hijos) {
             f->cargando = 0;
@@ -8045,9 +8119,7 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
     // /FunctionType viene del PDF: se acota en doble antes del cast a int.
     double tipo_f = num_clave(o, "FunctionType", -1);
     f->tipo = (tipo_f >= 0 && tipo_f <= 4) ? (int)tipo_f : -1;
-    f->siguiente = sp->funciones;
-    sp->funciones = f;
-    sp->n_funciones++;
+    func_registrar(sp, f);
 
     for (int i = 0; i < FUNCION_MAX_DIM; i++) {
         f->dominio[2 * i] = 0;
@@ -8109,25 +8181,146 @@ static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
         }
         case 3: {
             f->n_entrada = 1;  // ISO 32000-1 §7.10.4: siempre 1 entrada
-            const PdfObj *fs = pdf_dict_get(o, "Functions");
+            const PdfObj *fs = pdf_resolver(doc, pdf_dict_get(o, "Functions"));
             int n = pdf_array_len(fs);
             if (n > FUNCION_HIJOS_MAX) n = FUNCION_HIJOS_MAX;
             if (n > 0) {
-                f->hijos = a_calloc((size_t)n, sizeof *f->hijos);
-                f->limites = a_calloc((size_t)(n > 1 ? n - 1 : 1), sizeof *f->limites);
-                f->codifica_hijos = a_calloc((size_t)n * 2u, sizeof *f->codifica_hijos);
-                if (!f->hijos || !f->limites || !f->codifica_hijos) {
-                    n = 0;
-                } else {
-                    f->cap_hijos = n;
-                    for (int i = 0; i < n; i++) {
-                        f->codifica_hijos[2 * i] = 0;
-                        f->codifica_hijos[2 * i + 1] = 1;
+                FuncionHijosCache *ch = NULL;
+                for (FuncionHijosCache *it = sp->cache_hijos; it; it = it->siguiente) {
+                    if (it->obj == fs && it->n == n) {
+                        ch = it;
+                        break;
                     }
-                    for (int i = 0; i < n; i++)
-                        f->hijos[i] = funcion_pdf(doc, pdf_array_get(fs, i), sp, profundidad + 1);
-                    if (n > 1) lee_nums(pdf_dict_get(o, "Bounds"), f->limites, n - 1);
-                    lee_nums(pdf_dict_get(o, "Encode"), f->codifica_hijos, 2 * n);
+                }
+                if (ch) {
+                    if (ch->cargando) {
+                        n = 0;
+                    } else {
+                        f->hijos = ch->hijos;
+                        f->cap_hijos = n;
+                        f->compartidos |= 1u;
+                    }
+                } else {
+                    ch = a_calloc(1, sizeof *ch);
+                    FuncionPdf **hijos = ch ? a_calloc((size_t)n, sizeof *hijos) : NULL;
+                    if (!ch || !hijos) {
+                        free(hijos);
+                        free(ch);
+                        n = 0;
+                    } else {
+                        ch->obj = fs;
+                        ch->hijos = hijos;
+                        ch->n = n;
+                        ch->cargando = 1;
+                        ch->siguiente = sp->cache_hijos;
+                        sp->cache_hijos = ch;
+                        const PdfObj *prev_res = NULL;
+                        FuncionPdf *prev_fn = NULL;
+                        int hay_prev = 0;
+                        for (int i = 0; i < n; i++) {
+                            const PdfObj *el = pdf_array_get(fs, i);
+                            const PdfObj *res = el ? pdf_resolver(doc, el) : NULL;
+                            if (hay_prev && res == prev_res) {
+                                ch->hijos[i] = prev_fn;
+                            } else {
+                                FuncionPdf *h =
+                                    res ? funcion_pdf(doc, res, sp, profundidad + 1) : NULL;
+                                ch->hijos[i] = h;
+                                prev_res = res;
+                                prev_fn = h;
+                                hay_prev = 1;
+                            }
+                        }
+                        ch->cargando = 0;
+                        f->hijos = ch->hijos;
+                        f->cap_hijos = n;
+                        f->compartidos |= 1u;
+                    }
+                }
+            }
+            if (n > 0) {
+                const PdfObj *bo = (n > 1) ? pdf_resolver(doc, pdf_dict_get(o, "Bounds")) : NULL;
+                if (bo) {
+                    FuncionNumsCache *cn = NULL;
+                    for (FuncionNumsCache *it = sp->cache_nums; it; it = it->siguiente) {
+                        if (it->obj == bo && it->n_req == n - 1 && it->es_encode == 0) {
+                            cn = it;
+                            break;
+                        }
+                    }
+                    if (cn) {
+                        f->limites = cn->vals;
+                        f->compartidos |= 2u;
+                    } else {
+                        cn = a_calloc(1, sizeof *cn);
+                        double *vals = cn ? a_calloc((size_t)(n - 1), sizeof *vals) : NULL;
+                        if (!cn || !vals) {
+                            free(vals);
+                            free(cn);
+                            n = 0;
+                        } else {
+                            lee_nums(bo, vals, n - 1);
+                            cn->obj = bo;
+                            cn->n_req = n - 1;
+                            cn->es_encode = 0;
+                            cn->vals = vals;
+                            cn->siguiente = sp->cache_nums;
+                            sp->cache_nums = cn;
+                            f->limites = vals;
+                            f->compartidos |= 2u;
+                        }
+                    }
+                } else {
+                    f->limites = a_calloc((size_t)(n > 1 ? n - 1 : 1), sizeof *f->limites);
+                    if (!f->limites) n = 0;
+                }
+            }
+            if (n > 0) {
+                const PdfObj *eo = pdf_resolver(doc, pdf_dict_get(o, "Encode"));
+                if (eo) {
+                    FuncionNumsCache *cn = NULL;
+                    for (FuncionNumsCache *it = sp->cache_nums; it; it = it->siguiente) {
+                        if (it->obj == eo && it->n_req == 2 * n && it->es_encode == 1) {
+                            cn = it;
+                            break;
+                        }
+                    }
+                    if (cn) {
+                        f->codifica_hijos = cn->vals;
+                        f->compartidos |= 4u;
+                    } else {
+                        cn = a_calloc(1, sizeof *cn);
+                        double *vals = cn ? a_calloc((size_t)n * 2u, sizeof *vals) : NULL;
+                        if (!cn || !vals) {
+                            free(vals);
+                            free(cn);
+                            n = 0;
+                        } else {
+                            for (int i = 0; i < n; i++) {
+                                vals[2 * i] = 0;
+                                vals[2 * i + 1] = 1;
+                            }
+                            lee_nums(eo, vals, 2 * n);
+                            cn->obj = eo;
+                            cn->n_req = 2 * n;
+                            cn->es_encode = 1;
+                            cn->vals = vals;
+                            cn->siguiente = sp->cache_nums;
+                            sp->cache_nums = cn;
+                            f->codifica_hijos = vals;
+                            f->compartidos |= 4u;
+                        }
+                    }
+                } else {
+                    f->codifica_hijos = a_calloc((size_t)n * 2u, sizeof *f->codifica_hijos);
+                    if (!f->codifica_hijos) {
+                        n = 0;
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            f->codifica_hijos[2 * i] = 0;
+                            f->codifica_hijos[2 * i + 1] = 1;
+                        }
+                    }
                 }
             }
             f->n_hijos = n;
@@ -8159,12 +8352,31 @@ static void sombra_pdf_libre(SombraPdf *sp) {
     while (f) {
         FuncionPdf *siguiente = f->siguiente;
         if (f->jit) jit_libre(f->jit);
-        free(f->hijos);
-        free(f->limites);
-        free(f->codifica_hijos);
+        if (!(f->compartidos & 1u)) free(f->hijos);
+        if (!(f->compartidos & 2u)) free(f->limites);
+        if (!(f->compartidos & 4u)) free(f->codifica_hijos);
         free(f);
         f = siguiente;
     }
+    FuncionHijosCache *ch = sp->cache_hijos;
+    while (ch) {
+        FuncionHijosCache *siguiente = ch->siguiente;
+        free(ch->hijos);
+        free(ch);
+        ch = siguiente;
+    }
+    FuncionNumsCache *cn = sp->cache_nums;
+    while (cn) {
+        FuncionNumsCache *siguiente = cn->siguiente;
+        free(cn->vals);
+        free(cn);
+        cn = siguiente;
+    }
+    free(sp->func_ht);
+    sp->func_ht = NULL;
+    sp->cache_hijos = NULL;
+    sp->cache_nums = NULL;
+    sp->funciones = NULL;
     Flujo *fl = sp->flujos;
     while (fl) {
         Flujo *siguiente = fl->siguiente;

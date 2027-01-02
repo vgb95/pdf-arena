@@ -719,10 +719,24 @@ typedef struct FuncionAbierta {
     const struct FuncionAbierta *anterior;
 } FuncionAbierta;
 
+typedef struct Funcion Funcion;
+
+typedef struct {
+    int refs;
+    int n;
+    Funcion **v;
+} FuncionSubs;
+
+typedef struct {
+    int refs;
+    int n;
+    float *v;
+} FuncionFloats;
+
 // Función de PDF lista para evaluar. Los tipos 0, 1, 2 y 3 se interpretan
 // aquí; el tipo 4 se delega en el evaluador que registre el intérprete.
 // El tipo 5 es interno: un array de m funciones de una salida, una por canal.
-typedef struct Funcion {
+struct Funcion {
     int refs;        // padres que la comparten; se libera al llegar a 0
     uint64_t id;     // identificador único monótono para caché de evaluación
     int tipo;        // 0, 1, 2, 3, 4 o 5 (array por canal)
@@ -738,19 +752,46 @@ typedef struct Funcion {
     int *tam;           // n tamaños de la tabla
     int bits;           // BitsPerSample
     // tipo 3
-    struct Funcion **subs;
+    Funcion **subs;
+    FuncionSubs *subs_comp;
     int n_subs;
     int n_limites;
     float *limites;
+    FuncionFloats *limites_comp;
     int n_codificar;
     float *codificar;
+    FuncionFloats *codificar_comp;
     int n_decodificar;
     float *decodificar;
     // tipo 4
     const PdfObj *obj4;
-} Funcion;
+};
 
 static atomic_uint_fast64_t g_funcion_seq = 0;
+
+static void funcion_libre(Funcion *f);
+
+static void funcion_subs_libre(FuncionSubs *s) {
+    int i;
+    if (!s) return;
+    if (s->refs > 1) {
+        s->refs--;
+        return;
+    }
+    for (i = 0; i < s->n; i++) funcion_libre(s->v[i]);
+    free(s->v);
+    free(s);
+}
+
+static void funcion_floats_libre(FuncionFloats *fl) {
+    if (!fl) return;
+    if (fl->refs > 1) {
+        fl->refs--;
+        return;
+    }
+    free(fl->v);
+    free(fl);
+}
 
 static void funcion_libre(Funcion *f) {
     int i;
@@ -764,30 +805,94 @@ static void funcion_libre(Funcion *f) {
     free(f->c1);
     free(f->muestras);
     free(f->tam);
-    free(f->limites);
-    free(f->codificar);
+    if (f->limites_comp) funcion_floats_libre(f->limites_comp);
+    else free(f->limites);
+    if (f->codificar_comp) funcion_floats_libre(f->codificar_comp);
+    else free(f->codificar);
     free(f->decodificar);
-    for (i = 0; i < f->n_subs; i++) funcion_libre(f->subs[i]);
-    free(f->subs);
+    if (f->subs_comp) {
+        funcion_subs_libre(f->subs_comp);
+    } else {
+        for (i = 0; i < f->n_subs; i++) funcion_libre(f->subs[i]);
+        free(f->subs);
+    }
     free(f);
 }
 
 // Caché del DAG: cada PdfObj resuelto se analiza una vez por árbol de carga.
+#define COLOR_FUNC_HT_CAP 4096u
+
 typedef struct {
     const PdfObj *obj;
     Funcion *fn;
 } FuncionMemo;
 
+typedef struct SubsCacheNode {
+    const PdfObj *obj;
+    int n;
+    int cargando;
+    FuncionSubs *subs;
+    struct SubsCacheNode *sig;
+} SubsCacheNode;
+
+typedef struct FloatsCacheNode {
+    const PdfObj *obj;
+    FuncionFloats *fl;
+    struct FloatsCacheNode *sig;
+} FloatsCacheNode;
+
 typedef struct {
     FuncionMemo *v;
     int n, cap;
+    FuncionMemo *ht;
+    const PdfObj *ultimo_obj;
+    Funcion *ultimo_fn;
+    SubsCacheNode *subs;
+    FloatsCacheNode *floats;
 } FuncionCache;
 
-static Funcion *cache_busca(const FuncionCache *c, const PdfObj *obj) {
+static size_t cache_hash(const PdfObj *obj) {
+    uint64_t h = ((uint64_t)(uintptr_t)obj >> 4) * UINT64_C(11400714819323198485);
+    return (size_t)((h >> 52) & (COLOR_FUNC_HT_CAP - 1u));
+}
+
+static void cache_ht_pon(FuncionCache *c, const PdfObj *obj, Funcion *fn) {
+    size_t idx = cache_hash(obj);
+    size_t paso;
+    for (paso = 0; paso < COLOR_FUNC_HT_CAP; paso++) {
+        size_t pos = (idx + paso) & (COLOR_FUNC_HT_CAP - 1u);
+        if (!c->ht[pos].obj || c->ht[pos].obj == obj) {
+            c->ht[pos].obj = obj;
+            c->ht[pos].fn = fn;
+            return;
+        }
+    }
+}
+
+static Funcion *cache_busca(FuncionCache *c, const PdfObj *obj) {
     int i;
     if (!c || !obj) return NULL;
+    if (c->ultimo_obj == obj) return c->ultimo_fn;
+    if (c->ht) {
+        size_t idx = cache_hash(obj);
+        size_t paso;
+        for (paso = 0; paso < COLOR_FUNC_HT_CAP; paso++) {
+            size_t pos = (idx + paso) & (COLOR_FUNC_HT_CAP - 1u);
+            if (!c->ht[pos].obj) return NULL;
+            if (c->ht[pos].obj == obj) {
+                c->ultimo_obj = obj;
+                c->ultimo_fn = c->ht[pos].fn;
+                return c->ht[pos].fn;
+            }
+        }
+        return NULL;
+    }
     for (i = 0; i < c->n; i++) {
-        if (c->v[i].obj == obj) return c->v[i].fn;
+        if (c->v[i].obj == obj) {
+            c->ultimo_obj = obj;
+            c->ultimo_fn = c->v[i].fn;
+            return c->v[i].fn;
+        }
     }
     return NULL;
 }
@@ -796,6 +901,20 @@ static int cache_pon(FuncionCache *c, const PdfObj *obj, Funcion *fn) {
     FuncionMemo *nv;
     int ncap;
     if (!c || !obj || !fn) return 0;
+    c->ultimo_obj = obj;
+    c->ultimo_fn = fn;
+    if (!c->ht && c->n >= 16) {
+        c->ht = calloc(COLOR_FUNC_HT_CAP, sizeof *c->ht);
+        if (c->ht) {
+            int i;
+            for (i = 0; i < c->n; i++) cache_ht_pon(c, c->v[i].obj, c->v[i].fn);
+        }
+    }
+    if (c->ht) {
+        cache_ht_pon(c, obj, fn);
+        c->n++;
+        return 1;
+    }
     if (c->n >= c->cap) {
         ncap = c->cap ? c->cap * 2 : 16;
         if (ncap < c->cap) return 0;
@@ -810,10 +929,75 @@ static int cache_pon(FuncionCache *c, const PdfObj *obj, Funcion *fn) {
     return 1;
 }
 
+static void cache_leer_floats(PdfDoc *d, FuncionCache *c, const PdfObj *arr,
+                              float **out_v, int *out_n, FuncionFloats **out_comp) {
+    FloatsCacheNode *it;
+    float *vals;
+    int nl = 0;
+    if (!arr) return;
+    if (c) {
+        for (it = c->floats; it; it = it->sig) {
+            if (it->obj == arr) {
+                it->fl->refs++;
+                *out_comp = it->fl;
+                *out_v = it->fl->v;
+                *out_n = it->fl->n;
+                return;
+            }
+        }
+    }
+    vals = numeros_array(d, arr, &nl);
+    if (!vals) return;
+    if (c) {
+        FloatsCacheNode *node = calloc(1, sizeof *node);
+        FuncionFloats *fl = node ? calloc(1, sizeof *fl) : NULL;
+        if (node && fl) {
+            fl->refs = 2;
+            fl->n = nl;
+            fl->v = vals;
+            node->obj = arr;
+            node->fl = fl;
+            node->sig = c->floats;
+            c->floats = node;
+            *out_comp = fl;
+            *out_v = vals;
+            *out_n = nl;
+            return;
+        }
+        free(fl);
+        free(node);
+    }
+    *out_comp = NULL;
+    *out_v = vals;
+    *out_n = nl;
+}
+
 static void cache_libre(FuncionCache *c) {
+    SubsCacheNode *sc;
+    FloatsCacheNode *fc;
     if (!c) return;
+    sc = c->subs;
+    while (sc) {
+        SubsCacheNode *sig = sc->sig;
+        funcion_subs_libre(sc->subs);
+        free(sc);
+        sc = sig;
+    }
+    fc = c->floats;
+    while (fc) {
+        FloatsCacheNode *sig = fc->sig;
+        funcion_floats_libre(fc->fl);
+        free(fc);
+        fc = sig;
+    }
+    free(c->ht);
     free(c->v);
     c->v = NULL;
+    c->ht = NULL;
+    c->subs = NULL;
+    c->floats = NULL;
+    c->ultimo_obj = NULL;
+    c->ultimo_fn = NULL;
     c->n = c->cap = 0;
 }
 
@@ -959,6 +1143,7 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o, int profundidad,
     } else if (tipo == 3) {
         const PdfObj *fs = obj_clave(d, o, "Functions");
         int k = obj_largo(fs);
+        SubsCacheNode *sc = NULL;
         int i;
         if (k < 1) {
             funcion_libre(f);
@@ -968,22 +1153,74 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o, int profundidad,
         // por FUNCION_NODOS_MAX mediante la caché del DAG (p. ej. 6000
         // referencias a 2 subfunciones).
         if (k > 65536) k = 65536;
-        f->subs = calloc((size_t)k, sizeof *f->subs);
-        if (!f->subs) {
-            funcion_libre(f);
-            return NULL;
+        if (cache) {
+            for (sc = cache->subs; sc; sc = sc->sig) {
+                if (sc->obj == fs && sc->n == k) break;
+            }
         }
-        f->n_subs = k;
-        for (i = 0; i < k; i++)
-            f->subs[i] = funcion_pdf(d, obj_indice(d, fs, i), profundidad + 1, &esta,
-                                     nodos, cache);
+        if (sc) {
+            if (sc->cargando) {
+                funcion_libre(f);
+                return NULL;
+            }
+            sc->subs->refs++;
+            f->subs_comp = sc->subs;
+            f->subs = sc->subs->v;
+            f->n_subs = k;
+        } else {
+            SubsCacheNode *node = cache ? calloc(1, sizeof *node) : NULL;
+            FuncionSubs *s = node ? calloc(1, sizeof *s) : NULL;
+            Funcion **v = calloc((size_t)k, sizeof *v);
+            const PdfObj *prev_el = NULL;
+            Funcion *prev_fn = NULL;
+            int hay_prev = 0;
+            if (!v || (cache && (!node || !s))) {
+                free(v);
+                free(s);
+                free(node);
+                funcion_libre(f);
+                return NULL;
+            }
+            if (cache) {
+                s->refs = 2;
+                s->n = k;
+                s->v = v;
+                node->obj = fs;
+                node->n = k;
+                node->cargando = 1;
+                node->subs = s;
+                node->sig = cache->subs;
+                cache->subs = node;
+                f->subs_comp = s;
+            }
+            f->subs = v;
+            f->n_subs = k;
+            for (i = 0; i < k; i++) {
+                const PdfObj *el = obj_indice(d, fs, i);
+                if (hay_prev && el == prev_el) {
+                    if (prev_fn) prev_fn->refs++;
+                    v[i] = prev_fn;
+                } else {
+                    Funcion *h = el ? funcion_pdf(d, el, profundidad + 1, &esta,
+                                                  nodos, cache)
+                                    : NULL;
+                    v[i] = h;
+                    prev_el = el;
+                    prev_fn = h;
+                    hay_prev = 1;
+                }
+            }
+            if (node) node->cargando = 0;
+        }
         if (f->subs[0]) {
             f->n = f->subs[0]->n;
             f->m = f->subs[0]->m;
         }
         leer_dominio(d, f, o);
-        f->limites = numeros_array(d, obj_clave(d, o, "Bounds"), &f->n_limites);
-        f->codificar = numeros_array(d, obj_clave(d, o, "Encode"), &f->n_codificar);
+        cache_leer_floats(d, cache, obj_clave(d, o, "Bounds"),
+                          &f->limites, &f->n_limites, &f->limites_comp);
+        cache_leer_floats(d, cache, obj_clave(d, o, "Encode"),
+                          &f->codificar, &f->n_codificar, &f->codificar_comp);
         f->decodificar = numeros_array(d, obj_clave(d, o, "Decode"), &f->n_decodificar);
     } else {
         int nr = 0;
