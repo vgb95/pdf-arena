@@ -1009,11 +1009,11 @@ static void prueba_wt2_060(void) {
             "/Pattern cs /P1 scn q 80 0 0 80 10 10 cm /IM1 Do Q";
         const char *extras[3] = {
             "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>",
-            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
-            "/Extend [true true] /Function << /FunctionType 2 /Domain [0 1] "
-            "/C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>",
-            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 "
-            "/BitsPerComponent 1 /ImageMask true /Length 1 >>\nstream\n\x40\nendstream",
+            ("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+             "/Extend [true true] /Function << /FunctionType 2 /Domain [0 1] "
+             "/C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"),
+            ("<< /Type /XObject /Subtype /Image /Width 2 /Height 1 "
+             "/BitsPerComponent 1 /ImageMask true /Length 1 >>\nstream\n\x40\nendstream"),
         };
         pdf_con_objetos(&b, "0 0 100 100",
                         "/Pattern << /P1 5 0 R >> /XObject << /IM1 7 0 R >>",
@@ -2004,6 +2004,160 @@ static void prueba_v090_wt1(void) {
     }
 }
 
+static void prueba_v090_wt2(void) {
+    // 1. mosaico_cs_a_negro: /DeviceRGB cs debe reiniciar el color a negro (0,0,0).
+    {
+        Buf b = {0};
+        const char *pat = "1 0 0 rg /DeviceRGB cs 0 0 10 10 re f";
+        char o5[256];
+        snprintf(o5, sizeof o5,
+                 "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 "
+                 "/BBox [0 0 10 10] /XStep 10 /YStep 10 /Length %zu >>\n"
+                 "stream\n%s\nendstream",
+                 strlen(pat), pat);
+        const char *extras[1] = {o5};
+        pdf_con_objetos(&b, "0 0 40 40", "/Pattern << /P1 5 0 R >>",
+                        "1 1 1 rg 0 0 40 40 re f /Pattern cs /P1 scn 0 0 40 40 re f",
+                        extras, 1);
+        Lienzo *lz = renderizar_pdf(&b, 40, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt2 mosaico_cs_a_negro: lienzo");
+        if (lz) {
+            const uint8_t *p = lienzo_datos_const(lz) + (20 * lienzo_paso(lz)) + 20 * 4;
+            COMPROBAR(p[0] < 10 && p[1] < 10 && p[2] < 10,
+                      "wt2 mosaico_cs_a_negro rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 2. mosaico_diferencia: /BM /Difference dentro de patrón de mosaico sobre fondo.
+    {
+        Buf b = {0};
+        const char *pat = "/D gs 1 1 1 rg 0 0 20 20 re f";
+        char o5[320];
+        snprintf(o5, sizeof o5,
+                 "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 "
+                 "/BBox [0 0 20 20] /XStep 20 /YStep 20 "
+                 "/Resources << /ExtGState << /D << /BM /Difference >> >> >> "
+                 "/Length %zu >>\nstream\n%s\nendstream",
+                 strlen(pat), pat);
+        const char *extras[1] = {o5};
+        pdf_con_objetos(&b, "0 0 40 40", "/Pattern << /P1 5 0 R >>",
+                        "1 0 0 rg 0 0 40 40 re f /Pattern cs /P1 scn 0 0 40 40 re f",
+                        extras, 1);
+        Lienzo *lz = renderizar_pdf(&b, 40, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt2 mosaico_diferencia: lienzo");
+        if (lz) {
+            // Difference(rojo=(1,0,0), blanco=(1,1,1)) = cian=(0,1,1).
+            const uint8_t *p = lienzo_datos_const(lz) + (20 * lienzo_paso(lz)) + 20 * 4;
+            COMPROBAR(p[0] < 20 && p[1] > 235 && p[2] > 235,
+                      "wt2 mosaico_diferencia rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 3. patron_sombreado_multiply: PatternType 2 con /ExtGState << /BM /Multiply >>.
+    {
+        Buf b = {0};
+        const char *extras[2] = {
+            ("<< /Type /Pattern /PatternType 2 /Shading 6 0 R "
+             "/ExtGState << /BM /Multiply >> >>"),
+            ("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 40 0] "
+             "/Extend [true true] /Function << /FunctionType 2 /Domain [0 1] "
+             "/C0 [0 1 0] /C1 [0 1 0] /N 1 >> >>"),
+        };
+        pdf_con_objetos(&b, "0 0 40 40", "/Pattern << /P1 5 0 R >>",
+                        "1 0 0 rg 0 0 40 40 re f /Pattern cs /P1 scn 0 0 40 40 re f",
+                        extras, 2);
+        Lienzo *lz = renderizar_pdf(&b, 40, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt2 patron_sombreado_multiply: lienzo");
+        if (lz) {
+            // Multiply(rojo=(1,0,0), verde=(0,1,0)) = negro=(0,0,0).
+            const uint8_t *p = lienzo_datos_const(lz) + (20 * lienzo_paso(lz)) + 20 * 4;
+            COMPROBAR(p[0] < 20 && p[1] < 20 && p[2] < 20,
+                      "wt2 patron_sombreado_multiply rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 4. screen_en_cmyk: grupo aislado /DeviceCMYK con Screen(K=1, C=1) -> blanco.
+    {
+        Buf b = {0};
+        const char *fstr =
+            "0 0 0 1 k 0 0 40 40 re f "
+            "/S gs 1 0 0 0 k 0 0 40 40 re f";
+        char o5[384];
+        snprintf(o5, sizeof o5,
+                 "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] "
+                 "/Group << /S /Transparency /CS /DeviceCMYK /I true >> "
+                 "/Resources << /ExtGState << /S << /BM /Screen >> >> >> "
+                 "/Length %zu >>\nstream\n%s\nendstream",
+                 strlen(fstr), fstr);
+        const char *extras[1] = {o5};
+        pdf_con_objetos(&b, "0 0 40 40",
+                        "/XObject << /F 5 0 R >> /ExtGState << /A << /ca 0.5 >> >>",
+                        "0 0 0 rg 0 0 40 40 re f /A gs /F Do",
+                        extras, 1);
+        Lienzo *lz = renderizar_pdf(&b, 40, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt2 screen_en_cmyk: lienzo");
+        if (lz) {
+            // Fondo negro (0,0,0) + blanco (255,255,255) con ca=0.5 -> ~128.
+            const uint8_t *p = lienzo_datos_const(lz) + (20 * lienzo_paso(lz)) + 20 * 4;
+            COMPROBAR(p[0] > 110 && p[0] < 145 && p[1] > 110 && p[2] > 110,
+                      "wt2 screen_en_cmyk rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 5. remate_cuadrado_esquina: remate cuadrado (2 J) en esquina a 45 grados.
+    {
+        Buf b = {0};
+        const char *cont =
+            "1 1 1 rg 0 0 40 40 re f "
+            "0 0 0 RG 2 J 20 w 0 0 m 20 20 l S";
+        pdf_con_objetos(&b, "0 0 40 40", "", cont, NULL, 0);
+        Lienzo *lz = renderizar_pdf(&b, 40, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt2 remate_cuadrado_esquina: lienzo");
+        if (lz) {
+            const uint8_t *p = lienzo_datos_const(lz) + (39 * lienzo_paso(lz)) + 0 * 4;
+            COMPROBAR(p[0] < 20 && p[1] < 20 && p[2] < 20,
+                      "wt2 remate_cuadrado_esquina rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 6. trazo_repasado: segmentos idénticos repetidos en un solo S se pintan una vez.
+    {
+        Buf b = {0};
+        Buf cbuf = {0};
+        b_texto(&cbuf, "1 1 1 rg 0 0 60 60 re f /H gs 0 0 0 RG 1 w ");
+        for (int rep = 0; rep < 6; rep++) {
+            for (int k = 0; k < 20; k++) {
+                b_printf(&cbuf, "5 %d m 55 %d l ", 5 + k * 2, 5 + k * 2);
+            }
+        }
+        b_texto(&cbuf, "S");
+        const char *extras[1] = {"<< /CA 0.5 >>"};
+        pdf_con_objetos(&b, "0 0 60 60", "/ExtGState << /H 5 0 R >>",
+                        cbuf.p, extras, 1);
+        free(cbuf.p);
+        Lienzo *lz = renderizar_pdf(&b, 60, 60);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt2 trazo_repasado: lienzo");
+        if (lz) {
+            // y=15 (PDF) -> row = 60 - 1 - 15 = 44 (o ~45), con alfa 0.5 sobre blanco -> gris ~128.
+            const uint8_t *p = lienzo_datos_const(lz) + (44 * lienzo_paso(lz)) + 30 * 4;
+            COMPROBAR(p[0] > 90 && p[0] < 165,
+                      "wt2 trazo_repasado rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+}
+
 int main(void) {
     prueba_conversion();
     prueba_mascara_de_grupo();
@@ -2019,6 +2173,7 @@ int main(void) {
     prueba_regresiones_v080();
     prueba_wave5_wt2();
     prueba_v090_wt1();
+    prueba_v090_wt2();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

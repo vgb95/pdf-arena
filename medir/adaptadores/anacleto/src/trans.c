@@ -1335,3 +1335,95 @@ Transparencia trans_estado(void) {
     t.aislado = 0;
     return t;
 }
+
+static inline float clamp01_f(float v) {
+    return v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
+}
+
+void trans_componer_cmyk(uint8_t *dst_cmyka, int dst_w, int dst_h,
+                         const LienzoTrans *src_rgba, int x, int y,
+                         ModoFusion modo, float alfa,
+                         const MascaraSuave *mascara) {
+    if (!dst_cmyka || dst_w <= 0 || dst_h <= 0 || !lienzo_valido(src_rgba)) return;
+    if (!(alfa > 0.f)) return;
+    if (alfa > 1.f) alfa = 1.f;
+    if ((unsigned)modo >= (unsigned)TRANS_MODO_N) modo = TRANS_NORMAL;
+
+    int x0 = x < 0 ? -x : 0;
+    int y0 = y < 0 ? -y : 0;
+    int x1 = x + src_rgba->ancho > dst_w ? dst_w - x : src_rgba->ancho;
+    int y1 = y + src_rgba->alto > dst_h ? dst_h - y : src_rgba->alto;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    const float inv255 = 1.f / 255.f;
+    for (int sy = y0; sy < y1; sy++) {
+        const uint8_t *srow = src_rgba->datos + (ptrdiff_t)sy * src_rgba->zancada;
+        uint8_t *drow = dst_cmyka + (size_t)(y + sy) * (size_t)dst_w * 5u;
+        const uint8_t *mrow = (mascara && mascara->datos && sy < mascara->alto)
+                                  ? mascara->datos + (ptrdiff_t)sy * mascara->zancada
+                                  : NULL;
+        for (int sx = x0; sx < x1; sx++) {
+            const uint8_t *sp = srow + (ptrdiff_t)sx * 4;
+            unsigned raw_a = sp[3];
+            if (raw_a == 0u) continue;
+            float ma = 1.f;
+            if (mascara && mascara->datos) {
+                if (!mrow || sx >= mascara->ancho) continue;
+                unsigned mv = mrow[sx];
+                if (mv == 0u) continue;
+                ma = (float)mv * inv255;
+            }
+            float as = (float)raw_a * inv255 * alfa * ma;
+            if (!(as > 0.f)) continue;
+            if (as > 1.f) as = 1.f;
+
+            // Despremultiplicar fuente a sRGB recto.
+            float inv_a = 1.f / (float)raw_a;
+            float r = clamp01_f((float)sp[0] * inv_a);
+            float g = clamp01_f((float)sp[1] * inv_a);
+            float b = clamp01_f((float)sp[2] * inv_a);
+
+            // Conversión RGB -> CMYK por UCR exacto.
+            float k = 1.f - fmaxf(r, fmaxf(g, b));
+            float s[4] = {0.f, 0.f, 0.f, k};
+            if (k < 1.f) {
+                float inv_k = 1.f / (1.f - k);
+                s[0] = clamp01_f((1.f - r - k) * inv_k);
+                s[1] = clamp01_f((1.f - g - k) * inv_k);
+                s[2] = clamp01_f((1.f - b - k) * inv_k);
+            }
+
+            uint8_t *dp = drow + (size_t)(x + sx) * 5u;
+            unsigned raw_ab = dp[4];
+            if (raw_ab == 0u) {
+                for (int i = 0; i < 4; i++)
+                    dp[i] = (uint8_t)(s[i] * 255.f + 0.5f);
+                dp[4] = (uint8_t)(as * 255.f + 0.5f);
+                continue;
+            }
+            float ab = (float)raw_ab * inv255;
+            float ao = as + ab * (1.f - as);
+            if (!(ao > 0.f)) {
+                dp[0] = dp[1] = dp[2] = dp[3] = dp[4] = 0;
+                continue;
+            }
+            float inv_ao = 1.f / ao;
+            float w_b = (1.f - as) * ab;
+            float w_s = (1.f - ab) * as;
+            float w_bs = ab * as;
+            for (int i = 0; i < 4; i++) {
+                float bi = (float)dp[i] * inv255;
+                float ri;
+                if (modo == TRANS_NORMAL) {
+                    ri = s[i];
+                } else {
+                    // ISO 32000-1 §11.3.5.1: mezcla sustractiva para CMYK.
+                    ri = clamp01_f(1.f - fusion_canal(modo, 1.f - bi, 1.f - s[i]));
+                }
+                float co = clamp01_f((w_b * bi + w_s * s[i] + w_bs * ri) * inv_ao);
+                dp[i] = (uint8_t)(co * 255.f + 0.5f);
+            }
+            dp[4] = (uint8_t)(clamp01_f(ao) * 255.f + 0.5f);
+        }
+    }
+}

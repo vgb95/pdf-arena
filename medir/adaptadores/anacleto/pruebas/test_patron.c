@@ -670,6 +670,30 @@ static void prueba_mosaico_marca_lejos(void) {
     patron_libre(p);
 }
 
+static void prueba_profundidad_200(void) {
+    enum { NIVELES = 200 };
+    Patron *cadena[NIVELES];
+    for (int k = 0; k < NIVELES; k++) {
+        cadena[k] = patron_nuevo();
+        COMPRUEBA(cadena[k] != NULL);
+        patron_bbox(cadena[k], (Rect){0, 0, 10, 10});
+        patron_paso(cadena[k], 10, 10);
+    }
+    for (int k = 0; k + 1 < NIVELES; k++)
+        COMPRUEBA(patron_hijo(cadena[k], "A", cadena[k + 1], 1.0) == 0);
+
+    Registro r = {0};
+    PintorPatron *pp = pintor_patron_nuevo(256);
+    COMPRUEBA(pp != NULL);
+    ContextoReentrada c = {pp, &r};
+    patron_pintar(pp, cadena[0], matriz_identidad(), (Rect){0, 0, 10, 10},
+                  pinta_siguiente, &c);
+    COMPRUEBA(r.nceldas == NIVELES);
+
+    pintor_patron_libre(pp);
+    for (int k = 0; k < NIVELES; k++) patron_libre(cadena[k]);
+}
+
 // ------------------------------------------------------------------ main
 
 int main(void) {
@@ -688,6 +712,7 @@ int main(void) {
     prueba_cache_media();
     prueba_anidamiento();
     prueba_limite_profundidad();
+    prueba_profundidad_200();
     prueba_ciclo();
     prueba_presupuesto_anidado();
     prueba_babel();

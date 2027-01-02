@@ -205,6 +205,15 @@ void trans_pon_mascara(EntrePaso *paso, const MascaraSuave *mascara);
 // Compone el grupo sobre `destino` en (x, y), sin liberarlo.
 void trans_componer(LienzoTrans *destino, const EntrePaso *paso, int x, int y);
 
+// Compone una fuente RGBA premultiplicada (convertida a CMYKA por UCR exacto)
+// sobre un búfer CMYKA de 5 bytes/píxel (C, M, Y, K sin premultiplicar y A en
+// 0..255) aplicando mezcla sustractiva (ISO 32000-1 §11.3.5.1):
+// r_i = 1 - B_add(1 - b_i, 1 - s_i).
+void trans_componer_cmyk(uint8_t *dst_cmyka, int dst_w, int dst_h,
+                         const LienzoTrans *src_rgba, int x, int y,
+                         ModoFusion modo, float alfa,
+                         const MascaraSuave *mascara);
+
 // Lo mismo con un destino en coma flotante, a través de un lienzo temporal en
 // coma flotante.
 void trans_componer_f(LienzoF *destino, const EntrePaso *paso, int x, int y);
