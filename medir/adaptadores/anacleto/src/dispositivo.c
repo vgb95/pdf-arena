@@ -478,6 +478,13 @@ typedef struct {
     const PdfObj *default_cs[3];
     int con_mascara;
     uint32_t rgba_mask;
+    int tiene_sig;
+    uint64_t sig_hash;
+    int64_t sig_w, sig_h;
+    int sig_bpc;
+    uint32_t sig_cs_filt;
+    const uint8_t *sig_raw;
+    size_t sig_raw_n;
     ImagenReducida red;
     uint64_t lru;
     int valido;
@@ -7195,7 +7202,10 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     Matriz base_texto = matriz_mul(t->matriz, e->ctm);
     double s1 = base_texto.a * base_texto.a + base_texto.b * base_texto.b;
     double s2 = base_texto.c * base_texto.c + base_texto.d * base_texto.d;
-    if (s1 < 0.04 && s2 < 0.04) return;
+    if (s1 < 0.04 && s2 < 0.04) {
+        double smax = s1 > s2 ? s1 : s2;
+        if (t->n <= 32u && (double)t->n * smax < 0.0005) return;
+    }
     Rect recorte_op = recorte_operacion(d, e, clip);
     if (rect_vacio_p(recorte_op)) return;
 
@@ -7257,7 +7267,7 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
     int wmode = (compuesta && fg) ? fg->wmode : 0;
 
     int usar_glifo_cache = (fg != NULL && rellena && !traza && !recorta &&
-                            clip_rect && !aislar_el && d->destino &&
+                            clip_rect && !aislar_el && !texto_subpx && d->destino &&
                             lienzo_formato(d->destino) == LIENZO_U8);
     int usar_glifo_cache_trazo = (fg != NULL && traza && !recorta &&
                                   clip_rect && !aislar_el &&
@@ -7318,9 +7328,11 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                                 &gk, &ix_c, &iy_c, &fx_c, &fy_c)) {
                 const GlifoBit *ent = &fg->glifos_cache[glifo_bit_slot(&gk)];
                 if (ent->ocupado == 1 && glifo_bit_igual(&ent->key, &gk)) {
-                    if (ent->alfa)
+                    if (ent->alfa) {
+                        if (d->glifo_sub_activo) glifo_sub_flush(d);
                         glifo_bit_blit(d, ent, ix_c, iy_c, recorte_op, c_relleno,
                                        &sucio_texto);
+                    }
                     avance += ent->avance + tc_em + ((paso == 1 && t->cadena[i] == 0x20) ? tw_em : 0.0);
                     i += (size_t)paso;
                     continue;
@@ -7500,9 +7512,11 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                                         &gk, &ix_c, &iy_c, &fx_c, &fy_c)) {
                         const GlifoBit *ent = &fg->glifos_cache[glifo_bit_slot(&gk)];
                         if (ent->ocupado == 1 && glifo_bit_igual(&ent->key, &gk)) {
-                            if (ent->alfa)
+                            if (ent->alfa) {
+                                if (d->glifo_sub_activo) glifo_sub_flush(d);
                                 glifo_bit_blit(d, ent, ix_c, iy_c, recorte_op, c_relleno,
                                                &sucio_texto);
+                            }
                             avance_y += wy + tc_em + ((paso == 1 && t->cadena[i] == 0x20) ? tw_em : 0.0);
                             i += (size_t)paso;
                             continue;
@@ -7520,9 +7534,11 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                     av = fuente_avance_gid(f, gid);
                     if (!(av > 0)) av = 1.0;
                 }
-                cache_id = (uint32_t)gid;
+                int gid_canon = fuente_gid_canonico(f, gid);
+                cache_id = (uint32_t)gid_canon;
                 cache_tipo = 1;
-                cache_ok_id = (gid >= 0);
+                cache_ok_id = (gid_canon >= 0);
+                fast_key_ok = 0;
                 if (wmode) {
                     vx = av * 500.0;
                     vy = fg ? fg->dw2[0] : 880.0;
@@ -7532,8 +7548,9 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                     vy /= 1000.0;
                     wy /= 1000.0;
                 }
-                if (usar_glifo_cache && wmode && cache_ok_id && fg->glifos_cache) {
-                    Matriz gm_c = matriz_mul(traslacion(avance - vx, avance_y - vy), base_texto);
+                if (usar_glifo_cache && cache_ok_id && fg->glifos_cache) {
+                    Matriz gm_c = wmode ? matriz_mul(traslacion(avance - vx, avance_y - vy), base_texto)
+                                        : matriz_mul(traslacion(avance, 0), base_texto);
                     GlifoBitKey gk;
                     int ix_c = 0, iy_c = 0;
                     double fx_c = 0.0, fy_c = 0.0;
@@ -7541,10 +7558,15 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                                         &gk, &ix_c, &iy_c, &fx_c, &fy_c)) {
                         const GlifoBit *ent = &fg->glifos_cache[glifo_bit_slot(&gk)];
                         if (ent->ocupado == 1 && glifo_bit_igual(&ent->key, &gk)) {
-                            if (ent->alfa)
+                            if (ent->alfa) {
+                                if (d->glifo_sub_activo) glifo_sub_flush(d);
                                 glifo_bit_blit(d, ent, ix_c, iy_c, recorte_op, c_relleno,
                                                &sucio_texto);
-                            avance_y += wy + tc_em + ((paso == 1 && t->cadena[i] == 0x20) ? tw_em : 0.0);
+                            }
+                            if (wmode)
+                                avance_y += wy + tc_em + ((paso == 1 && t->cadena[i] == 0x20) ? tw_em : 0.0);
+                            else
+                                avance += av + tc_em + ((paso == 1 && t->cadena[i] == 0x20) ? tw_em : 0.0);
                             i += (size_t)paso;
                             continue;
                         }
@@ -7572,20 +7594,16 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
             }
             int resuelto_vacio = 0;
             if (gn) {
-                // El nombre de /Differences manda: pasa directo (incluye /g<N>)
-                // solo en fuentes propias; en respaldo no se indexan GIDs ajenos.
                 int u_gn = nombre_glifo_a_unicode(gn);
                 if (!(fg && fg->es_fallback && u_gn < 0))
                     res = fuente_glifo_nombre(f, gn, &g, &caja);
                 else
                     res = 0;
-                if (res <= 0) {
-                    if (u_gn >= 0) {
-                        unicode = u_gn;
-                        if (!(fg && fg->es_fallback &&
-                              (u_gn == ' ' || u_gn == '\t' || u_gn == '\n' || u_gn == '\r')))
-                            res = fuente_glifo(f, u_gn, &g, &caja);
-                    }
+                if (u_gn >= 0) unicode = u_gn;
+                if (res <= 0 && (fg && fg->es_fallback)) {
+                    if (u_gn >= 0 && u_gn != ' ' && u_gn != '\t' &&
+                        u_gn != '\n' && u_gn != '\r')
+                        res = fuente_glifo(f, u_gn, &g, &caja);
                 }
                 if (res <= 0 && (strcmp(gn, "space") == 0 || strcmp(gn, ".notdef") == 0)) {
                     resuelto_vacio = 1;
@@ -7595,8 +7613,6 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                         if (gid_s > 0) {
                             res = fuente_glifo_gid(f, gid_s, &g, &caja);
                             if (res <= 0) resuelto_vacio = 1;
-                        } else {
-                            res = fuente_glifo(f, unicode, &g, &caja);
                         }
                     } else if (u_gn < 0 && unicode >= 0 &&
                                unicode != ' ' && unicode != '\t' &&
@@ -7645,11 +7661,13 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
         Matriz gm = wmode ? matriz_mul(traslacion(avance - vx, avance_y - vy), base_texto)
                           : matriz_mul(traslacion(avance, 0), base_texto);
         if (res <= 0) {
-            if (fast_key_ok) {
+            if (usar_glifo_cache && (fast_key_ok || (cache_ok_id && cache_tipo == 1))) {
+                uint32_t kid = fast_key_ok ? fast_key_id : cache_id;
+                uint8_t ktipo = fast_key_ok ? 3 : cache_tipo;
                 GlifoBitKey gk;
                 int ix_c = 0, iy_c = 0;
                 double fx_c = 0.0, fy_c = 0.0;
-                if (glifo_key_armar(fast_key_id, 3, gm, d->origen,
+                if (glifo_key_armar(kid, ktipo, gm, d->origen,
                                     &gk, &ix_c, &iy_c, &fx_c, &fy_c))
                     glifo_bit_guardar_vacio(d, fg, &gk, av);
             }
@@ -7708,12 +7726,14 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                                             rellena ? c_relleno : c_trazo);
                             }
                         } else if (!clip_rect && !aislar_el) {
+                            if (d->glifo_sub_activo) glifo_sub_flush(d);
                             OpGlifoCtx og = {&g, gm_draw, recorte, c_relleno, c_trazo,
                                              rellena, traza, syn_bold, grosor_px, extremo_t,
                                              union_t, inglete_t};
                             operar_con_mascara_o_ko(d, e, clip, recorte, 1, 0,
                                                     1.0f, op_glifo_cb, &og);
                         } else if (aislar_el) {
+                            if (d->glifo_sub_activo) glifo_sub_flush(d);
                             if (rellena) {
                                 Color cr = {c_relleno.r, c_relleno.g, c_relleno.b, 1.0f};
                                 float op = c_relleno.a < 0.0f ? 0.0f : (c_relleno.a > 1.0f ? 1.0f : c_relleno.a);
@@ -7731,6 +7751,7 @@ static void texto(void *base, const Texto *t, const Clip *clip) {
                                                         op, op_glifo_cb, &og);
                             }
                         } else {
+                            if (d->glifo_sub_activo) glifo_sub_flush(d);
                             int pintado_cache = 0;
                             if (usar_glifo_cache && (fast_key_ok || cache_ok_id)) {
                                 uint32_t kid = fast_key_ok ? fast_key_id : cache_id;
@@ -7952,8 +7973,13 @@ static void funcion_eval(const FuncionPdf *f, const double *in, int n_in, double
         }
         case 3: {
             if (f->n_hijos < 1 || !f->hijos || !f->limites || !f->codifica_hijos) break;
-            int k = 0;
-            while (k < f->n_hijos - 1 && x[0] >= f->limites[k]) k++;
+            int lo = 0, hi = f->n_hijos - 1;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (x[0] >= f->limites[mid]) lo = mid + 1;
+                else hi = mid;
+            }
+            int k = lo;
             double inf = k == 0 ? f->dominio[0] : f->limites[k - 1];
             double sup = k == f->n_hijos - 1 ? f->dominio[1] : f->limites[k];
             double t = sup != inf ? (x[0] - inf) / (sup - inf) : 0;
@@ -7995,7 +8021,7 @@ static uint8_t *flujo_guardar(SombraPdf *sp, const PdfObj *obj, size_t *n) {
 
 #define FUNCION_PROFUNDIDAD 16
 #define FUNCION_NODOS_MAX 2048
-#define FUNCION_HIJOS_MAX 1024
+#define FUNCION_HIJOS_MAX 65536
 
 static FuncionPdf *funcion_pdf(PdfDoc *doc, const PdfObj *obj, SombraPdf *sp,
                                int profundidad);
@@ -8812,6 +8838,113 @@ static void img_cache_limpiar(DispositivoAnacleto *d) {
     d->img_cache_orden = 0;
 }
 
+static uint32_t img_cs_code(const char *nm) {
+    if (!nm) return 0u;
+    if (strcmp(nm, "DeviceGray") == 0 || strcmp(nm, "G") == 0) return 1u;
+    if (strcmp(nm, "DeviceRGB") == 0 || strcmp(nm, "RGB") == 0) return 2u;
+    if (strcmp(nm, "DeviceCMYK") == 0 || strcmp(nm, "CMYK") == 0) return 3u;
+    return 0u;
+}
+
+static uint32_t img_filt_code(const char *nm) {
+    if (!nm) return 0u;
+    if (strcmp(nm, "FlateDecode") == 0 || strcmp(nm, "Fl") == 0) return 1u;
+    if (strcmp(nm, "DCTDecode") == 0 || strcmp(nm, "DCT") == 0) return 2u;
+    if (strcmp(nm, "JPXDecode") == 0) return 3u;
+    if (strcmp(nm, "ASCII85Decode") == 0 || strcmp(nm, "A85") == 0) return 4u;
+    if (strcmp(nm, "ASCIIHexDecode") == 0 || strcmp(nm, "AHx") == 0) return 5u;
+    if (strcmp(nm, "RunLengthDecode") == 0 || strcmp(nm, "RL") == 0) return 6u;
+    if (strcmp(nm, "LZWDecode") == 0 || strcmp(nm, "LZW") == 0) return 7u;
+    if (strcmp(nm, "CCITTFaxDecode") == 0 || strcmp(nm, "CCF") == 0) return 8u;
+    return 0u;
+}
+
+static uint64_t img_fnv1a_bytes(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static int img_content_sig(PdfDoc *doc, const PdfObj *obj,
+                           uint64_t *hash_out, int64_t *w_out, int64_t *h_out,
+                           int *bpc_out, uint32_t *cs_filt_out,
+                           const uint8_t **raw_out, size_t *raw_n_out) {
+    if (!obj) return 0;
+    const PdfObj *o = doc ? pdf_resolver(doc, obj) : obj;
+    if (!o) return 0;
+    if (pdf_bool(pdf_dict_get(o, "ImageMask"), 0)) return 0;
+    if (pdf_dict_get(o, "SMask") || pdf_dict_get(o, "Mask") ||
+        pdf_dict_get(o, "Decode") || pdf_dict_get(o, "DecodeParms") ||
+        pdf_dict_get(o, "DP"))
+        return 0;
+    const PdfObj *cs = pdf_dict_get(o, "ColorSpace");
+    if (doc && cs) cs = pdf_resolver(doc, cs);
+    if (cs && pdf_tipo(cs) == PDF_ARRAY) {
+        if (pdf_array_len(cs) != 1) return 0;
+        cs = pdf_array_get(cs, 0);
+        if (doc && cs) cs = pdf_resolver(doc, cs);
+    }
+    uint32_t cs_code = img_cs_code(cs ? pdf_nombre(cs) : NULL);
+    if (!cs_code) return 0;
+    const PdfObj *fl = pdf_dict_get(o, "Filter");
+    if (doc && fl) fl = pdf_resolver(doc, fl);
+    if (!fl) return 0;
+    uint32_t filt1 = 0u, filt2 = 0u, nfilt = 0u;
+    if (pdf_tipo(fl) == PDF_NOMBRE) {
+        filt1 = img_filt_code(pdf_nombre(fl));
+        if (!filt1) return 0;
+        nfilt = 1u;
+    } else if (pdf_tipo(fl) == PDF_ARRAY) {
+        int nf = pdf_array_len(fl);
+        if (nf < 1 || nf > 2) return 0;
+        const PdfObj *f0 = pdf_array_get(fl, 0);
+        if (doc && f0) f0 = pdf_resolver(doc, f0);
+        filt1 = img_filt_code(f0 ? pdf_nombre(f0) : NULL);
+        if (!filt1) return 0;
+        nfilt = 1u;
+        if (nf == 2) {
+            const PdfObj *f1 = pdf_array_get(fl, 1);
+            if (doc && f1) f1 = pdf_resolver(doc, f1);
+            filt2 = img_filt_code(f1 ? pdf_nombre(f1) : NULL);
+            if (!filt2) return 0;
+            nfilt = 2u;
+        }
+    } else {
+        return 0;
+    }
+    uint32_t cs_filt = cs_code | (filt1 << 4) | (filt2 << 12) | (nfilt << 20);
+    double sw_d = pdf_num(pdf_dict_get(o, "Width"), 0.0);
+    double sh_d = pdf_num(pdf_dict_get(o, "Height"), 0.0);
+    if (!(sw_d >= 1.0 && sh_d >= 1.0) || sw_d > 1e8 || sh_d > 1e8 ||
+        sw_d != floor(sw_d) || sh_d != floor(sh_d))
+        return 0;
+    double bpc_d = pdf_num(pdf_dict_get(o, "BitsPerComponent"), 8.0);
+    if (bpc_d < 1.0 || bpc_d > 16.0 || bpc_d != floor(bpc_d)) return 0;
+    int64_t sw = (int64_t)sw_d, sh = (int64_t)sh_d;
+    int bpc = (int)bpc_d;
+    size_t raw_n = 0;
+    const uint8_t *raw = pdf_stream_crudo(o, &raw_n);
+    if (!raw || raw_n == 0 || raw_n > (4u << 20)) return 0;
+    uint64_t h = UINT64_C(14695981039346656037);
+    h = img_fnv1a_bytes(h, &sw, sizeof sw);
+    h = img_fnv1a_bytes(h, &sh, sizeof sh);
+    h = img_fnv1a_bytes(h, &bpc, sizeof bpc);
+    h = img_fnv1a_bytes(h, &cs_filt, sizeof cs_filt);
+    h = img_fnv1a_bytes(h, &raw_n, sizeof raw_n);
+    h = img_fnv1a_bytes(h, raw, raw_n);
+    *hash_out = h;
+    *w_out = sw;
+    *h_out = sh;
+    *bpc_out = bpc;
+    *cs_filt_out = cs_filt;
+    *raw_out = raw;
+    *raw_n_out = raw_n;
+    return 1;
+}
+
 static const ImagenReducida *img_cache_buscar(DispositivoAnacleto *d, const PdfObj *obj,
                                               int ancho, int alto,
                                               const PdfObj *const def_cs[3],
@@ -8844,7 +8977,50 @@ static const ImagenReducida *img_cache_buscar(DispositivoAnacleto *d, const PdfO
             }
         }
     }
-    if (mejor_sl) mejor_sl->lru = ++d->img_cache_orden;
+    if (mejor_sl) {
+        mejor_sl->lru = ++d->img_cache_orden;
+        return mejor;
+    }
+    if (!con_mascara) {
+        uint64_t sig_hash = 0;
+        int64_t sw = 0, sh = 0;
+        int bpc = 0;
+        uint32_t cs_filt = 0;
+        const uint8_t *raw = NULL;
+        size_t raw_n = 0;
+        if (img_content_sig(d->doc, obj, &sig_hash, &sw, &sh, &bpc,
+                            &cs_filt, &raw, &raw_n)) {
+            for (int i = 0; i < IMAGEN_CACHE_SLOTS; i++) {
+                ImagenCacheSlot *sl = &d->img_cache[i];
+                if (!sl->valido || !sl->tiene_sig) continue;
+                if (sl->default_cs[0] != def_cs[0] || sl->default_cs[1] != def_cs[1] ||
+                    sl->default_cs[2] != def_cs[2] || sl->con_mascara != con_mascara ||
+                    sl->rgba_mask != rgba_mask)
+                    continue;
+                if (sl->sig_hash != sig_hash || sl->sig_w != sw || sl->sig_h != sh ||
+                    sl->sig_bpc != bpc || sl->sig_cs_filt != cs_filt ||
+                    sl->sig_raw_n != raw_n)
+                    continue;
+                if (sl->sig_raw != raw && memcmp(sl->sig_raw, raw, raw_n) != 0)
+                    continue;
+                if (sl->ancho == ancho && sl->alto == alto) {
+                    sl->lru = ++d->img_cache_orden;
+                    return &sl->red;
+                }
+                if (sl->ancho >= ancho && sl->alto >= alto &&
+                    (int64_t)sl->ancho <= (int64_t)ancho * 2 &&
+                    (int64_t)sl->alto <= (int64_t)alto * 2) {
+                    int64_t px = (int64_t)sl->ancho * (int64_t)sl->alto;
+                    if (!mejor || px < mejor_px) {
+                        mejor = &sl->red;
+                        mejor_sl = sl;
+                        mejor_px = px;
+                    }
+                }
+            }
+            if (mejor_sl) mejor_sl->lru = ++d->img_cache_orden;
+        }
+    }
     return mejor;
 }
 
@@ -8880,6 +9056,20 @@ static void img_cache_guardar(DispositivoAnacleto *d, const PdfObj *obj,
     sl->default_cs[2] = def_cs[2];
     sl->con_mascara = con_mascara;
     sl->rgba_mask = rgba_mask;
+    if (!con_mascara &&
+        img_content_sig(d->doc, obj, &sl->sig_hash, &sl->sig_w, &sl->sig_h,
+                        &sl->sig_bpc, &sl->sig_cs_filt, &sl->sig_raw, &sl->sig_raw_n)) {
+        sl->tiene_sig = 1;
+    } else {
+        sl->tiene_sig = 0;
+        sl->sig_hash = 0;
+        sl->sig_w = 0;
+        sl->sig_h = 0;
+        sl->sig_bpc = 0;
+        sl->sig_cs_filt = 0;
+        sl->sig_raw = NULL;
+        sl->sig_raw_n = 0;
+    }
     sl->red = *red;
     sl->lru = ++d->img_cache_orden;
     sl->valido = 1;

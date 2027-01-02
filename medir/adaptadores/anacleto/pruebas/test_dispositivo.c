@@ -2137,13 +2137,14 @@ static void prueba_v090_wt2(void) {
         b_texto(&cbuf, "1 1 1 rg 0 0 60 60 re f /H gs 0 0 0 RG 1 w ");
         for (int rep = 0; rep < 6; rep++) {
             for (int k = 0; k < 20; k++) {
-                b_printf(&cbuf, "5 %d m 55 %d l ", 5 + k * 2, 5 + k * 2);
+                b_printf(&cbuf, "5 %.1f m 55 %.1f l ", 5.5 + k * 2, 5.5 + k * 2);
             }
         }
         b_texto(&cbuf, "S");
+        b_datos(&cbuf, "\0", 1);
         const char *extras[1] = {"<< /CA 0.5 >>"};
         pdf_con_objetos(&b, "0 0 60 60", "/ExtGState << /H 5 0 R >>",
-                        cbuf.p, extras, 1);
+                        (const char *)cbuf.p, extras, 1);
         free(cbuf.p);
         Lienzo *lz = renderizar_pdf(&b, 60, 60);
         free(b.p);
@@ -2153,6 +2154,121 @@ static void prueba_v090_wt2(void) {
             const uint8_t *p = lienzo_datos_const(lz) + (44 * lienzo_paso(lz)) + 30 * 4;
             COMPROBAR(p[0] > 90 && p[0] < 165,
                       "wt2 trazo_repasado rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+}
+
+static void prueba_v090_wt3(void) {
+    // 1. costura_seis_mil: sombreado Type 2 con función Type 3 de 6000 ramas.
+    {
+        Buf fn = {0};
+        b_texto(&fn, "<< /FunctionType 3 /Domain [0 6000] /Functions [");
+        for (int i = 0; i < 5000; i++) b_texto(&fn, "6 0 R ");
+        for (int i = 5000; i < 6000; i++) b_texto(&fn, i == 5999 ? "7 0 R" : "7 0 R ");
+        b_texto(&fn, "] /Bounds [");
+        for (int i = 1; i < 6000; i++) {
+            b_printf(&fn, "%d%s", i, i == 5999 ? "" : " ");
+        }
+        b_texto(&fn, "] /Encode [");
+        for (int i = 0; i < 6000; i++) {
+            b_texto(&fn, i == 5999 ? "0 1" : "0 1 ");
+        }
+        b_texto(&fn, "] >>");
+        b_datos(&fn, "\0", 1);
+
+        Buf b = {0};
+        const char *o5 =
+            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+            "/Domain [0 6000] /Function 8 0 R /Extend [true true] >>";
+        const char *o6 =
+            "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >>";
+        const char *o7 =
+            "<< /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >>";
+        const char *extras[4] = {o5, o6, o7, (const char *)fn.p};
+        pdf_con_objetos(&b, "0 0 100 20", "/Shading << /S 5 0 R >>",
+                        "/S sh", extras, 4);
+        free(fn.p);
+        Lienzo *lz = renderizar_pdf(&b, 100, 20);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt3 costura_seis_mil: lienzo");
+        if (lz) {
+            const uint8_t *p = lienzo_datos_const(lz) + (10 * lienzo_paso(lz)) + 95 * 4;
+            COMPROBAR(p[0] > 200 && p[1] < 30 && p[2] < 30,
+                      "wt3 costura_seis_mil rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 2. letras_diminutas: bloque denso de texto subpíxel (0.15 Tf -> s1,s2 < 0.04, n > 32)
+    // debe pintar tinta visible sobre el fondo blanco en lugar de descartarse.
+    {
+        Buf b = {0};
+        Buf cbuf = {0};
+        b_texto(&cbuf, "1 1 1 rg 0 0 40 40 re f BT /F1 0.15 Tf 0 0 0 rg ");
+        for (int rep = 0; rep < 20; rep++) {
+            b_texto(&cbuf, "1 0 0 1 10 20 Tm (");
+            for (int k = 0; k < 100; k++) b_texto(&cbuf, "M");
+            b_texto(&cbuf, ") Tj ");
+        }
+        b_texto(&cbuf, "ET");
+        b_datos(&cbuf, "\0", 1);
+        const char *extras[1] = {"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"};
+        pdf_con_objetos(&b, "0 0 40 40", "/Font << /F1 5 0 R >>",
+                        (const char *)cbuf.p, extras, 1);
+        free(cbuf.p);
+        Lienzo *lz = renderizar_pdf(&b, 40, 40);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt3 letras_diminutas: lienzo");
+        if (lz) {
+            int con_tinta = 0;
+            int w = lienzo_ancho(lz), h = lienzo_alto(lz), paso = lienzo_paso(lz);
+            const uint8_t *datos = lienzo_datos_const(lz);
+            for (int y = 0; y < h; y++) {
+                const uint8_t *row = datos + (size_t)y * (size_t)paso;
+                for (int x = 0; x < w; x++) {
+                    const uint8_t *p = row + (size_t)x * 4u;
+                    if (p[0] < 245 || p[1] < 245 || p[2] < 245) con_tinta++;
+                }
+            }
+            COMPROBAR(con_tinta > 0, "wt3 letras_diminutas: con_tinta=%d", con_tinta);
+            lienzo_libre(lz);
+        }
+    }
+
+    // 3. type3_se_tapa: glifo Type3 sin color (d1) pintado en b y luego en c con ca=0.5
+    // sobre fondo a -> med(a, c), no med(b, c).
+    {
+        Buf b = {0};
+        const char *cont =
+            "0.2 0.4 0.8 rg 0 0 200 200 re f "
+            "BT /T 200 Tf 0.9 0.1 0.1 rg 1 0 0 1 0 0 Tm (A) Tj "
+            "/A gs 0.1 0.9 0.2 rg 1 0 0 1 0 0 Tm (A) Tj ET";
+        const char *cp = "1 0 0 0 1 1 d1 0 0 1 1 re f";
+        char o6[256];
+        snprintf(o6, sizeof o6,
+                 "<< /Length %zu >>\nstream\n%s\nendstream",
+                 strlen(cp), cp);
+        const char *o5 =
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] "
+            "/FontMatrix [1 0 0 1 0 0] /FirstChar 65 /LastChar 65 "
+            "/Widths [1] /Encoding << /Type /Encoding /Differences [65 /a] >> "
+            "/CharProcs << /a 6 0 R >> /Resources << >> >>";
+        const char *o7 = "<< /ca 0.5 >>";
+        const char *extras[3] = {o5, o6, o7};
+        pdf_con_objetos(&b, "0 0 200 200",
+                        "/Font << /T 5 0 R >> /ExtGState << /A 7 0 R >>",
+                        cont, extras, 3);
+        Lienzo *lz = renderizar_pdf(&b, 200, 200);
+        free(b.p);
+        COMPROBAR(lz != NULL, "wt3 type3_se_tapa: lienzo");
+        if (lz) {
+            const uint8_t *p = lienzo_datos_const(lz) + (100 * lienzo_paso(lz)) + 100 * 4;
+            // a=(51,102,204), c=(26,230,51) -> med(a,c)=(38,166,128); med(b,c)=(128,128,38).
+            COMPROBAR(abs((int)p[0] - 38) <= 10 &&
+                      abs((int)p[1] - 166) <= 10 &&
+                      abs((int)p[2] - 128) <= 10,
+                      "wt3 type3_se_tapa rgb=(%u,%u,%u)", p[0], p[1], p[2]);
             lienzo_libre(lz);
         }
     }
@@ -2174,6 +2290,7 @@ int main(void) {
     prueba_wave5_wt2();
     prueba_v090_wt1();
     prueba_v090_wt2();
+    prueba_v090_wt3();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;
