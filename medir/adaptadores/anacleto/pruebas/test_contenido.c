@@ -2368,6 +2368,229 @@ static void prueba_wave2_wt3(void) {
     }
 }
 
+static void prueba_wave3_wt2(void) {
+    // 1. type3_se_tapa: el grupo knockout de BT no se cierra al salir de un CharProc Type 3.
+    {
+        Grabador g;
+        memset(&g, 0, sizeof g);
+        Salida s;
+        memset(&s, 0, sizeof s);
+        size_t off[8] = {0};
+        salida_texto(&s, "%%PDF-1.7\n");
+        off[1] = s.n;
+        salida_texto(&s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        off[2] = s.n;
+        salida_texto(&s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        off[3] = s.n;
+        salida_texto(&s,
+                     "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+                     "/Resources << /Font << /T 5 0 R >> /ExtGState << /A 7 0 R >> >> "
+                     "/Contents 4 0 R >>\nendobj\n");
+        static const char cont[] = "BT /T 200 Tf 1 0 0 rg (A) Tj /A gs (A) Tj ET";
+        off[4] = s.n;
+        salida_texto(&s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     sizeof cont - 1, cont);
+        off[5] = s.n;
+        salida_texto(&s,
+                     "5 0 obj\n<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] "
+                     "/FontMatrix [0.001 0 0 0.001 0 0] "
+                     "/CharProcs << /a 6 0 R >> "
+                     "/Encoding << /Type /Encoding /Differences [65 /a] >> "
+                     "/FirstChar 65 /LastChar 65 /Widths [500] >>\nendobj\n");
+        static const char cp[] = "500 0 d0 0 0 400 400 re f";
+        off[6] = s.n;
+        salida_texto(&s, "6 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     sizeof cp - 1, cp);
+        off[7] = s.n;
+        salida_texto(&s, "7 0 obj\n<< /Type /ExtGState /ca 0.5 >>\nendobj\n");
+        size_t inicio = s.n;
+        salida_texto(&s, "xref\n0 8\n0000000000 65535 f \n");
+        for (int i = 1; i <= 7; i++) salida_texto(&s, "%010zu 00000 n \n", off[i]);
+        salida_texto(&s, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", inicio);
+
+        char ruta[4096];
+        int listo = salida_temporal(&s, ruta, sizeof ruta);
+        comprueba(&g, listo, "type3_se_tapa: pdf temporal");
+        if (listo) {
+            PdfDoc *doc = NULL;
+            AEstado e = pdf_abrir(ruta, &doc);
+            unlink(ruta);
+            comprueba(&g, e == A_OK && doc != NULL, "type3_se_tapa: abrir pdf");
+            if (doc) {
+                PdfPagina *pag = pdf_pagina(doc, 1);
+                if (pag) {
+                    Dispositivo d = dispositivo_grabador();
+                    e = contenido_ejecutar(doc, pag, &d, &g);
+                    comprueba(&g,
+                              e == A_OK && g.n_grupos == 1 && g.knockouts[0] == 1 &&
+                                  g.grupos_abiertos == 0 && g.n_rellenar == 2,
+                              "type3_se_tapa: un solo grupo knockout en todo el BT");
+                    pdf_pagina_libre(pag);
+                }
+                pdf_cerrar(doc);
+            }
+        }
+    }
+
+    // 2. form_default_tercera: /DefaultRGB DeviceN no se sustituye dos veces dentro de un Form.
+    {
+        Grabador g;
+        memset(&g, 0, sizeof g);
+        Salida s;
+        memset(&s, 0, sizeof s);
+        size_t off[8] = {0};
+        salida_texto(&s, "%%PDF-1.7\n");
+        off[1] = s.n;
+        salida_texto(&s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        off[2] = s.n;
+        salida_texto(&s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        off[3] = s.n;
+        salida_texto(&s,
+                     "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                     "/Resources << /ColorSpace << /DefaultRGB 6 0 R >> "
+                     "/XObject << /F 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+        static const char cont[] = "/F Do";
+        off[4] = s.n;
+        salida_texto(&s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     sizeof cont - 1, cont);
+        static const char fbody[] = "1 0 0 rg 0 0 10 10 re f";
+        off[5] = s.n;
+        salida_texto(&s,
+                     "5 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] "
+                     "/Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     sizeof fbody - 1, fbody);
+        off[6] = s.n;
+        salida_texto(&s, "6 0 obj\n[/DeviceN [/R /G /B] /DeviceRGB 7 0 R]\nendobj\n");
+        static const char fn[] = "{ 3 1 roll }";
+        off[7] = s.n;
+        salida_texto(&s,
+                     "7 0 obj\n<< /FunctionType 4 /Domain [0 1 0 1 0 1] "
+                     "/Range [0 1 0 1 0 1] /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     sizeof fn - 1, fn);
+        size_t inicio = s.n;
+        salida_texto(&s, "xref\n0 8\n0000000000 65535 f \n");
+        for (int i = 1; i <= 7; i++) salida_texto(&s, "%010zu 00000 n \n", off[i]);
+        salida_texto(&s, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", inicio);
+
+        char ruta[4096];
+        int listo = salida_temporal(&s, ruta, sizeof ruta);
+        comprueba(&g, listo, "form_default_tercera: pdf temporal");
+        if (listo) {
+            PdfDoc *doc = NULL;
+            AEstado e = pdf_abrir(ruta, &doc);
+            unlink(ruta);
+            comprueba(&g, e == A_OK && doc != NULL, "form_default_tercera: abrir pdf");
+            if (doc) {
+                PdfPagina *pag = pdf_pagina(doc, 1);
+                if (pag) {
+                    Dispositivo d = dispositivo_grabador();
+                    e = contenido_ejecutar(doc, pag, &d, &g);
+                    // (1,0,0) con { 3 1 roll } una sola vez -> (0,1,0) verde.
+                    // Dos veces daría (0,0,1) azul.
+                    comprueba(&g,
+                              e == A_OK && g.n_rellenar == 1 &&
+                                  fabs(g.ultimo_color.r) < 1e-4 &&
+                                  fabs(g.ultimo_color.g - 1.0) < 1e-4 &&
+                                  fabs(g.ultimo_color.b) < 1e-4,
+                              "form_default_tercera: aplica DefaultRGB una sola vez");
+                    pdf_pagina_libre(pag);
+                }
+                pdf_cerrar(doc);
+            }
+        }
+    }
+
+    // 3. forms_fusion: DAG 15 niveles x 10 llamadas con /Group Transparency y hoja /BM /Multiply.
+    {
+        Grabador g;
+        memset(&g, 0, sizeof g);
+        Salida *s = (Salida *)calloc(1, sizeof *s);
+        comprueba(&g, s != NULL, "forms_fusion: calloc");
+        if (!s) return;
+        const int niv = 15;
+        size_t off[32];
+        memset(off, 0, sizeof off);
+        int gs_id = 5 + niv + 1;
+        int z_id = 5 + niv;
+        salida_texto(s, "%%PDF-1.7\n");
+        off[1] = s->n;
+        salida_texto(s, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        off[2] = s->n;
+        salida_texto(s, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        off[3] = s->n;
+        salida_texto(s,
+                     "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+                     "/Resources << /XObject << /F0 5 0 R /Z %d 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+                     z_id);
+        static const char c2[] = "/F0 Do /Z Do";
+        off[4] = s->n;
+        salida_texto(s, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     sizeof c2 - 1, c2);
+        for (int i = 0; i < niv - 1; i++) {
+            int id = 5 + i;
+            char dic[256];
+            size_t pd = 0;
+            for (int j = 0; j < 10; j++)
+                pd += (size_t)snprintf(dic + pd, sizeof dic - pd, "/A%d %d 0 R ", j, id + 1);
+            static const char body[] =
+                "/A0 Do /A1 Do /A2 Do /A3 Do /A4 Do /A5 Do /A6 Do /A7 Do /A8 Do /A9 Do";
+            off[id] = s->n;
+            salida_texto(s,
+                         "%d 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+                         "/Group << /S /Transparency >> "
+                         "/Resources << /XObject << %s>> >> /Length %zu >>\n"
+                         "stream\n%s\nendstream\nendobj\n",
+                         id, dic, sizeof body - 1, body);
+        }
+        int h_id = 5 + niv - 1;
+        static const char hoja[] = "/M gs 1 0 0 rg 0 0 10 10 re f";
+        off[h_id] = s->n;
+        salida_texto(s,
+                     "%d 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+                     "/Group << /S /Transparency >> "
+                     "/Resources << /ExtGState << /M %d 0 R >> >> /Length %zu >>\n"
+                     "stream\n%s\nendstream\nendobj\n",
+                     h_id, gs_id, sizeof hoja - 1, hoja);
+        static const char hz[] = "0 0 1 rg 50 50 20 20 re f";
+        off[z_id] = s->n;
+        salida_texto(s,
+                     "%d 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] "
+                     "/Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+                     z_id, sizeof hz - 1, hz);
+        off[gs_id] = s->n;
+        salida_texto(s, "%d 0 obj\n<< /Type /ExtGState /BM /Multiply >>\nendobj\n", gs_id);
+        size_t inicio = s->n;
+        salida_texto(s, "xref\n0 %d\n0000000000 65535 f \n", gs_id + 1);
+        for (int i = 1; i <= gs_id; i++) salida_texto(s, "%010zu 00000 n \n", off[i]);
+        salida_texto(s, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+                     gs_id + 1, inicio);
+
+        char ruta[4096];
+        int listo = salida_temporal(s, ruta, sizeof ruta);
+        free(s);
+        comprueba(&g, listo, "forms_fusion: pdf temporal");
+        if (listo) {
+            PdfDoc *doc = NULL;
+            AEstado e = pdf_abrir(ruta, &doc);
+            unlink(ruta);
+            comprueba(&g, e == A_OK && doc != NULL, "forms_fusion: abrir pdf");
+            if (doc) {
+                PdfPagina *pag = pdf_pagina(doc, 1);
+                if (pag) {
+                    Dispositivo d = dispositivo_grabador();
+                    e = contenido_ejecutar(doc, pag, &d, &g);
+                    comprueba(&g,
+                              e == A_OK && g.n_rellenar >= 2 &&
+                                  fabs(g.ultimo_color.b - 1.0) < 1e-4,
+                              "forms_fusion: termina y dibuja /Z Do azul");
+                    pdf_pagina_libre(pag);
+                }
+                pdf_cerrar(doc);
+            }
+        }
+    }
+}
+
 int main(void) {
     prueba_camino();
     prueba_ctm();
@@ -2418,6 +2641,7 @@ int main(void) {
     prueba_contorno_con_mosaico();
     prueba_v090_opacidad_imagen();
     prueba_wave2_wt3();
+    prueba_wave3_wt2();
     printf("pruebas de contenido: %d fallos\n", fallos_totales);
     return fallos_totales ? 1 : 0;
 }

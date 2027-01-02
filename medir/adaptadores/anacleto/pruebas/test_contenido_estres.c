@@ -387,17 +387,17 @@ static void prueba_pila_operandos(void) {
     Buf b = {0};
     Grabador g;
     memset(&g, 0, sizeof g);
-    for (int i = 0; i < 65537; i++) b_texto(&b, "0 ");
+    for (int i = 0; i < 524289; i++) b_texto(&b, "0 ");
     AEstado e = ejecuta_bytes(&g, b.p, b.n, NULL);
-    COMPROBAR(e == A_ERR_LIMITE, "pila: 65.537 operandos cortan (%d)", (int)e);
+    COMPROBAR(e == A_ERR_LIMITE, "pila: 524.289 operandos cortan (%d)", (int)e);
 
-    // 65.534 valores de fondo y dos más que consume m: justo el tope.
+    // 524.286 valores de fondo y dos más que consume m: justo el tope.
     b.n = 0;
-    for (int i = 0; i < 65534; i++) b_texto(&b, "0 ");
+    for (int i = 0; i < 524286; i++) b_texto(&b, "0 ");
     b_texto(&b, "7 8 m f");
     memset(&g, 0, sizeof g);
     e = ejecuta_bytes(&g, b.p, b.n, NULL);
-    COMPROBAR(e == A_OK, "pila: 65.536 operandos caben (%d)", (int)e);
+    COMPROBAR(e == A_OK, "pila: 524.288 operandos caben (%d)", (int)e);
     COMPROBAR(g.n_rellenar == 1, "pila: el relleno final");
     COMPROBAR(g.n_puntos == 1 && cerca(g.puntos[0].x, 7) && cerca(g.puntos[0].y, 8),
               "pila: m usa la cima");

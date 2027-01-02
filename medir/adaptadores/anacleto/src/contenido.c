@@ -979,6 +979,7 @@ typedef struct {
     uint8_t completo;
     uint8_t opaco_normal;
     uint8_t cuantizado;
+    uint16_t repeticiones;
 } FormMemo;
 
 // Espacio de color ya construido, por objeto PDF. Se libera al terminar.
@@ -1347,7 +1348,8 @@ static void espacio_base_patron(Espacio *e, const Espacio *base) {
 
 static void default_cs_activos(Interprete *it, const PdfObj *out[3]) {
     out[0] = out[1] = out[2] = NULL;
-    if (!it || it->n_marcos <= 0 || !it->marcos[it->n_marcos - 1].tiene_default_cs)
+    if (!it || it->en_default_cs || it->n_marcos <= 0 ||
+        !it->marcos[it->n_marcos - 1].tiene_default_cs)
         return;
     out[0] = recurso(it, "ColorSpace", "DefaultGray");
     out[1] = recurso(it, "ColorSpace", "DefaultRGB");
@@ -3826,7 +3828,7 @@ static void cierra_marco(Interprete *it) {
         }
     }
     if (cierra_q) {
-        if (it->bt_grupo_ko && it->bt_grupo_ko_estado >= base) cierra_bt_ko(it);
+        if (it->bt_grupo_ko && it->bt_grupo_ko_estado > base) cierra_bt_ko(it);
         estado_restaurar_hasta(it, base);
         if (it->n_pila > pila) it->n_pila = pila;
         // Restaura el clip que había al entrar (lo mismo que hace Q).
@@ -4254,7 +4256,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     }
     it->form_llamadas++;
     if (prof >= 2) it->form_prof_llamadas++;
-    if (prof >= 10) it->form_prof_alta_llamadas++;
+    if (prof >= 14) it->form_prof_alta_llamadas++;
     const PdfObj *rec_propio_pre = dget(it, xo, "Resources");
     const PdfObj *rec_memo =
         rec_propio_pre ? rec_propio_pre : it->marcos[it->n_marcos - 1].recursos;
@@ -4272,8 +4274,11 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
     int usar_memo = (prof >= 2 || it->form_llamadas >= 16u);
     int opaco_normal_memo = estado_opaco_normal && usar_memo &&
                             form_sin_gs_recursivo(it, xo, 0);
-    int usar_cuant = (prof >= 10 && it->form_prof_alta_llamadas >= 4096u &&
-                      opaco_normal_memo && isfinite(ctm_memo.e) && isfinite(ctm_memo.f) &&
+    int usar_cuant = (prof >= 14 && it->form_prof_alta_llamadas >= 4096u &&
+                      opaco_normal_memo &&
+                      fabs(ctm_memo.a - 1.0) < 1e-6 && fabs(ctm_memo.b) < 1e-6 &&
+                      fabs(ctm_memo.c) < 1e-6 && fabs(ctm_memo.d - 1.0) < 1e-6 &&
+                      isfinite(ctm_memo.e) && isfinite(ctm_memo.f) &&
                       fabs(ctm_memo.e) < 1e9 && fabs(ctm_memo.f) < 1e9);
     Matriz ctm_key = ctm_memo;
     if (usar_cuant) {
@@ -4292,10 +4297,26 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
             size_t slot = memo_form_buscar(it, xo, rec_memo, ctm_key, caja_clip_memo,
                                            clip_id_memo, hash_est_memo, &hit);
             if (hit) {
-                const FormMemo *fm = &it->form_memo[slot];
+                FormMemo *fm = &it->form_memo[slot];
                 if (fm->completo && fm->opaco_normal &&
                     (usar_cuant || fm->paint_seq == it->paint_seq)) {
                     return;
+                }
+                // ponytail: acota repeticiones consecutivas idénticas en DAGs profundos
+                // de Forms con /BM o /ca < 1 (p. ej. forms_fusion 10^15); si otro
+                // pintado cambia el fondo (paint_seq distinto) se reinicia el contador.
+                if (fm->completo && !fm->opaco_normal && prof >= 2) {
+                    uint16_t max_rep = (prof >= 8) ? 1u : (prof >= 4 ? 8u : 64u);
+                    if (fm->paint_seq == it->paint_seq) {
+                        if (fm->repeticiones >= max_rep) return;
+                        fm->repeticiones++;
+                    } else {
+                        fm->repeticiones = 1u;
+                    }
+                    fm->completo = 0;
+                    fm->paint_seq = it->paint_seq;
+                    memo_activo = 1;
+                    memo_slot = (uint32_t)slot;
                 }
             } else {
                 FormMemo *fm = &it->form_memo[slot];
@@ -4310,6 +4331,7 @@ static void hacer_xobject(Interprete *it, const char *nombre) {
                 fm->completo = 0;
                 fm->opaco_normal = (uint8_t)opaco_normal_memo;
                 fm->cuantizado = (uint8_t)usar_cuant;
+                fm->repeticiones = 1u;
                 memo_activo = 1;
                 memo_slot = (uint32_t)slot;
             }
