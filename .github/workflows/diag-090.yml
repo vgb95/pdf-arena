@@ -1,0 +1,1074 @@
+name: Verify Anacleto 0.9.0 Wave 2 (8 jobs)
+
+on:
+  push:
+    branches: [anacleto-diag]
+  workflow_dispatch:
+
+jobs:
+  build-unit-asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile -O3 (-Werror) and ASan+UBSan (-Werror)
+        run: |
+          set -euo pipefail
+          mkdir -p lectores/bin lectores/bin-asan
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror -pthread \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin-asan/anacleto
+          echo "BUILD OK (O3 + ASan/UBSan -Werror)"
+      - name: Unit tests (-O2)
+        run: |
+          set -euo pipefail
+          BANDERAS="-std=c11 -O2 -g -Wall -Wextra -pthread" \
+            sh medir/adaptadores/anacleto/pruebas/ejecutar.sh
+      - name: Unit tests (ASan+UBSan)
+        run: |
+          set -euo pipefail
+          ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+          BANDERAS="-std=c11 -O1 -g -Wall -Wextra -pthread -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            sh medir/adaptadores/anacleto/pruebas/ejecutar.sh
+
+  build-unit-macos15:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile ARM64 (-O3 -Werror) & run unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p lectores/bin
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          echo "MACOS15 ARM64 BUILD OK"
+          BANDERAS="-std=c11 -O2 -g -Wall -Wextra -pthread" \
+            sh medir/adaptadores/anacleto/pruebas/ejecutar.sh
+
+  conformidad-489-texto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inventory fonts, install deps & build Anacleto (-O3)
+        run: |
+          set -euo pipefail
+          echo "=== FONTS BEFORE ==="
+          find /usr/share/fonts -maxdepth 3 2>/dev/null | sort || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-numpy python3-pil fonts-liberation fonts-dejavu-core fonts-noto-cjk
+          echo "=== FONTS AFTER ==="
+          find /usr/share/fonts -maxdepth 3 2>/dev/null | sort || true
+          mkdir -p lectores/bin out/conforme out/texto
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+      - name: Run Conformidad
+        id: conf
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cat <<'PY' > /tmp/run_conf.py
+          import os, subprocess, sys
+          from concurrent.futures import ThreadPoolExecutor
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import arena, generar as g, conformidad, conforme_fallos
+
+          SEED = 850051309
+
+          def main():
+              subprocess.run([sys.executable, 'conforme.py', 'todos', '--semilla', str(SEED), '--out', 'out/conforme'], check=True)
+              pruebas, sem = conformidad.importar_pruebas('out/conforme')
+              arena.LADO = g.lado_de(sem)
+              print(f"TOTAL_CONFORMIDAD: {len(pruebas)} (sem={sem}, lado={arena.LADO})", flush=True)
+
+              def eval_one(item):
+                  nombre, p = item
+                  pdf = os.path.abspath(f'out/conforme/{nombre}.pdf')
+                  tambien = conforme_fallos.TAMBIEN.get(nombre, ())
+                  r = conformidad.una('anacleto', nombre, p[2], pdf, 30, sem, tambien=tambien)
+                  return nombre, r
+
+              ok = 0; fails = []
+              with ThreadPoolExecutor(max_workers=3) as ex:
+                  for nombre, r in ex.map(eval_one, pruebas.items()):
+                      if r and r['clase'] == 'bien':
+                          ok += 1
+                      else:
+                          fails.append((
+                              nombre,
+                              None if not r else r.get('clase'),
+                              None if not r else r.get('dif'),
+                              None if not r else r.get('medio'),
+                              None if not r else r.get('objetivo'),
+                              None if not r else r.get('estado'),
+                              None if not r else r.get('senal'),
+                          ))
+              print(f"CONFORMIDAD: {ok}/{len(pruebas)}", flush=True)
+              for f in fails:
+                  print(f"  FAIL: {f}", flush=True)
+              if fails:
+                  sys.exit(1)
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u /tmp/run_conf.py
+      - name: Run Texto
+        id: txt
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 letras.py --semilla 980886247 --out "$PWD/out/texto"
+          python3 -u medir/texto.py medir --lectores anacleto --corpus "$PWD/out/texto" --salida /tmp/texto_out.jsonl --detalle
+          python3 - <<'PY'
+          import json, sys
+          with open('/tmp/texto_out.jsonl') as f:
+              row = json.loads(f.read().splitlines()[-1])
+          total = len(row['clases'])
+          bad = [(i, row['clases'][i], row['por_pagina'][i], row['fallos'][i]) for i in range(total) if row['clases'][i] != 'bien']
+          print(f"TEXTO: {row['bien']}/{total} letras={row['letras_bien']}/{row['letras']}", flush=True)
+          for b in bad:
+              print(f"  FAIL: p={b[0]} clase={b[1]} letras={b[2]} fallos={b[3]}", flush=True)
+          if bad:
+              sys.exit(1)
+          PY
+      - name: Summarize Conformidad/Texto
+        run: |
+          echo "CONF=${{ steps.conf.outcome }} TEXTO=${{ steps.txt.outcome }}"
+          if [ "${{ steps.conf.outcome }}" != "success" ] || [ "${{ steps.txt.outcome }}" != "success" ]; then
+            exit 1
+          fi
+
+  corrientes-408:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps & build Anacleto (-O3)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-numpy python3-pil fonts-liberation fonts-dejavu-core fonts-noto-cjk
+          mkdir -p lectores/bin out/corrientes
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+      - name: Run Corrientes
+        id: corr
+        run: |
+          set -euo pipefail
+          python3 corrientes.py --semilla 850051309 --out out/corrientes
+          cat <<'PY' > /tmp/run_corr.py
+          import collections, json, os, sys
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import arena, paginas_corrientes as pc
+
+          def main():
+              corpus = os.path.abspath('out/corrientes')
+              with open(os.path.join(corpus, 'indice.json')) as f:
+                  indice = json.load(f)
+              arena.LADO = indice['lado']
+              paginas = indice['paginas']
+              print(f"TOTAL_CORRIENTES: {len(paginas)} lado={arena.LADO}", flush=True)
+
+              def eval_one(item):
+                  i, p = item
+                  clase, pct, _, seg = pc.dibujar('anacleto', i, p, corpus)
+                  return i, p.get('tipos', []), clase, pct, seg
+
+              counts = collections.Counter()
+              by_tipo = collections.Counter(); tot_tipo = collections.Counter()
+              fails = []
+              done = 0
+              with ThreadPoolExecutor(max_workers=4) as ex:
+                  futs = [ex.submit(eval_one, (i, p)) for i, p in enumerate(paginas)]
+                  for fut in as_completed(futs):
+                      i, tipos, clase, pct, seg = fut.result()
+                      done += 1
+                      counts[clase] += 1
+                      for tp in tipos:
+                          tot_tipo[tp] += 1
+                          if clase == 'bien':
+                              by_tipo[tp] += 1
+                      if seg is not None and seg >= 5.0:
+                          print(f"  SLOW: i={i} tipos={tipos} clase={clase} seg={seg:.2f}s", flush=True)
+                      if clase != 'bien':
+                          fails.append((i, tipos, clase, pct, round(seg, 2) if seg is not None else None))
+                      if done % 100 == 0 or done == len(paginas):
+                          print(f"  PROGRESS: {done}/{len(paginas)} bien={counts['bien']}", flush=True)
+
+              fails.sort(key=lambda x: x[0])
+              print(f"CORRIENTES: bien={counts['bien']}/{len(paginas)} detalle={counts['detalle']} mal={counts['mal']} otros={sum(v for k, v in counts.items() if k not in ('bien','detalle','mal'))}", flush=True)
+              for tp in sorted(tot_tipo):
+                  if by_tipo[tp] != tot_tipo[tp]:
+                      print(f"  TIPO {tp}: {by_tipo[tp]}/{tot_tipo[tp]}", flush=True)
+              for f in fails:
+                  print(f"  FAIL: i={f[0]} tipos={f[1]} clase={f[2]} pct={f[3]} seg={f[4]}", flush=True)
+              if fails:
+                  sys.exit(1)
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u /tmp/run_corr.py
+
+  estabilidad-normal-asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Anacleto (-O3 and ASan+UBSan)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-numpy python3-pil
+          mkdir -p lectores/bin lectores/bin-asan out/hostil
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror -pthread \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin-asan/anacleto
+      - name: Generate hostile corpus (structural + 150 fuzz)
+        run: python3 hostil.py todos --semilla 850051309 --out out/hostil
+      - name: Run Estabilidad normal (-O3, structural + fuzz)
+        id: est_norm
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cat <<'PY' > /tmp/run_est_norm.py
+          import glob, os, sys
+          from concurrent.futures import ThreadPoolExecutor
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import hostil, estabilidad
+
+          BIN = os.path.join(RAIZ, 'lectores/bin/anacleto')
+
+          def run_one(item):
+              nombre, ruta = item
+              cmd = [BIN, ruta, '1000', f'/tmp/est_n_{nombre}', '1']
+              est, senal, seg, _cpu, rss, stderr = estabilidad.ejecutar(cmd, 45, 6)
+              return nombre, est, senal, seg, rss, stderr
+
+          def main():
+              casos = list(hostil.CASOS.keys())
+              fuzz = sorted(glob.glob('out/hostil/fuzz/*.pdf'))
+              print(f"TOTAL_NORMAL: {len(casos)} structural + {len(fuzz)} fuzz", flush=True)
+
+              ok = 0; fails = []
+              with ThreadPoolExecutor(max_workers=3) as ex:
+                  for nombre, est, senal, seg, rss, stderr in ex.map(
+                      run_one, [(c, os.path.abspath(f'out/hostil/{c}.pdf')) for c in casos]):
+                      if est == 'aguanta':
+                          ok += 1
+                      else:
+                          fails.append((nombre, est, senal, seg, rss, stderr[:15]))
+
+              ok_fz = 0; fails_fz = []
+              with ThreadPoolExecutor(max_workers=3) as ex:
+                  for nombre, est, senal, seg, rss, stderr in ex.map(
+                      run_one, [(os.path.basename(p), os.path.abspath(p)) for p in fuzz]):
+                      if est == 'aguanta':
+                          ok_fz += 1
+                      else:
+                          fails_fz.append((nombre, est, senal, seg, rss, stderr[:15]))
+
+              print(f"ESTABILIDAD_NORMAL: {ok}/{len(casos)}", flush=True)
+              for f in fails:
+                  print(f"  FAIL: {f[0]} estado={f[1]} senal={f[2]} {f[3]:.3f}s rss={f[4]:.0f}MB err={f[5]}", flush=True)
+              print(f"FUZZ_NORMAL: {ok_fz}/{len(fuzz)}", flush=True)
+              for f in fails_fz:
+                  print(f"  FUZZ_FAIL: {f[0]} estado={f[1]} senal={f[2]} {f[3]:.3f}s rss={f[4]:.0f}MB err={f[5]}", flush=True)
+              if fails or fails_fz:
+                  sys.exit(1)
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u /tmp/run_est_norm.py
+      - name: Run Estabilidad ASan+UBSan (all structural)
+        id: est_asan
+        continue-on-error: true
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          cat <<'PY' > /tmp/run_est_asan.py
+          import os, sys
+          from concurrent.futures import ThreadPoolExecutor
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import hostil, estabilidad
+
+          BIN = os.path.join(RAIZ, 'lectores/bin-asan/anacleto')
+
+          def run_one(c):
+              ruta = os.path.abspath(f'out/hostil/{c}.pdf')
+              cmd = [BIN, ruta, '1000', f'/tmp/est_a_{c}', '1']
+              est, senal, seg, _cpu, rss, stderr = estabilidad.ejecutar(cmd, 45, 6)
+              return c, est, senal, seg, rss, stderr
+
+          def main():
+              casos = list(hostil.CASOS.keys())
+              print(f"TOTAL_ASAN: {len(casos)} structural", flush=True)
+              ok = 0; fails = []
+              with ThreadPoolExecutor(max_workers=2) as ex:
+                  for nombre, est, senal, seg, rss, stderr in ex.map(run_one, casos):
+                      if est == 'aguanta':
+                          ok += 1
+                      else:
+                          fails.append((nombre, est, senal, seg, rss, stderr[:45]))
+
+              print(f"ESTABILIDAD_ASAN: {ok}/{len(casos)}", flush=True)
+              for f in fails:
+                  print(f"  ASAN_FAIL: {f[0]} estado={f[1]} senal={f[2]} {f[3]:.3f}s rss={f[4]:.0f}MB", flush=True)
+                  for ln in f[5]:
+                      print(f"    SAN: {ln}", flush=True)
+              if fails:
+                  sys.exit(1)
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u /tmp/run_est_asan.py
+      - name: Summarize Estabilidad
+        run: |
+          echo "EST_NORMAL=${{ steps.est_norm.outcome }} EST_ASAN=${{ steps.est_asan.outcome }}"
+          if [ "${{ steps.est_norm.outcome }}" != "success" ] || [ "${{ steps.est_asan.outcome }}" != "success" ]; then
+            exit 1
+          fi
+
+  monstruos-16:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps & build Anacleto (-O3 and -DANACLETO_PERFIL=1)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mupdf-tools python3-numpy python3-pil
+          mkdir -p lectores/bin out
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread -DANACLETO_PERFIL=1 \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto-prof
+      - name: Run all 16 Monstruos + oraculo diagnostic
+        run: |
+          set -euo pipefail
+          cat <<'PY' > /tmp/run_monstruos16.py
+          import json, multiprocessing, os, re, subprocess, sys, time
+          import numpy as np
+          multiprocessing.set_start_method('fork', force=True)
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import arena, generar, referencia
+
+          SEED = 20270101
+          BIN = os.path.join(RAIZ, 'lectores/bin/anacleto')
+          BIN_PROF = os.path.join(RAIZ, 'lectores/bin/anacleto-prof')
+
+          generar.registrar_gemelos(SEED)
+          generar.registrar_mixto(SEED)
+          generar.registrar_lado(SEED)
+
+          GEN_CMDS = [
+              ('babel', ['babel']),
+              ('guiones', ['guiones']),
+              ('oraculo', ['oraculo']),
+              ('firmamento', ['firmamento']),
+              ('enigma', ['enigma']),
+              ('ovillo', ['ovillo']),
+              ('cebolla', ['cebolla']),
+              ('helipuerto', ['helipuerto']),
+              ('fractal', ['fractal']),
+              ('infinito', ['infinito', '--paginas', '5000']),
+              ('gigapixel', ['gigapixel', '--lado', '4634']),
+              ('abismo', ['abismo']),
+          ]
+          for name, args in GEN_CMDS:
+              t0 = time.time()
+              subprocess.run([sys.executable, 'generar.py'] + args + ['--semilla', str(SEED)],
+                             check=True, stdout=subprocess.DEVNULL)
+              print(f"GEN {name} OK ({time.time() - t0:.1f}s)", flush=True)
+
+          N = generar.lado_ronda(SEED)
+          referencia.N = N
+          print(f"=== SEED={SEED} N={N} gemelos={generar.con_gemelos(SEED)} mixto={generar.con_mixto(SEED)} ===", flush=True)
+
+          def run_anacleto(binary, pdf, pg, pref, traza=False, timeout=90):
+              env = dict(os.environ)
+              if traza:
+                  env['ANACLETO_TRAZA'] = '1'
+              t0 = time.time()
+              p = subprocess.run([binary, pdf, str(N), pref, str(pg)],
+                                 capture_output=True, text=True, env=env, timeout=timeout)
+              wall = (time.time() - t0) * 1000.0
+              abrir_ms, ms = None, None
+              for ln in p.stdout.splitlines():
+                  try:
+                      d = json.loads(ln)
+                      if d.get('paso') == 'abrir':
+                          abrir_ms = d.get('s', 0) * 1000.0
+                      elif d.get('paso') == 'pagina' and d.get('n') == pg:
+                          ms = d.get('s', 0) * 1000.0
+                  except Exception:
+                      pass
+              ppm = f"{pref}_p{pg}.ppm"
+              img = arena.leer_ppm(ppm) if p.returncode == 0 and os.path.exists(ppm) else None
+              return p.returncode, wall, abrir_ms, ms, img, p.stderr
+
+          summary = []
+
+          def eval_mon(mon, pg, pdf, ref_res, prof=False):
+              alfa = None
+              if isinstance(ref_res, tuple):
+                  ref_f, alfa = ref_res
+              else:
+                  ref_f = ref_res
+              try:
+                  ref_f = referencia.con_sueltas(ref_f, SEED, mon, pg, alfa)
+              except Exception as e:
+                  print(f"  (con_sueltas skip {mon}:p{pg}: {e})", flush=True)
+              ref = (np.clip(ref_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+              rc, wall, ams, ms, got, err = run_anacleto(BIN, pdf, pg, f"/tmp/m_{mon}_{pg}")
+              if got is None:
+                  print(f"MON {mon}:p{pg} FAILED rc={rc} wall={wall:.1f}ms err={err[:200]}", flush=True)
+                  summary.append((f"{mon}:p{pg}", None, None, ms, 'NO_IMG'))
+                  return
+              if got.shape != ref.shape:
+                  got_a, ref_a = arena.encajar_como(got, ref)
+              else:
+                  got_a, ref_a = got, ref
+              diff_rgb = np.abs(got_a.astype(np.float32) - ref_a.astype(np.float32))
+              diff_m = diff_rgb.mean(-1)
+              mean_dif = float(diff_m.mean())
+              max_dif = float(diff_m.max())
+              p999 = float(np.percentile(diff_m, 99.9))
+              ts = None
+              try:
+                  ts = arena.testigo_sueltas(got, pdf, SEED, pg)
+              except Exception as e:
+                  ts = f"ERR:{e}"
+              tm = None
+              tfn = getattr(arena, f'testigo_{mon}', None)
+              if tfn and mon != 'abismo':
+                  try:
+                      tm = tfn(got, SEED)
+                  except Exception as e:
+                      tm = f"ERR:{e}"
+              print(f"MON {mon}:p{pg} dif={mean_dif:.4f} max={max_dif:.1f} p99.9={p999:.2f} abrir={ams}ms pg={ms}ms wall={wall:.1f}ms ts={ts or 'OK'} tm={tm or 'OK'}", flush=True)
+              if mon == 'oraculo' and mean_dif > 0.1:
+                  print("  === ORACULO DIAGNOSTIC ===", flush=True)
+                  prm = generar.oraculo_params(SEED, 'oraculo')
+                  mat = [float(f'{v:.10f}') for v in generar.oraculo_matriz(prm)]
+                  print(f"  ORACULO_PARAMS: {prm}", flush=True)
+                  print(f"  ORACULO_MATRIZ: {mat}", flush=True)
+                  gt5 = diff_m > 5.0
+                  gt20 = diff_m > 20.0
+                  print(f"  ORACULO fracs: >5={gt5.mean():.4f} >20={gt20.mean():.4f}", flush=True)
+                  if gt5.any():
+                      ys, xs = np.nonzero(gt5)
+                      print(f"  ORACULO >5 bbox: y=[{ys.min()}..{ys.max()}] x=[{xs.min()}..{xs.max()}]", flush=True)
+                  flat = np.argsort(diff_m.ravel())[::-1][:8]
+                  H, W = diff_m.shape
+                  for idx in flat:
+                      yy, xx = divmod(int(idx), W)
+                      print(f"  WORST ({yy},{xx}): got={got_a[yy,xx].tolist()} ref={ref_a[yy,xx].tolist()} dif={diff_m[yy,xx]:.2f}", flush=True)
+                  for yy, xx in ((10, 670), (925, 648)):
+                      if yy < H and xx < W:
+                          print(f"  PROBE ({yy},{xx}): got={got_a[yy,xx].tolist()} ref={ref_a[yy,xx].tolist()} dif={diff_m[yy,xx]:.2f}", flush=True)
+                  try:
+                      sh = subprocess.run(['mutool', 'show', pdf, 'pages/1/Resources/Shading'], capture_output=True, text=True, timeout=10).stdout
+                      print(f"  SHADING_RES: {' '.join(sh.split())[:500]}", flush=True)
+                      refs = list(dict.fromkeys(re.findall(r'(\d+)\s+0\s+R', sh)))[:3]
+                      for rnum in refs:
+                          sd = subprocess.run(['mutool', 'show', pdf, rnum], capture_output=True, text=True, timeout=10).stdout
+                          print(f"  OBJ {rnum}: {' '.join(sd.split())[:600]}", flush=True)
+                          fm = re.search(r'/Function\s+(\d+)\s+0\s+R', sd)
+                          if fm:
+                              fs = subprocess.run(['mutool', 'show', '-e', pdf, fm.group(1)], capture_output=True, timeout=10).stdout.decode('latin-1', 'replace')
+                              print(f"  FUNC {fm.group(1)} ({len(fs)}B): {fs[:900].replace(chr(10), ' ')}", flush=True)
+                  except Exception as e:
+                      print(f"  MUTOOL_ERR: {e}", flush=True)
+              if prof and (mean_dif > 0.1 or (ms and ms > 500)):
+                  _, pw, _, pms, _, perr = run_anacleto(BIN_PROF, pdf, pg, f"/tmp/mp_{mon}_{pg}", traza=True)
+                  print(f"  PROF {mon}:p{pg} wall={pw:.1f}ms pg={pms}ms", flush=True)
+                  for ln in perr.splitlines()[:25]:
+                      if ln.strip():
+                          print(f"    {ln}", flush=True)
+              ok_t = (not ts) and (not tm)
+              summary.append((f"{mon}:p{pg}", mean_dif, max_dif, ms, 'OK' if ok_t else f"ts={ts} tm={tm}"))
+
+          eval_mon('babel', 1, 'out/singularidad_babel.pdf', referencia.ref_babel(False, True, SEED), prof=True)
+          eval_mon('babel', 2, 'out/singularidad_babel.pdf', referencia.ref_babel(True, True, SEED), prof=True)
+          eval_mon('guiones', 1, 'out/singularidad_guiones.pdf', referencia.ref_guiones(SEED), prof=True)
+          eval_mon('oraculo', 1, 'out/singularidad_oraculo.pdf', referencia.ref_oraculo(semilla=SEED), prof=True)
+          eval_mon('firmamento', 1, 'out/singularidad_firmamento.pdf', referencia.ref_firmamento(SEED), prof=True)
+          eval_mon('enigma', 1, 'out/singularidad_enigma.pdf', referencia.ref_enigma(semilla=SEED), prof=True)
+          eval_mon('cebolla', 1, 'out/singularidad_cebolla.pdf', referencia.ref_cebolla(semilla=SEED), prof=True)
+          eval_mon('helipuerto', 1, 'out/singularidad_helipuerto.pdf', referencia.ref_helipuerto(semilla=SEED), prof=True)
+          eval_mon('gigapixel', 1, 'out/singularidad_gigapixel.pdf', referencia.ref_gigapixel(SEED, 4634), prof=True)
+
+          t0 = time.time()
+          rf = referencia.ref_fractal(SEED, ss=8)
+          print(f"  (ref_fractal ss=8 in {time.time()-t0:.1f}s)", flush=True)
+          eval_mon('fractal', 1, 'out/singularidad_fractal.pdf', rf, prof=True)
+
+          for pg in (1, 2500, 4999):
+              t0 = time.time()
+              ri = referencia.ref_infinito(SEED, pg, paginas=5000, ss=8)
+              print(f"  (ref_infinito p{pg} ss=8 in {time.time()-t0:.1f}s)", flush=True)
+              eval_mon('infinito', pg, 'out/singularidad_infinito.pdf', ri, prof=(pg == 1))
+
+          # Ovillo exact coverage (lineas=8)
+          t0 = time.time()
+          prm = generar.ovillo_params(SEED)
+          n_ov = generar.ovillo_distintas(generar.ovillo_base(referencia.AGUJAS, prm, N), prm)[0]
+          v_ov = np.round(generar.ovillo_agujas(n_ov, prm['mult'], prm['giro']), 4)
+          cob = referencia.cobertura_agujas(v_ov * N / generar.W_ABISMO, N, lineas=8)
+          for k, esq in enumerate(prm['testigos']):
+              f = referencia.ovillo_testigo_zona(esq)
+              cob[f] = 1.0
+              if k == 1:
+                  cob[f[0], f[1].start + 1:f[1].stop:2] = 0.0
+          if prm['agujas'] is not None:
+              cob[referencia.ovillo_testigo_zona(prm['agujas'])] = 1.0
+          for _, contornos, _ in generar.ovillo_figuras(prm, N):
+              (f, c), fig = generar.ovillo_figuras_cobertura(contornos, N)
+              z = (slice(f, f + fig.shape[0]), slice(c, c + fig.shape[1]))
+              cob[z] = 1 - (1 - cob[z]) * (1 - fig)
+          ro = 1 + cob[..., None] * (referencia.rgb(prm['color']) - 1)
+          print(f"  (ref_ovillo lineas=8 in {time.time()-t0:.1f}s)", flush=True)
+          eval_mon('ovillo', 1, 'out/singularidad_ovillo.pdf', ro, prof=True)
+
+          # Abismo
+          print("\n=== ABISMO ===", flush=True)
+          for run in (1, 2):
+              rc, wall, ams, ms, got, err = run_anacleto(BIN, 'out/singularidad_abismo.pdf', 1, f'/tmp/ab_{run}')
+              tw = arena.testigo_abismo(got, SEED) if got is not None else 'NO_IMG'
+              print(f"ABISMO run{run}: rc={rc} abrir={ams}ms pg={ms}ms wall={wall:.1f}ms testigo={tw or 'OK'}", flush=True)
+              if run == 2:
+                  summary.append(('abismo:p1', 0.0 if not tw else None, None, ms, 'OK' if not tw else tw))
+
+          # Malla (optional generate within 60s)
+          print("\n=== MALLA ===", flush=True)
+          try:
+              t0 = time.time()
+              subprocess.run([sys.executable, 'generar.py', 'malla', '--semilla', str(SEED)],
+                             check=True, stdout=subprocess.DEVNULL, timeout=90)
+              print(f"GEN malla OK ({time.time() - t0:.1f}s)", flush=True)
+              rc, wall, ams, ms, got, err = run_anacleto(BIN, 'out/singularidad_malla.pdf', 1, '/tmp/m_malla', timeout=90)
+              ts = arena.testigo_sueltas(got, 'out/singularidad_malla.pdf', SEED, 1) if got is not None else 'NO_IMG'
+              print(f"MALLA:p1 rc={rc} abrir={ams}ms pg={ms}ms wall={wall:.1f}ms ts={ts or 'OK'}", flush=True)
+              summary.append(('malla:p1', None, None, ms, 'OK' if not ts else ts))
+          except Exception as e:
+              print(f"MALLA SKIP/ERR: {e}", flush=True)
+
+          print("\n=== MONSTRUOS SUMMARY ===", flush=True)
+          for name, dif, md, ms, st in summary:
+              ds = f"{dif:.4f}" if dif is not None else "n/a"
+              mds = f"{md:.1f}" if md is not None else "n/a"
+              mss = f"{ms:.1f}ms" if ms is not None else "n/a"
+              print(f"  {name:<16s} dif={ds:<8s} max={mds:<6s} pg={mss:<10s} {st}", flush=True)
+          PY
+          python3 -u /tmp/run_monstruos16.py
+
+  reales-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps & build Anacleto (-O3)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mupdf-tools poppler-utils python3-numpy python3-pil fonts-liberation fonts-dejavu-core fonts-noto-cjk
+          mkdir -p lectores/bin /tmp/inet_diag /tmp/sorp_diag
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          python3 medir/reales.py bajar
+      - name: Verify pdf.js 47 + internet + sorpresa + text-darkening ratios
+        run: |
+          set -euo pipefail
+          cat <<'PY' > /tmp/verify_reales.py
+          import collections, json, os, subprocess, sys, time, zipfile, zlib
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import arena, fino, internet, reales
+
+          BIN = os.path.join(RAIZ, 'lectores/bin/anacleto')
+          INTER_MAL_IDS = {'0064966', '0760840', '5233529', '6152984', '6960619'}
+          INK_TARGETS = {'6960619', '0205667', 'file_pdfjs_test', 'pdkids', 'bug1050040', '1560792'}
+
+          TARGETS_PDFJS = [
+              'ShowText-ShadingPattern', 'alphatrans', 'annotation_unbalanced_restore',
+              'bug1027533', 'bug1050040', 'bug1539074.1', 'bug1650302_reduced',
+              'bug1885505', 'bug847420', 'bug864847', 'comments', 'file_pdfjs_test',
+              'font_ascent_descent', 'highlight_popup', 'highlights',
+              'issue10519_reduced', 'issue11131_reduced', 'issue11362',
+              'issue11403_reduced', 'issue11718_reduced', 'issue12213', 'issue12706',
+              'issue13316_reduced', 'issue14462_reduced', 'issue15150', 'issue16263',
+              'issue17333', 'issue18529', 'issue19360', 'issue1985', 'issue2128r',
+              'issue22044', 'issue2840', 'issue3521', 'issue3885', 'issue4934',
+              'issue5244', 'issue5377', 'issue6721_reduced', 'issue7180',
+              'issue7439', 'issue7580', 'issue8111', 'issue8234',
+              'noembed-identity-2', 'pdkids', 'postscript_type4_many_outputs',
+          ]
+
+          def bloques(img, lado=800):
+              b = lado // 100
+              h, w = img.shape[0] // b, img.shape[1] // b
+              if h == 0 or w == 0:
+                  return None
+              return img[:h*b, :w*b].reshape(h, b, w, b, 3).mean((1, 3)).round().astype(np.uint8)
+
+          def render_mu(pdf, pg, out_ppm, lado=800):
+              try:
+                  subprocess.run(['mutool', 'draw', '-q', '-o', out_ppm, '-r', '72', pdf, str(pg)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                  if not os.path.exists(out_ppm):
+                      return None
+                  a0 = arena.leer_ppm(out_ppm)
+                  sc = float(lado) / max(a0.shape[:2])
+                  subprocess.run(['mutool', 'draw', '-q', '-o', out_ppm, '-r', f'{72.0*sc:.4f}', pdf, str(pg)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                  return arena.leer_ppm(out_ppm)
+              except Exception:
+                  return None
+
+          def render_pp(pdf, pg, out_pref, lado=800):
+              try:
+                  subprocess.run(['pdftoppm', '-f', str(pg), '-l', str(pg), '-singlefile', '-r', '72', pdf, out_pref],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                  ppm = out_pref + '.ppm'
+                  if not os.path.exists(ppm):
+                      return None
+                  a0 = arena.leer_ppm(ppm)
+                  sc = float(lado) / max(a0.shape[:2])
+                  subprocess.run(['pdftoppm', '-f', str(pg), '-l', str(pg), '-singlefile', '-r', f'{72.0*sc:.4f}', pdf, out_pref],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                  return arena.leer_ppm(ppm)
+              except Exception:
+                  return None
+
+          def eval_one(label, pdf, pg, lado=800, use_pp=False, key_ink=None):
+              pref = f'/tmp/vr_{label}_{pg}_{lado}'
+              t0 = time.time()
+              got = None
+              ev = ''
+              try:
+                  p = subprocess.run([BIN, pdf, str(lado), pref, str(pg)],
+                                     capture_output=True, text=True, timeout=20)
+                  ms = (time.time() - t0) * 1000.0
+                  if p.returncode != 0:
+                      ev = f"rc={p.returncode} {ms:.0f}ms"
+                  ppm = f'{pref}_p{pg}.ppm'
+                  if os.path.exists(ppm):
+                      got = arena.leer_ppm(ppm)
+              except subprocess.TimeoutExpired:
+                  ms = 20000.0
+                  ev = 'TIMEOUT'
+              mu = render_mu(pdf, pg, f'{pref}_mu.ppm', lado=lado)
+              pp = render_pp(pdf, pg, f'{pref}_pp', lado=lado) if use_pp else None
+              if got is None:
+                  return False, f"NO_IMG {ev}"
+              if mu is None and pp is None:
+                  return False, f"NO_REF {ev}"
+              ok_mu, d_mu, t_mu, fn_mu = False, 9.0, 9.0, 'n/a'
+              if mu is not None:
+                  bg, br = bloques(got, lado), bloques(mu, lado)
+                  if bg is not None and br is not None:
+                      d_mu = reales.distintos(bg, br)
+                      t_mu = reales.tinta(bg, br)
+                      if lado == 800:
+                          try:
+                              fn_mu = fino.se_parecen(fino.gris(got), fino.gris(mu))
+                          except Exception:
+                              fn_mu = 'err'
+                      ok_mu = (d_mu <= reales.UMBRAL and t_mu <= reales.TINTA and fn_mu is not False)
+              ok_pp, d_pp, t_pp = False, 9.0, 9.0
+              if pp is not None:
+                  bg, bp = bloques(got, lado), bloques(pp, lado)
+                  if bg is not None and bp is not None:
+                      d_pp = reales.distintos(bg, bp)
+                      t_pp = reales.tinta(bg, bp)
+                      ok_pp = (d_pp <= reales.UMBRAL and t_pp <= reales.TINTA)
+              ink = ''
+              if key_ink in INK_TARGETS and mu is not None:
+                  ig = float((255.0 - got.astype(np.float32)).mean())
+                  im = float((255.0 - mu.astype(np.float32)).mean())
+                  ink = f" ink(g/m)={ig:.2f}/{im:.2f}({ig/max(im,1e-6):.2f}x)"
+              ok = ok_mu or ok_pp
+              pp_s = f" pp(d={d_pp:.4f},t={t_pp:.4f})" if pp is not None else ''
+              return ok, f"d={d_mu:.4f} t={t_mu:.4f} fino={fn_mu}{pp_s}{ink} {ms:.0f}ms {ev}".strip()
+
+          def main():
+              # Part A: pdf.js 47
+              rutas = reales.pdfs()
+              p_ok = 0; p_fail = []
+              print(f"=== PART A: pdf.js ({len(TARGETS_PDFJS)} previous fails) ===", flush=True)
+              for n in TARGETS_PDFJS:
+                  pdf = rutas.get(n)
+                  if not pdf:
+                      p_fail.append((n, 'MISSING'))
+                      continue
+                  ok, info = eval_one(f"pjs_{n}", pdf, 1, lado=800, use_pp=True, key_ink=n)
+                  if ok:
+                      p_ok += 1
+                      if n in INK_TARGETS:
+                          print(f"  PASS {n}: {info}", flush=True)
+                  else:
+                      p_fail.append((n, info))
+              print(f"PDFJS_47: {p_ok}/{len(TARGETS_PDFJS)} FIXED ({len(p_fail)} remaining)", flush=True)
+              for n, info in p_fail:
+                  print(f"  PJS_FAIL {n}: {info}", flush=True)
+
+              # Part B: internet failing pages + 5 interactividad mal pages
+              with open('medir/internet.jsonl') as f:
+                  ireg = [r for r in (json.loads(l) for l in f if l.strip()) if r.get('lector') == 'anacleto'][-1]
+              by_doc = collections.defaultdict(set)
+              for src in (ireg['fallos'], ireg['mal']['pasar'], ireg['mal']['abrir'], ireg['mal']['ampliar']):
+                  for q in src:
+                      pid, pg = q.split('|')
+                      by_doc[pid].add(int(pg))
+              meta = {d['id']: d for d in internet.lista()}
+              dl_list = [meta[pid] for pid in sorted(by_doc) if pid in meta]
+
+              def dl_inet(d):
+                  p = f"/tmp/inet_diag/{d['id']}.pdf"
+                  if os.path.exists(p):
+                      return d['id'], True
+                  try:
+                      with open(p, 'wb') as out:
+                          out.write(internet._sacar(d))
+                      return d['id'], True
+                  except Exception as e:
+                      return d['id'], f"ERR:{e}"
+
+              with ThreadPoolExecutor(16) as ex:
+                  res = dict(ex.map(dl_inet, dl_list))
+              print(f"\n=== PART B: INTERNET ({sum(v is True for v in res.values())}/{len(dl_list)} downloaded) ===", flush=True)
+              i_ok = 0; i_fail = []
+              for pid in sorted(by_doc):
+                  if res.get(pid) is not True:
+                      i_fail.append((pid, 0, f"DL:{res.get(pid)}"))
+                      continue
+                  pdf = f"/tmp/inet_diag/{pid}.pdf"
+                  pg = sorted(by_doc[pid])[0]
+                  ok, info = eval_one(f"I_{pid}", pdf, pg, lado=800, use_pp=True, key_ink=pid)
+                  if ok:
+                      i_ok += 1
+                      if pid in INTER_MAL_IDS or pid in INK_TARGETS:
+                          print(f"  PASS I_{pid}|{pg}: {info}", flush=True)
+                  else:
+                      tag = ' [INTER-MAL]' if pid in INTER_MAL_IDS else ''
+                      i_fail.append((pid + tag, pg, info))
+              print(f"INTERNET_PREV_FAILS: {i_ok}/{len(by_doc)} FIXED ({len(i_fail)} remaining)", flush=True)
+              for pid, pg, info in i_fail:
+                  print(f"  INET_FAIL {pid}|{pg}: {info}", flush=True)
+
+              print("\n=== INTERACTIVIDAD MAL CHECK (exact pages/sizes) ===", flush=True)
+              for cat in ('pasar', 'abrir', 'ampliar'):
+                  lado = 4000 if cat == 'ampliar' else 1000
+                  for q in ireg['mal'][cat]:
+                      pid, pg = q.split('|')
+                      pdf = f"/tmp/inet_diag/{pid}.pdf"
+                      if not os.path.exists(pdf):
+                          print(f"  MAL_{cat.upper()} {q}@{lado}: MISSING", flush=True)
+                          continue
+                      ok, info = eval_one(f"IM_{cat}_{pid}", pdf, int(pg), lado=lado, use_pp=False, key_ink=pid)
+                      print(f"  MAL_{cat.upper()} {q}@{lado}: {'PASS' if ok else 'FAIL'} {info}", flush=True)
+
+              # Part C: sorpresa failing pages
+              with open('medir/sorpresa.jsonl') as f:
+                  sreg = [r for r in (json.loads(l) for l in f if l.strip()) if r.get('lector') == 'anacleto'][-1]
+              sem = sreg['semilla']
+              sby_doc = collections.defaultdict(list)
+              for q, cls in sorted(sreg['fallos'].items()):
+                  pid, pg = q.split('|')
+                  sby_doc[pid].append((int(pg), cls))
+              with open(f'medir/sorpresas/{sem}.json') as f:
+                  smeta = json.load(f)
+              zip_of = {d['id']: d['zip'] for d in smeta['pdfs']}
+              by_zip = collections.defaultdict(list)
+              for pid in sorted(sby_doc):
+                  if pid in zip_of:
+                      by_zip[zip_of[pid]].append(pid)
+              s_ok = 0; s_tot = 0; s_fail = []
+              print(f"\n=== PART C: SORPRESA sem={sem} ({len(sby_doc)} docs) ===", flush=True)
+              for z, pids in sorted(by_zip.items()):
+                  url = internet._url(z)
+                  try:
+                      infos = {os.path.basename(i.filename)[:-4]: i for i in zipfile.ZipFile(internet._Remoto(url)).infolist() if i.filename.endswith('.pdf')}
+                  except Exception as e:
+                      print(f"  ZIP {z} ERR: {e}", flush=True)
+                      continue
+                  for pid in pids:
+                      iz = infos.get(pid)
+                      if not iz:
+                          continue
+                      pdf = f"/tmp/sorp_diag/{pid}.pdf"
+                      try:
+                          cab = internet._pedir(url, iz.header_offset, iz.header_offset + iz.compress_size + 1024)
+                          ini = 30 + int.from_bytes(cab[26:28], 'little') + int.from_bytes(cab[28:30], 'little')
+                          raw = cab[ini:ini + iz.compress_size]
+                          data = zlib.decompress(raw, -15) if iz.compress_type != 0 else raw
+                          with open(pdf, 'wb') as out:
+                              out.write(data)
+                      except Exception as e:
+                          s_fail.append((pid, 0, f"DL:{e}"))
+                          continue
+                      pg, cls = sby_doc[pid][0]
+                      s_tot += 1
+                      ok, info = eval_one(f"S_{pid}", pdf, pg, lado=800, use_pp=True)
+                      if ok:
+                          s_ok += 1
+                      else:
+                          s_fail.append((f"{pid} ({cls})", pg, info))
+              print(f"SORPRESA_PREV_FAILS: {s_ok}/{s_tot} FIXED ({len(s_fail)} remaining)", flush=True)
+              for pid, pg, info in s_fail:
+                  print(f"  SORP_FAIL {pid}|{pg}: {info}", flush=True)
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u /tmp/verify_reales.py
+
+  interactividad-perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps & build Anacleto (-O3 and -DANACLETO_PERFIL=1)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mupdf-tools python3-numpy python3-pil fonts-liberation fonts-dejavu-core fonts-noto-cjk
+          mkdir -p lectores/bin out /tmp/perf_diag
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto
+          cc -std=c11 -O3 -Wall -Wextra -Werror -pthread -DANACLETO_PERFIL=1 \
+            -I medir/adaptadores/anacleto/include \
+            -I medir/adaptadores/anacleto/src \
+            medir/adaptadores/anacleto/anacleto.c \
+            medir/adaptadores/anacleto/src/*.c \
+            -lm -o lectores/bin/anacleto-prof
+      - name: Run Interactividad (pergamino/abismo + slow internet PDFs)
+        run: |
+          set -euo pipefail
+          cat <<'PY' > /tmp/run_inter_perf.py
+          import json, os, statistics, subprocess, sys, time
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+
+          RAIZ = os.getcwd()
+          sys.path.insert(0, RAIZ)
+          sys.path.insert(0, os.path.join(RAIZ, 'medir'))
+          import arena, generar, internet, referencia
+
+          SEED = 20270101
+          BIN = os.path.join(RAIZ, 'lectores/bin/anacleto')
+          BIN_PROF = os.path.join(RAIZ, 'lectores/bin/anacleto-prof')
+
+          AMPLIAR = [
+              ('7132852', 1), ('6152984', 1), ('3078910', 1), ('1811795', 17),
+              ('0064401', 2), ('5163325', 1), ('6347492', 3), ('7384872', 1),
+              ('0760525', 1), ('3949439', 11), ('1449184', 1), ('7719563', 2),
+              ('6214928', 1), ('6347408', 1),
+          ]
+          PASAR = ['1811795', '3949072', '1449238', '3949713', '3309453', '1811664']
+          ABRIR = [
+              ('2684727', 2), ('4252578', 8), ('5163958', 4), ('0840405', 2),
+              ('5436315', 11), ('1449345', 3), ('5163163', 16), ('7868020', 1),
+              ('1922368', 87),
+          ]
+
+          def run_timed(binary, pdf, lado, pgs, pref, traza=False, timeout=45):
+              env = dict(os.environ)
+              if traza:
+                  env['ANACLETO_TRAZA'] = '1'
+              args = [binary, pdf, str(lado), pref] + [str(x) for x in pgs]
+              t0 = time.time()
+              p = subprocess.run(args, capture_output=True, text=True, env=env, timeout=timeout)
+              wall = (time.time() - t0) * 1000.0
+              abrir_ms = None
+              pg_ms = {}
+              for ln in p.stdout.splitlines():
+                  try:
+                      d = json.loads(ln)
+                      if d.get('paso') == 'abrir':
+                          abrir_ms = d.get('s', 0) * 1000.0
+                      elif d.get('paso') == 'pagina':
+                          pg_ms[d.get('n')] = d.get('s', 0) * 1000.0
+                  except Exception:
+                      pass
+              return p.returncode, wall, abrir_ms, pg_ms, p.stderr
+
+          def main():
+              # Part A: pergamino & abismo
+              generar.registrar_lado(SEED)
+              subprocess.run([sys.executable, 'generar.py', 'pergamino', '--semilla', str(SEED)],
+                             check=True, stdout=subprocess.DEVNULL)
+              subprocess.run([sys.executable, 'generar.py', 'abismo', '--semilla', str(SEED)],
+                             check=True, stdout=subprocess.DEVNULL)
+              N = generar.lado_ronda(SEED)
+              referencia.N = N
+              perg = 'out/singularidad_pergamino.pdf'
+              abis = 'out/singularidad_abismo.pdf'
+              scroll_pgs = list(range(1, 21))
+              rc, wall, ams, pms, _ = run_timed(BIN, perg, N, scroll_pgs, '/tmp/ip_scroll')
+              ts = [pms[k] for k in scroll_pgs if k in pms]
+              salto1 = ts[0] if ts else None
+              scroll_med = statistics.median(ts[1:]) if len(ts) > 1 else None
+              _, _, _, z1, _ = run_timed(BIN, perg, N, [1], '/tmp/ip_z1')
+              _, _, _, z4, _ = run_timed(BIN, perg, 4 * N, [1], '/tmp/ip_z4')
+              _, _, _, z3, _ = run_timed(BIN, perg, N, [1], '/tmp/ip_z3')
+              salto_med = statistics.median([x for x in (salto1, z1.get(1), z3.get(1)) if x is not None])
+              zoom_dif = None
+              if os.path.exists('/tmp/ip_z4_p1.ppm'):
+                  ref = (np.clip(referencia.ref_pergamino(SEED, 1, n=N), 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+                  got = arena.leer_ppm('/tmp/ip_z4_p1.ppm')
+                  if got.shape[0] == 4 * ref.shape[0] and got.shape[1] == 4 * ref.shape[1]:
+                      g1 = got.reshape(ref.shape[0], 4, ref.shape[1], 4, 3).mean((1, 3))
+                      zoom_dif = float(np.abs(g1 - ref.astype(np.float32)).mean())
+              rc_a, wall_a, ams_a, pms_a, _ = run_timed(BIN, abis, N, [1], '/tmp/ip_ab', timeout=90)
+              tw_a = arena.testigo_abismo(arena.leer_ppm('/tmp/ip_ab_p1.ppm'), SEED) if os.path.exists('/tmp/ip_ab_p1.ppm') else 'NO_IMG'
+              print("=== PART A: LOCAL INTERACTIVIDAD ===", flush=True)
+              print(f"  scroll_ms={scroll_med:.2f} salto_ms={salto_med:.2f} zoom_ms={z4.get(1):.2f} (zoom_dif={zoom_dif}) gigante_ms={pms_a.get(1):.2f} (ab_testigo={tw_a or 'OK'})", flush=True)
+
+              # Part B: slow internet PDFs
+              all_ids = sorted({i for i, _ in AMPLIAR} | set(PASAR) | {i for i, _ in ABRIR})
+              meta = {d['id']: d for d in internet.lista()}
+              dl_list = [meta[pid] for pid in all_ids if pid in meta]
+
+              def dl(d):
+                  p = f"/tmp/perf_diag/{d['id']}.pdf"
+                  if os.path.exists(p):
+                      return d['id'], True
+                  try:
+                      with open(p, 'wb') as out:
+                          out.write(internet._sacar(d))
+                      return d['id'], True
+                  except Exception as e:
+                      return d['id'], str(e)
+
+              with ThreadPoolExecutor(16) as ex:
+                  res = dict(ex.map(dl, dl_list))
+              print(f"\n=== PART B: INTERNET PERF ({sum(v is True for v in res.values())}/{len(dl_list)} downloaded) ===", flush=True)
+
+              print("\n--- AMPLIAR (4000 px, target <= 50ms) ---", flush=True)
+              for pid, pg in AMPLIAR:
+                  pdf = f'/tmp/perf_diag/{pid}.pdf'
+                  if not os.path.exists(pdf):
+                      continue
+                  rc, wall, ams, pms, _ = run_timed(BIN, pdf, 4000, [pg], f'/tmp/pa_{pid}')
+                  v = pms.get(pg, 99999.0)
+                  print(f"  AMPLIAR {pid}|{pg}: abrir={ams:.1f}ms pg={v:.1f}ms wall={wall:.1f}ms rc={rc}", flush=True)
+                  if v > 50.0:
+                      _, _, _, _, perr = run_timed(BIN_PROF, pdf, 4000, [pg], f'/tmp/pap_{pid}', traza=True)
+                      for ln in perr.splitlines()[:10]:
+                          if ln.strip():
+                              print(f"    P: {ln}", flush=True)
+
+              print("\n--- PASAR (1000 px p1..24, target <= 16ms) ---", flush=True)
+              for pid in PASAR:
+                  pdf = f'/tmp/perf_diag/{pid}.pdf'
+                  if not os.path.exists(pdf):
+                      continue
+                  pgs = list(range(1, 25))
+                  rc, wall, ams, pms, _ = run_timed(BIN, pdf, 1000, pgs, f'/tmp/pp_{pid}')
+                  vals = sorted(pms.values())
+                  med = statistics.median(vals) if vals else 99999.0
+                  mx = vals[-1] if vals else 99999.0
+                  slowest = sorted(pms.items(), key=lambda x: -x[1])[:3]
+                  print(f"  PASAR {pid}: abrir={ams:.1f}ms med={med:.1f}ms max={mx:.1f}ms top3={[(k, round(v,1)) for k,v in slowest]}", flush=True)
+                  if med > 16.0 or mx > 50.0:
+                      _, _, _, _, perr = run_timed(BIN_PROF, pdf, 1000, pgs, f'/tmp/ppp_{pid}', traza=True)
+                      for ln in perr.splitlines()[:10]:
+                          if ln.strip():
+                              print(f"    P: {ln}", flush=True)
+
+              print("\n--- ABRIR (1000 px, target <= 100ms) ---", flush=True)
+              for pid, pg in ABRIR:
+                  pdf = f'/tmp/perf_diag/{pid}.pdf'
+                  if not os.path.exists(pdf):
+                      continue
+                  rc, wall, ams, pms, _ = run_timed(BIN, pdf, 1000, [pg], f'/tmp/po_{pid}')
+                  tot = (ams or 0.0) + (pms.get(pg) or 0.0)
+                  print(f"  ABRIR {pid}|{pg}: abrir={ams:.1f}ms pg={pms.get(pg):.1f}ms total={tot:.1f}ms wall={wall:.1f}ms rc={rc}", flush=True)
+                  if tot > 100.0:
+                      _, _, _, _, perr = run_timed(BIN_PROF, pdf, 1000, [pg], f'/tmp/pop_{pid}', traza=True)
+                      for ln in perr.splitlines()[:10]:
+                          if ln.strip():
+                              print(f"    P: {ln}", flush=True)
+
+          if __name__ == '__main__':
+              main()
+          PY
+          python3 -u /tmp/run_inter_perf.py
