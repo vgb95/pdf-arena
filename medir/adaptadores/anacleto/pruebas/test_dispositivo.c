@@ -2274,6 +2274,69 @@ static void prueba_v090_wt3(void) {
     }
 }
 
+static void prueba_funciones_cosidas(void) {
+    enum { M = 200, N = 4000, ROOT_FN = 10 + M, N_OBJ = ROOT_FN + 1 };
+    size_t off[N_OBJ] = {0};
+    Buf b = {0};
+    const char *cont = "/S sh";
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] "
+                "/Resources << /Shading << /S 5 0 R >> >> /Contents 4 0 R >>\nendobj\n");
+    off[4] = b.n;
+    b_printf(&b, "4 0 obj\n<< /Length %zu >>\nstream\n%s\nendstream\nendobj\n",
+             strlen(cont), cont);
+    off[5] = b.n;
+    b_printf(&b, "5 0 obj\n<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 40 0] "
+                 "/Function %d 0 R /Extend [true true] >>\nendobj\n", ROOT_FN);
+    off[6] = b.n;
+    b_texto(&b, "6 0 obj\n[");
+    for (int i = 0; i < N; i++) b_texto(&b, i == N - 1 ? "9 0 R" : "9 0 R ");
+    b_texto(&b, "]\nendobj\n");
+    off[7] = b.n;
+    b_texto(&b, "7 0 obj\n[");
+    for (int i = 1; i < N; i++) b_printf(&b, "%.6f%s", (double)i / N, i == N - 1 ? "" : " ");
+    b_texto(&b, "]\nendobj\n");
+    off[8] = b.n;
+    b_texto(&b, "8 0 obj\n[");
+    for (int i = 0; i < N; i++) b_texto(&b, i == N - 1 ? "0 1" : "0 1 ");
+    b_texto(&b, "]\nendobj\n");
+    off[9] = b.n;
+    b_texto(&b, "9 0 obj\n<< /FunctionType 2 /Domain [0 1] /C0 [0.4] /C1 [0.6] /N 1 >>\nendobj\n");
+    for (int i = 0; i < M; i++) {
+        off[10 + i] = b.n;
+        b_printf(&b, "%d 0 obj\n<< /FunctionType 3 /Domain [0 1] "
+                     "/Functions 6 0 R /Bounds 7 0 R /Encode 8 0 R >>\nendobj\n", 10 + i);
+    }
+    off[ROOT_FN] = b.n;
+    b_printf(&b, "%d 0 obj\n<< /FunctionType 3 /Domain [0 1] /Functions [", ROOT_FN);
+    for (int i = 0; i < M; i++) b_printf(&b, "%d 0 R%s", 10 + i, i == M - 1 ? "" : " ");
+    b_texto(&b, "] /Bounds [");
+    for (int i = 1; i < M; i++) b_printf(&b, "%.6f%s", (double)i / M, i == M - 1 ? "" : " ");
+    b_texto(&b, "] /Encode [");
+    for (int i = 0; i < M; i++) b_texto(&b, i == M - 1 ? "0 1" : "0 1 ");
+    b_texto(&b, "] >>\nendobj\n");
+    size_t xref = b.n;
+    b_printf(&b, "xref\n0 %d\n0000000000 65535 f \n", N_OBJ);
+    for (int i = 1; i < N_OBJ; i++) b_printf(&b, "%010zu 00000 n \n", off[i]);
+    b_printf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n",
+             N_OBJ, xref);
+
+    Lienzo *lz = renderizar_pdf(&b, 40, 40);
+    free(b.p);
+    COMPROBAR(lz != NULL, "funciones_cosidas: lienzo");
+    if (lz) {
+        const uint8_t *p = lienzo_datos_const(lz) + (20 * lienzo_paso(lz)) + 20 * 4;
+        COMPROBAR(p[0] >= 100 && p[0] <= 155 && p[0] == p[1] && p[1] == p[2],
+                  "funciones_cosidas rgb=(%u,%u,%u)", p[0], p[1], p[2]);
+        lienzo_libre(lz);
+    }
+}
+
 int main(void) {
     prueba_conversion();
     prueba_mascara_de_grupo();
@@ -2291,6 +2354,7 @@ int main(void) {
     prueba_v090_wt1();
     prueba_v090_wt2();
     prueba_v090_wt3();
+    prueba_funciones_cosidas();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;

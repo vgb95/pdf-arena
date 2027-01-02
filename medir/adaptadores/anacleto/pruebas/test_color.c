@@ -1259,6 +1259,81 @@ static void prueba_costura_seis_mil(void) {
     pdf_cerrar(d);
 }
 
+static void prueba_funciones_cosidas_color(void) {
+    enum { M = 200, N = 4000, ROOT_FN = 7 + M, CS_OBJ = ROOT_FN + 1, N_OBJ = CS_OBJ + 1 };
+    size_t off[N_OBJ] = {0};
+    Buf b = {0};
+    PdfDoc *d = NULL;
+    char tmp[64];
+    int i, n;
+    size_t cap = 163840;
+    char *cuerpo = malloc(cap);
+    comprueba(cuerpo != NULL, "funciones_cosidas_color: reserva cuerpo");
+    if (!cuerpo) return;
+
+    b_texto(&b, "%PDF-1.4\n");
+    n = snprintf(tmp, sizeof tmp, "<< /Type /Catalog /Pages 2 0 R /CS %d 0 R >>", CS_OBJ);
+    (void)n;
+    b_objeto(&b, off, 1, tmp);
+    b_objeto(&b, off, 2, "<< /Type /Pages /Kids [] /Count 0 >>");
+    n = 0;
+    cuerpo[n++] = '[';
+    for (i = 0; i < N; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%s", i == N - 1 ? "6 0 R" : "6 0 R ");
+    cuerpo[n++] = ']';
+    cuerpo[n] = '\0';
+    b_objeto(&b, off, 3, cuerpo);
+    n = 0;
+    cuerpo[n++] = '[';
+    for (i = 1; i < N; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%.6f%s", (double)i / N, i == N - 1 ? "" : " ");
+    cuerpo[n++] = ']';
+    cuerpo[n] = '\0';
+    b_objeto(&b, off, 4, cuerpo);
+    n = 0;
+    cuerpo[n++] = '[';
+    for (i = 0; i < N; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%s", i == N - 1 ? "0 1" : "0 1 ");
+    cuerpo[n++] = ']';
+    cuerpo[n] = '\0';
+    b_objeto(&b, off, 5, cuerpo);
+    b_objeto(&b, off, 6, "<< /FunctionType 2 /Domain [0 1] /C0 [0.4] /C1 [0.6] /N 1 >>");
+    for (i = 0; i < M; i++)
+        b_objeto(&b, off, 7 + i,
+                 "<< /FunctionType 3 /Domain [0 1] /Functions 3 0 R /Bounds 4 0 R /Encode 5 0 R >>");
+    n = snprintf(cuerpo, cap, "<< /FunctionType 3 /Domain [0 1] /Functions [");
+    for (i = 0; i < M; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%d 0 R%s", 7 + i, i == M - 1 ? "" : " ");
+    n += snprintf(cuerpo + n, cap - (size_t)n, "] /Bounds [");
+    for (i = 1; i < M; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%.6f%s", (double)i / M, i == M - 1 ? "" : " ");
+    n += snprintf(cuerpo + n, cap - (size_t)n, "] /Encode [");
+    for (i = 0; i < M; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%s", i == M - 1 ? "0 1" : "0 1 ");
+    snprintf(cuerpo + n, cap - (size_t)n, "] >>");
+    b_objeto(&b, off, ROOT_FN, cuerpo);
+    snprintf(tmp, sizeof tmp, "[/Separation /T /DeviceGray %d 0 R]", ROOT_FN);
+    b_objeto(&b, off, CS_OBJ, tmp);
+    cerrar_pdf_buf(&b, off, N_OBJ);
+    free(cuerpo);
+    if (!abrir_pdf_buf(&b, &d, "temporal para funciones cosidas color")) {
+        free(b.p);
+        return;
+    }
+    free(b.p);
+    ColorEspacio *cs = color_espacio(d, pdf_dict_get(pdf_catalogo(d), "CS"));
+    comprueba(cs != NULL, "funciones_cosidas_color: se carga");
+    if (cs) {
+        const float medio[1] = {0.5f};
+        uint8_t rgb[3];
+        color_convertir(cs, medio, 1, rgb);
+        comprueba(rgb[0] >= 100 && rgb[0] <= 155 && rgb[0] == rgb[1] && rgb[1] == rgb[2],
+                  "funciones_cosidas_color: evalúa tinte medio");
+        color_espacio_libre(cs);
+    }
+    pdf_cerrar(d);
+}
+
 int main(void) {
     prueba_gray();
     prueba_rgb();
@@ -1290,6 +1365,7 @@ int main(void) {
     prueba_color_por_defecto();
     prueba_devicen_nueve();
     prueba_costura_seis_mil();
+    prueba_funciones_cosidas_color();
     if (fallos == 0) {
         printf("color: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;

@@ -1725,6 +1725,32 @@ static void prueba_gid_canonico(void) {
     fuente_libre(f);
 }
 
+static void prueba_symbol_encoding(void) {
+    comprueba(codificacion_a_unicode("SymbolEncoding", 'A') == 0x0391, "SymbolEncoding A -> Alpha");
+    comprueba(codificacion_a_unicode("SymbolEncoding", 'G') == 0x0393, "SymbolEncoding G -> Gamma");
+    comprueba(codificacion_a_unicode("SymbolEncoding", 'W') == 0x03A9, "SymbolEncoding W -> Omega");
+    comprueba(codificacion_a_unicode("SymbolEncoding", 'a') == 0x03B1, "SymbolEncoding a -> alpha");
+    comprueba(codificacion_a_unicode("SymbolEncoding", 'w') == 0x03C9, "SymbolEncoding w -> omega");
+
+    Fuente *sym = fuente_estandar14("Symbol");
+    Fuente *helv = fuente_estandar14("Helvetica");
+    comprueba(sym != NULL, "Symbol estandar14 carga");
+    if (sym) {
+        RutaGlifo gg, gw, gh;
+        Rect cg = rect_vacio(), cw = rect_vacio(), ch = rect_vacio();
+        comprueba(fuente_glifo(sym, 'G', &gg, &cg) == 1 && cg.x1 > cg.x0, "Symbol 'G' contorno");
+        comprueba(fuente_glifo(sym, 'W', &gw, &cw) == 1 && cw.x1 > cw.x0, "Symbol 'W' contorno");
+        if (helv && fuente_glifo(helv, 'G', &gh, &ch) == 1) {
+            comprueba(!misma_ruta(&gg, &gh), "Symbol 'G' (Gamma) difiere de Helvetica 'G'");
+            glifo_libre(&gh);
+        }
+        glifo_libre(&gg);
+        glifo_libre(&gw);
+        fuente_libre(sym);
+    }
+    fuente_libre(helv);
+}
+
 int main(void) {
     prueba_rutas();
     prueba_codificaciones();
@@ -1748,6 +1774,7 @@ int main(void) {
     prueba_incrustada();
     prueba_v090();
     prueba_gid_canonico();
+    prueba_symbol_encoding();
     if (fallos) {
         fprintf(stderr, "%d fallo(s)\n", fallos);
         return 1;
