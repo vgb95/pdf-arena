@@ -2356,6 +2356,79 @@ static void prueba_a_rgb_paralelo(void) {
     lienzo_libre(l);
 }
 
+static void prueba_vueltas_65536(void) {
+    // 65,536 rectángulos idénticos superpuestos: ejercita la fusión por
+    // multiplicidad int32_t (65536 > 127) en puentes_construir_edges().
+    Escena e = escena_u8(32, 32);
+    for (int i = 0; i < 65536; i++) ruta_rect(e.r, 4, 4, 24, 24);
+    pintor_rellenar(e.p, e.r, REGLA_NO_NULA);
+    espera_alfa(e.l, 16, 16, 255, 0, "vueltas_65536: interior relleno");
+    espera_alfa(e.l, 0, 0, 0, 0, "vueltas_65536: exterior vacío");
+    comprueba(suma_alfa(e.l) == 24 * 24 * 255, "vueltas_65536: área exacta");
+    escena_libre(e);
+}
+
+static void prueba_guiones_empiezan(void) {
+    // 4,000 subcaminos de longitud 0.0055 < guion[0] = 0.006 con periodo
+    // microscópico [0.006, 0.006] fase 0 y extremo recto: todos empiezan en
+    // el tramo encendido y deben pintarse con opacidad plena (duty = 1.0).
+    Escena e = escena_u8(32, 80);
+    double guion[2] = {0.006, 0.006};
+    pintor_guion(e.p, guion, 2, 0.0);
+    pintor_extremo(e.p, EXTREMO_RECTO);
+    pintor_grosor(e.p, 20.0);
+    for (int i = 0; i < 4000; i++) {
+        double x = 10.0 + (double)i * 0.0005;
+        ruta_mover(e.r, x, 40.0);
+        ruta_linea(e.r, x + 0.0055, 40.0);
+    }
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 11, 40, 255, 1, "guiones_empiezan: subcaminos cortos a duty 1.0");
+    escena_libre(e);
+}
+
+static void prueba_guiones_mixto(void) {
+    // Mezcla de 1 línea larga (len 40 >= 4*0.012 -> duty 0.5) y 4,000
+    // subcaminos cortos (len 0.0055 <= 0.006 -> duty 1.0) en el mismo trazo.
+    Escena e = escena_u8(80, 80);
+    double guion[2] = {0.006, 0.006};
+    pintor_guion(e.p, guion, 2, 0.0);
+    pintor_extremo(e.p, EXTREMO_RECTO);
+    pintor_grosor(e.p, 20.0);
+    ruta_mover(e.r, 20.0, 40.0);
+    ruta_linea(e.r, 60.0, 40.0);
+    for (int i = 0; i < 4000; i++) {
+        double x = 10.0 + (double)i * 0.0005;
+        ruta_mover(e.r, x, 40.0);
+        ruta_linea(e.r, x + 0.0055, 40.0);
+    }
+    pintor_trazar(e.p, e.r);
+    espera_alfa(e.l, 40, 40, 128, 2, "guiones_mixto: línea larga a duty 0.5");
+    espera_alfa(e.l, 11, 40, 255, 1, "guiones_mixto: subcaminos cortos a duty 1.0");
+    escena_libre(e);
+}
+
+static void prueba_remate_cuadrado_esquina(void) {
+    // Diagonal a 45° con EXTREMO_CUADRADO, límite miter 1 y grosor 200:
+    // la esquina proyectada sobresale sqrt(2)*100 ~= 141.4 px (> 100 px).
+    Escena e = escena_u8(200, 200);
+    pintor_extremo(e.p, EXTREMO_CUADRADO);
+    pintor_limite_miter(e.p, 1.0);
+    pintor_grosor(e.p, 200.0);
+    ruta_mover(e.r, -400.0, -180.0);
+    ruta_linea(e.r, -120.0, 100.0);
+    pintor_trazar_rango(e.p, e.r, 0, 200);
+    espera_alfa(e.l, 10, 100, 255, 0, "remate_cuadrado_esquina: diagonal X entra en lienzo");
+
+    lienzo_borrar(e.l);
+    ruta_reiniciar(e.r);
+    ruta_mover(e.r, -180.0, -400.0);
+    ruta_linea(e.r, 100.0, -120.0);
+    pintor_trazar_rango(e.p, e.r, 0, 200);
+    espera_alfa(e.l, 100, 10, 255, 0, "remate_cuadrado_esquina: diagonal Y no se recorta");
+    escena_libre(e);
+}
+
 int main(void) {
     prueba_diag();
     prueba_nulos();
@@ -2414,6 +2487,10 @@ int main(void) {
     prueba_trazo_ida_y_vuelta();
     prueba_giro_180_sin_saliente();
     prueba_a_rgb_paralelo();
+    prueba_vueltas_65536();
+    prueba_guiones_empiezan();
+    prueba_guiones_mixto();
+    prueba_remate_cuadrado_esquina();
     if (fallos == 0) {
         printf("raster: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;
