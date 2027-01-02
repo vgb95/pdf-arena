@@ -399,12 +399,11 @@ static void dibujar_anotaciones(PdfDoc *doc, const PdfObj *pag_dict, Dispositivo
         }
 
         dispositivo_guardar(disp);
-        // ISO 32000-1 §12.5.5: recortar por /Rect, aplicar M y recortar por
-        // /BBox en el dispositivo antes de ejecutar el flujo /AP aislado, de
-        // modo que un Q desequilibrado dentro de /AP sea inocuo.
+        // ISO 32000-1 §12.5.5: recortar por /Rect en espacio de página y
+        // prefijar M cm bbox re W n al flujo /AP aislado para sincronizar la
+        // CTM y recortar al /BBox rotado exacto sin que un Q desequilibrado
+        // dentro de /AP escape del marco.
         dispositivo_recortar_rect(disp, r);
-        dispositivo_matriz(disp, M);
-        dispositivo_recortar_rect(disp, bbox);
 
         // ISO 32000-1 §12.5.6.2: /AP ya incluye su propio /ca y /BM; no volver
         // a aplicar annot /CA ni aislar el flujo salvo que /AP tenga /Group.
@@ -431,8 +430,28 @@ static void dibujar_anotaciones(PdfDoc *doc, const PdfObj *pag_dict, Dispositivo
             disp->grupo_inicio(disp, &gr);
             en_grupo = 1;
         }
-        AEstado ae = contenido_ejecutar_bytes(doc, ap_bytes, n_ap, pdf_dict_get(ap, "Resources"),
+        char prefijo[256];
+        int plen = snprintf(prefijo, sizeof prefijo,
+                            "%.10g %.10g %.10g %.10g %.10g %.10g cm "
+                            "%.10g %.10g %.10g %.10g re W n\n",
+                            M.a, M.b, M.c, M.d, M.e, M.f,
+                            bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+        AEstado ae = A_OK;
+        if (plen < 0 || (size_t)plen >= sizeof prefijo || (size_t)plen > SIZE_MAX - n_ap) {
+            ae = A_ERR_LIMITE;
+        } else {
+            size_t total = (size_t)plen + n_ap;
+            uint8_t *comb = (uint8_t *)malloc(total);
+            if (!comb) {
+                ae = A_ERR_MEMORIA;
+            } else {
+                memcpy(comb, prefijo, (size_t)plen);
+                memcpy(comb + (size_t)plen, ap_bytes, n_ap);
+                ae = contenido_ejecutar_bytes(doc, comb, total, pdf_dict_get(ap, "Resources"),
                                               disp, disp, NULL);
+                free(comb);
+            }
+        }
         if (en_grupo) disp->grupo_fin(disp);
         dispositivo_restaurar(disp);
         free(ap_bytes);

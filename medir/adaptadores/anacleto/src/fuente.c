@@ -770,9 +770,9 @@ static int ttf_glifo_simbolico(const Fuente *f, int codigo) {
     return ttf_cmap4_busca(f, f->cmap_sym, f->cmap_sym_fin, codigo);
 }
 
-static int ttf_glifo_por_unicode(const Fuente *f, int u) {
+static int ttf_glifo_por_unicode_ex(const Fuente *f, int u, int usar_sym) {
     if (u < 0) return 0;
-    if (f->simbolica && f->cmap_sym) {
+    if (usar_sym && f->simbolica && f->cmap_sym) {
         int g = ttf_glifo_simbolico(f, u);
         if (g > 0) return g;
     }
@@ -823,10 +823,14 @@ static int ttf_glifo_por_unicode(const Fuente *f, int u) {
             if (gid > 0 && gid < f->num_glifos) return gid;
         }
     }
-    if (f->cmap_sym) return ttf_glifo_simbolico(f, u);
+    if (usar_sym && f->cmap_sym) return ttf_glifo_simbolico(f, u);
     if (!f->cmap4 && !f->cmap12 && !f->cmap6 && !f->cmap0 && (f->post.idx || f->post.es_v1))
         return ttf_post_uni_gid(f, u);
     return 0;
+}
+
+static int ttf_glifo_por_unicode(const Fuente *f, int u) {
+    return ttf_glifo_por_unicode_ex(f, u, 1);
 }
 
 static int ttf_avance_gid(const Fuente *f, int gid) {
@@ -1220,6 +1224,9 @@ static void cff_dict(const uint8_t *p, const uint8_t *fin, CffDict *d) {
                             }
                             if (ok && (pila[n - 6] != 0.0 || pila[n - 5] != 0.0)) {
                                 for (int i = 0; i < 6; i++) d->fm[i] = pila[n - 6 + i];
+                                if (d->fm[1] == 0.0 && d->fm[2] == 0.0 &&
+                                    d->fm[3] == 0.0 && d->fm[0] != 0.0)
+                                    d->fm[3] = d->fm[0];
                                 d->has_fm = 1;
                             }
                         } else if (isfinite(pila[0]) && pila[0] != 0.0) {
@@ -4493,7 +4500,7 @@ static int glifo_carga(Fuente *f, int unicode, RutaGlifo *salida, Rect *caja) {
             if (dibujado < 0) return -1;
             if (dibujado == 0) return 0;
         } else {
-            if (unicode < 0x20 || unicode == 0x7F) return 0;
+            if (unicode <= 0x20 || unicode == 0x7F) return 0;
             salida->n = 0;
             if (caja_glifo_estandar(f, unicode, salida) != 0) return -1;
         }
@@ -4676,7 +4683,14 @@ int fuente_glifo_nombre(Fuente *f, const char *nombre, RutaGlifo *salida, Rect *
     }
     if (f->tipo == TIPO_TTF || f->tipo == TIPO_ESTANDAR14) {
         int u = nombre_glifo_a_unicode(nombre);
-        if (u > 0) return fuente_glifo(f, u, salida, caja);
+        if (u > 0) {
+            if (f->tipo == TIPO_TTF) {
+                int gid_u = ttf_glifo_por_unicode_ex(f, u, 0);
+                if (gid_u > 0) return fuente_glifo_gid(f, gid_u, salida, caja);
+            } else {
+                return fuente_glifo(f, u, salida, caja);
+            }
+        }
     }
     if (salida) glifo_inicia(salida);
     if (caja) *caja = rect_vacio();

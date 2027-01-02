@@ -964,9 +964,10 @@ static Funcion *funcion_pdf(PdfDoc *d, const PdfObj *o, int profundidad,
             funcion_libre(f);
             return NULL;
         }
-        // Cien ramas por nivel son legales; más allá de los nodos únicos
-        // máximos no se reserva un array desmedido.
-        if (k > FUNCION_NODOS_MAX) k = FUNCION_NODOS_MAX;
+        // Cien ramas por nivel son legales; los nodos únicos siguen acotados
+        // por FUNCION_NODOS_MAX mediante la caché del DAG (p. ej. 6000
+        // referencias a 2 subfunciones).
+        if (k > 65536) k = 65536;
         f->subs = calloc((size_t)k, sizeof *f->subs);
         if (!f->subs) {
             funcion_libre(f);

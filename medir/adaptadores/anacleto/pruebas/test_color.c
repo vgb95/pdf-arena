@@ -1210,6 +1210,55 @@ static void prueba_devicen_nueve(void) {
     color_espacio_libre(cs);
 }
 
+static void prueba_costura_seis_mil(void) {
+    enum { N_OBJ = 7, RAMAS = 6000 };
+    size_t off[N_OBJ] = {0};
+    Buf b = {0};
+    PdfDoc *d = NULL;
+    size_t cap = 262144;
+    char *cuerpo = malloc(cap);
+    comprueba(cuerpo != NULL, "costura_seis_mil: reserva cuerpo");
+    if (!cuerpo) return;
+
+    b_texto(&b, "%PDF-1.4\n");
+    b_objeto(&b, off, 1, "<< /Type /Catalog /Pages 2 0 R /CS 6 0 R >>");
+    b_objeto(&b, off, 2, "<< /Type /Pages /Kids [] /Count 0 >>");
+    b_objeto(&b, off, 3, "<< /FunctionType 2 /Domain [0 1] /C0 [0.0] /C1 [0.0] /N 1 >>");
+    b_objeto(&b, off, 4, "<< /FunctionType 2 /Domain [0 1] /C0 [1.0] /C1 [1.0] /N 1 >>");
+    int n = snprintf(cuerpo, cap, "<< /FunctionType 3 /Domain [0 1] /Functions [");
+    for (int i = 0; i < RAMAS; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%d 0 R ", i < RAMAS / 2 ? 3 : 4);
+    n += snprintf(cuerpo + n, cap - (size_t)n, "] /Bounds [");
+    for (int i = 1; i < RAMAS; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "%.6f ", (double)i / RAMAS);
+    n += snprintf(cuerpo + n, cap - (size_t)n, "] /Encode [");
+    for (int i = 0; i < RAMAS; i++)
+        n += snprintf(cuerpo + n, cap - (size_t)n, "0 1 ");
+    snprintf(cuerpo + n, cap - (size_t)n, "] >>");
+    b_objeto(&b, off, 5, cuerpo);
+    b_objeto(&b, off, 6, "[/Separation /T /DeviceGray 5 0 R]");
+    cerrar_pdf_buf(&b, off, N_OBJ);
+    free(cuerpo);
+    if (!abrir_pdf_buf(&b, &d, "temporal para costura seis mil")) {
+        free(b.p);
+        return;
+    }
+    free(b.p);
+    ColorEspacio *cs = color_espacio(d, pdf_dict_get(pdf_catalogo(d), "CS"));
+    comprueba(cs != NULL, "costura_seis_mil: se carga sin truncar en 1024");
+    if (cs) {
+        const float x0[1] = {0.1f};
+        const float x1[1] = {0.9f};
+        uint8_t rgb[3];
+        color_convertir(cs, x0, 1, rgb);
+        comprueba(rgb[0] >= 250, "costura_seis_mil: primera mitad usa subfunción 0 (tinte 0 -> blanco)");
+        color_convertir(cs, x1, 1, rgb);
+        comprueba(rgb[0] <= 5, "costura_seis_mil: segunda mitad usa subfunción 1 (tinte 1 -> negro)");
+        color_espacio_libre(cs);
+    }
+    pdf_cerrar(d);
+}
+
 int main(void) {
     prueba_gray();
     prueba_rgb();
@@ -1240,6 +1289,7 @@ int main(void) {
     prueba_funcion_por_canal();
     prueba_color_por_defecto();
     prueba_devicen_nueve();
+    prueba_costura_seis_mil();
     if (fallos == 0) {
         printf("color: %d comprobaciones, todo correcto\n", comprobaciones);
         return 0;
