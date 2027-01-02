@@ -454,6 +454,8 @@ typedef struct {
     size_t anillo_usado;
     void (*consumir)(void *ctx, const uint8_t *buf, size_t n, uint64_t abs_pos);
     void *consumir_ctx;
+    int prefijo;           // 1 si inflar_prefijo(): parar al llegar a 'limite'
+    int truncado;          // 1 si el stream seguía tras llenar 'limite'
 } Salida;
 
 // Reserva 'n' bytes contiguos de salida; NULL si no caben.
@@ -657,8 +659,18 @@ static int emitir(Lector *l, Salida *s, size_t n) {
     while (n) {
         size_t m = n;
         size_t hecho = 0;
+        int trunc = 0;
         uint8_t *d;
         if (m > ((size_t)1 << 16)) m = (size_t)1 << 16;
+        if (s->prefijo && s->base + s->pos + m > s->limite) {
+            size_t caben = (size_t)(s->limite - (s->base + s->pos));
+            if (caben == 0) {
+                s->truncado = 1;
+                return -1;
+            }
+            m = caben;
+            trunc = 1;
+        }
         d = reservar(s, m);
         if (!d) return -1;
         while (hecho < m && l->nbits >= 8) {
@@ -682,6 +694,10 @@ static int emitir(Lector *l, Salida *s, size_t n) {
         }
         if (hecho < m) return -1;
         confirmar(s, m);
+        if (trunc) {
+            s->truncado = 1;
+            return -1;
+        }
         n -= m;
     }
     return 0;
@@ -988,7 +1004,11 @@ static int bloque_datos(Decod *d, Lector *l) {
         if (huff_simbolo(&d->lit, l, &sim)) { r = -1; break; }
         if (sim < 256) {
             uint8_t *p = emisor_reserva(&e, 1);
-            if (!p) { r = -1; break; }
+            if (!p) {
+                if (s->prefijo && e.pos == s->limite) s->truncado = 1;
+                r = -1;
+                break;
+            }
             *p = (uint8_t)sim;
             emisor_confirma(&e, 1);
         } else if (sim == 256) {
@@ -1016,7 +1036,18 @@ static int bloque_datos(Decod *d, Lector *l) {
             }
             if ((uint64_t)dist > e.pos + (s->ventana ? 32768u : 0u)) { r = -1; break; }
             p = emisor_reserva(&e, largo);
-            if (!p) { r = -1; break; }
+            if (!p) {
+                if (s->prefijo) {
+                    if (e.pos < s->limite) {
+                        size_t caben = (size_t)(s->limite - e.pos);
+                        copiar_match(s, e.out, dist, (unsigned)caben, e.pos);
+                        emisor_confirma(&e, caben);
+                    }
+                    s->truncado = 1;
+                }
+                r = -1;
+                break;
+            }
             if (d->marcas && (uint64_t)dist > e.pos) {
                 if (d->nmarcas < d->capmarcas)
                     d->marcas[d->nmarcas++] = (Marcador){e.pos, (uint16_t)dist, (uint16_t)largo};
@@ -1623,6 +1654,51 @@ ptrdiff_t inflar_consumido(const uint8_t *src, size_t n, uint8_t *dst,
 ptrdiff_t inflar(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int crudo) {
     if (!src || !dst) return -1;
     return inflar_consumido(src, n, dst, cap, crudo, NULL);
+}
+
+ptrdiff_t inflar_prefijo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap,
+                         int crudo, int *truncado) {
+    const uint8_t *p = src;
+    size_t m = n;
+    uint8_t dummy = 0;
+    Lector l;
+    Decod d;
+    int final = 0;
+    int err;
+    if (truncado) *truncado = 0;
+    if (!src || (cap > 0 && !dst) || cap > (size_t)PTRDIFF_MAX) return -1;
+    if (!crudo && cabecera_zlib(&p, &m)) return -1;
+    memset(&d.s, 0, sizeof d.s);
+    d.lit = (Huff){0};
+    d.dist = (Huff){0};
+    d.cl = (Huff){0};
+    d.fijos = 0;
+    d.marcas = NULL;
+    d.nmarcas = 0;
+    d.capmarcas = 0;
+    d.marcas_llenas = 0;
+    d.s.dst = dst ? dst : &dummy;
+    d.s.limite = cap;
+    d.s.prefijo = 1;
+    d.s.truncado = 0;
+    lector_init(&l, p, m);
+    err = decodificar(&d, &l, 0, 1, &final, 0);
+    if (d.s.truncado) {
+        if (truncado) *truncado = 1;
+        return (ptrdiff_t)d.s.pos;
+    }
+    if (err || !final) return -1;
+    if (!crudo) {
+        uint64_t fin_bits = lector_bitpos(&l);
+        size_t by = (size_t)((fin_bits + 7u) / 8u);
+        uint32_t esperado, real;
+        if (by + 4u > m) return -1;
+        esperado = ((uint32_t)p[by] << 24) | ((uint32_t)p[by + 1] << 16) |
+                   ((uint32_t)p[by + 2] << 8) | p[by + 3];
+        real = adler32_bloque(1, d.s.dst, (size_t)d.s.pos);
+        if (esperado != real) return -1;
+    }
+    return (ptrdiff_t)d.s.pos;
 }
 
 // ------------------------------------------------------------------ camino paralelo

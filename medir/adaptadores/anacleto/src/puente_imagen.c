@@ -729,7 +729,6 @@ static AEstado imagen_fuente_int(PdfDoc *d, const PdfObj *obj, FuenteImagen *f,
         // no expandir la paleta interna JP2 (pclr); conservar los índices crudos
         // 0..(2^bpc - 1) para indexar la paleta del PDF.
         int era_indexed = !f->mascara && f->indexed;
-        int orig_bpc = f->bpc;
         AEstado je = era_indexed
                          ? jpx_decodificar_crudo(datos, n, &dec, &jw, &jh, &jcomp)
                          : jpx_decodificar(datos, n, &dec, &jw, &jh, &jcomp);
@@ -765,13 +764,6 @@ static AEstado imagen_fuente_int(PdfDoc *d, const PdfObj *obj, FuenteImagen *f,
                     f->color_ctx = NULL;
                     f->componentes = jcomp;
                     f->espacio = espacio_por_componentes(jcomp);
-                } else if (orig_bpc >= 1 && orig_bpc < 8 && f->decodifica &&
-                           f->n_decodifica >= 2) {
-                    double max_idx = (double)((1u << orig_bpc) - 1u);
-                    if (f->decodifica[0] == 0.0 && f->decodifica[1] == max_idx) {
-                        f->decodifica = NULL;
-                        f->n_decodifica = 0;
-                    }
                 }
             } else if (f->componentes != jcomp) {
                 if (f->color_liberar_fn) f->color_liberar_fn(f->color_ctx);
@@ -781,6 +773,9 @@ static AEstado imagen_fuente_int(PdfDoc *d, const PdfObj *obj, FuenteImagen *f,
                 f->componentes = jcomp;
                 f->espacio = espacio_por_componentes(jcomp);
             }
+            // ISO 32000-1 §7.4.9: en /JPXDecode sin /ImageMask se ignora /Decode.
+            f->decodifica = NULL;
+            f->n_decodifica = 0;
         }
         for (int k = 1; k < f->n_filtros; k++) f->filtros[k - 1] = f->filtros[k];
         f->n_filtros--;

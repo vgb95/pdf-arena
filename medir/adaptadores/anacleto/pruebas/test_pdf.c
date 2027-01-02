@@ -1929,6 +1929,185 @@ static void prueba_stream_sin_endstream(void) {
     b_liberar(&b);
 }
 
+static void prueba_inflar_prefijo(void) {
+    if (!inflar_disponible()) return;
+    // Stream zlib vacío (0 bytes).
+    static const uint8_t vacio_z[8] = {0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t out[64];
+    int trunc = 99;
+    ptrdiff_t r = inflar_prefijo(vacio_z, sizeof vacio_z, out, sizeof out, 0, &trunc);
+    COMPROBAR(r == 0 && trunc == 0, "inflar_prefijo vacio: r=%td trunc=%d", r, trunc);
+    // truncado == NULL debe funcionar.
+    r = inflar_prefijo(vacio_z, sizeof vacio_z, out, sizeof out, 0, NULL);
+    COMPROBAR(r == 0, "inflar_prefijo vacio NULL: r=%td", r);
+
+    // Stream zlib de 100 bytes: completo, truncado y cap == 0.
+    uint8_t src[100];
+    for (size_t i = 0; i < sizeof src; i++) src[i] = (uint8_t)('A' + (i % 26));
+    Buf z = {0};
+    zlib_almacenado(&z, src, sizeof src);
+
+    uint8_t grande[128];
+    trunc = 99;
+    r = inflar_prefijo(z.p, z.n, grande, sizeof grande, 0, &trunc);
+    COMPROBAR(r == (ptrdiff_t)sizeof src && trunc == 0 &&
+                  memcmp(grande, src, sizeof src) == 0,
+              "inflar_prefijo completo: r=%td trunc=%d", r, trunc);
+
+    uint8_t pref[32];
+    trunc = 0;
+    r = inflar_prefijo(z.p, z.n, pref, sizeof pref, 0, &trunc);
+    COMPROBAR(r == (ptrdiff_t)sizeof pref && trunc == 1 &&
+                  memcmp(pref, src, sizeof pref) == 0,
+              "inflar_prefijo truncado: r=%td trunc=%d", r, trunc);
+
+    trunc = 0;
+    r = inflar_prefijo(z.p, z.n, NULL, 0, 0, &trunc);
+    COMPROBAR(r == 0 && trunc == 1, "inflar_prefijo cap 0: r=%td trunc=%d", r, trunc);
+
+    // Modo crudo (sin cabecera zlib ni Adler-32).
+    if (z.n > 6) {
+        trunc = 0;
+        r = inflar_prefijo(z.p + 2, z.n - 6, pref, sizeof pref, 1, &trunc);
+        COMPROBAR(r == (ptrdiff_t)sizeof pref && trunc == 1 &&
+                      memcmp(pref, src, sizeof pref) == 0,
+                  "inflar_prefijo crudo truncado: r=%td trunc=%d", r, trunc);
+    }
+    b_liberar(&z);
+}
+
+static void prueba_objstm_prefijo_espacios(void) {
+    if (!inflar_disponible()) return;
+    enum { TAM_XREF = 11 };  // objetos 0..10
+    Buf b = {0};
+    size_t off[TAM_XREF] = {0};
+
+    b_texto(&b, "%PDF-1.5\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] "
+                "/Resources << /D 10 0 R >> >>\nendobj\n");
+
+    const char *cab = "10 0 ";
+    const char *obj = "<< /Ok (si) >>";
+    size_t primero = strlen(cab);
+    Buf stm = {0};
+    b_texto(&stm, cab);
+    b_texto(&stm, obj);
+    // Más de 256 KiB de espacios finales (cabe en el tope de 1 MiB de pruebas).
+    size_t relleno = 300u * 1024u;
+    uint8_t *esp = malloc(relleno);
+    COMPROBAR(esp != NULL, "sin memoria para relleno");
+    if (esp) {
+        memset(esp, ' ', relleno);
+        b_datos(&stm, esp, relleno);
+        free(esp);
+    }
+
+    Buf z = {0};
+    zlib_almacenado(&z, stm.p, stm.n);
+    off[5] = b.n;
+    b_printf(&b,
+              "5 0 obj\n<< /Type /ObjStm /N 1 /First %zu /Length %zu /Filter /FlateDecode >>\nstream\n",
+              primero, z.n);
+    b_datos(&b, z.p, z.n);
+    b_texto(&b, "\nendstream\nendobj\n");
+    b_liberar(&z);
+    b_liberar(&stm);
+
+    size_t off6 = b.n;
+    off[6] = off6;
+    uint8_t filas[TAM_XREF * 7];
+    memset(filas, 0, sizeof filas);
+    for (int k = 1; k <= 6; k++) {
+        if (k == 4) continue;
+        filas[k * 7] = 1;
+        size_t o = off[k];
+        filas[k * 7 + 1] = (uint8_t)(o >> 24);
+        filas[k * 7 + 2] = (uint8_t)(o >> 16);
+        filas[k * 7 + 3] = (uint8_t)(o >> 8);
+        filas[k * 7 + 4] = (uint8_t)o;
+    }
+    filas[10 * 7] = 2;
+    filas[10 * 7 + 4] = 5;
+
+    Buf zx = {0};
+    zlib_almacenado(&zx, filas, sizeof filas);
+    b_printf(&b,
+              "6 0 obj\n<< /Type /XRef /Size %d /Index [0 %d] /W [1 4 2] "
+              "/Root 1 0 R /Length %zu /Filter /FlateDecode >>\nstream\n",
+              TAM_XREF, TAM_XREF, zx.n);
+    b_datos(&b, zx.p, zx.n);
+    b_texto(&b, "\nendstream\nendobj\nstartxref\n");
+    b_printf(&b, "%zu\n%%%%EOF\n", off6);
+    b_liberar(&zx);
+
+    PdfDoc *d = abrir_buf(&b, "objstm prefijo espacios");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "objstm prefijo: abre pagina");
+        if (p) {
+            const PdfObj *rec = pdf_pagina_recursos(p);
+            const PdfObj *obj10 = rec ? pdf_dict_get(rec, "D") : NULL;
+            size_t cn = 0;
+            const uint8_t *cad = obj10 ? pdf_cadena(pdf_dict_get(obj10, "Ok"), &cn) : NULL;
+            COMPROBAR(cad && cn == 2 && memcmp(cad, "si", 2) == 0,
+                      "objstm prefijo: /Ok == (si)");
+            pdf_pagina_libre(p);
+        }
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
+static void prueba_doble_flate(void) {
+    if (!inflar_disponible()) return;
+    const char *texto = "q 1 0 0 1 10 20 cm Q";
+    Buf z1 = {0}, z2 = {0};
+    zlib_almacenado(&z1, (const uint8_t *)texto, strlen(texto));
+    zlib_almacenado(&z2, z1.p, z1.n);
+    b_liberar(&z1);
+
+    Buf b = {0};
+    size_t off[5] = {0};
+    b_texto(&b, "%PDF-1.4\n");
+    off[1] = b.n;
+    b_texto(&b, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    off[2] = b.n;
+    b_texto(&b,
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] "
+            ">>\nendobj\n");
+    off[3] = b.n;
+    b_texto(&b, "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n");
+    off[4] = b.n;
+    b_printf(&b,
+             "4 0 obj\n<< /Length %zu /Filter [/FlateDecode /FlateDecode] >>\nstream\n",
+             z2.n);
+    b_datos(&b, z2.p, z2.n);
+    b_texto(&b, "\nendstream\nendobj\n");
+    b_liberar(&z2);
+    xref_clasica(&b, off, 5, "");
+
+    PdfDoc *d = abrir_buf(&b, "doble flate");
+    if (d) {
+        PdfPagina *p = pdf_pagina(d, 1);
+        COMPROBAR(p != NULL, "doble flate: abre pagina");
+        if (p) {
+            size_t n = 0;
+            uint8_t *datos = pdf_pagina_contenido(p, &n);
+            COMPROBAR(datos && n == strlen(texto) && memcmp(datos, texto, n) == 0,
+                      "doble flate: contenido exacto (%zu)", n);
+            free(datos);
+            pdf_pagina_libre(p);
+        }
+        pdf_cerrar(d);
+    }
+    b_liberar(&b);
+}
+
 int main(void) {
     if (!inflar_disponible())
         printf("test_pdf: aviso: inflar no disponible, algunos flujos no decodificarán\n");
@@ -1952,6 +2131,9 @@ int main(void) {
     prueba_indice_descartado();
     prueba_indice_objstm_paralelo();
     prueba_objstm_entrada_gigante();
+    prueba_inflar_prefijo();
+    prueba_objstm_prefijo_espacios();
+    prueba_doble_flate();
     prueba_descenso_repetido();
     prueba_errores();
     if (fallos) {

@@ -2353,6 +2353,74 @@ static const uint8_t *objstm_datos(PdfDoc *d, uint32_t num, size_t *n,
     return datos;
 }
 
+static int objstm_es_flate_directo(const PdfDoc *d, const PdfObj *stm,
+                                   const uint8_t **raw_out, size_t *raw_n_out) {
+    if (!d || !stm || stm->tipo != PDF_STREAM) return 0;
+    if (stm->u.flujo.cifrado && d->cifrado_activo) return 0;
+    if (stm->u.flujo.inicio > d->tam ||
+        stm->u.flujo.largo > d->tam - stm->u.flujo.inicio ||
+        stm->u.flujo.largo == 0)
+        return 0;
+    const PdfObj *dic = stm->u.flujo.dic;
+    const PdfObj *fs = pdf_dict_get(dic, "Filter");
+    if (!fs) return 0;
+    const PdfObj *f0 = NULL;
+    if (pdf_tipo(fs) == PDF_NOMBRE) {
+        f0 = fs;
+    } else if (pdf_tipo(fs) == PDF_ARRAY && pdf_array_len(fs) == 1) {
+        f0 = pdf_array_get(fs, 0);
+    }
+    if (!f0 || !nombre_es(nombre_de_obj(f0), "FlateDecode", "Fl")) return 0;
+    const PdfObj *parms = parms_de(dic, 0);
+    if (parms && pdf_tipo(parms) != PDF_NULL) {
+        if (pdf_tipo(parms) != PDF_DIC) return 0;
+        if (pdf_num(pdf_dict_get(parms, "Predictor"), 1) > 1) return 0;
+    }
+    *raw_out = d->datos + stm->u.flujo.inicio;
+    *raw_n_out = stm->u.flujo.largo;
+    return 1;
+}
+
+static int objstm_buscar_en_cabecera(PdfDoc *d, const uint8_t *datos, size_t primero,
+                                     size_t total, uint32_t indice, int numobjeto,
+                                     long long *off_out, long long *off_sig_out) {
+    Lector l = {d, datos, primero, 0, 0, 0, 0};
+    long long num = -1, off = -1, off_sig = -1;
+    for (size_t i = 0; i < total; i++) {
+        Token t1, t2;
+        if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) return 0;
+        if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) return 0;
+        if (i == (size_t)indice) {
+            num = t1.ent;
+            off = t2.ent;
+        }
+        if (i == (size_t)indice + 1) off_sig = t2.ent;
+    }
+    if (num != numobjeto) {
+        // El índice de la xref no cuadra: se busca el número en la cabecera.
+        l.pos = 0;
+        off = -1;
+        off_sig = -1;
+        long long previsto = -1;
+        for (size_t i = 0; i < total; i++) {
+            Token t1, t2;
+            if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) return 0;
+            if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) return 0;
+            if (previsto == numobjeto) {
+                off_sig = t2.ent;
+                break;
+            }
+            if (t1.ent == numobjeto) {
+                off = t2.ent;
+                previsto = numobjeto;
+            }
+        }
+    }
+    *off_out = off;
+    *off_sig_out = off_sig;
+    return 1;
+}
+
 static PdfObj *leer_de_objstm(PdfDoc *d, uint32_t numstm, uint32_t indice, int numobjeto) {
     PdfObj *resultado = NULL;
     uint8_t *propio = NULL;
@@ -2370,44 +2438,98 @@ static PdfObj *leer_de_objstm(PdfDoc *d, uint32_t numstm, uint32_t indice, int n
 
     // A partir de aquí no se resuelve nada más: solo se lee del búfer.
     size_t n = 0;
-    const uint8_t *datos = objstm_datos(d, numstm, &n, NULL, &propio);
+    const uint8_t *datos = lru_buscar(d, numstm, &n);
+    if (!datos) {
+        const uint8_t *raw = NULL;
+        size_t raw_n = 0;
+        int en_curso = 0;
+        for (int i = 0; i < d->n_decodificando; i++) {
+            if (d->decodificando[i] == numstm) { en_curso = 1; break; }
+        }
+        if (!en_curso && d->n_decodificando < PDF_DECODIFICANDO_MAX &&
+            objstm_es_flate_directo(d, stm, &raw, &raw_n)) {
+            size_t max_d = PDF_DESCOMPRIMIDO_MAX;
+            size_t cap1 = (max_d > 65536u && primero <= max_d - 65536u)
+                              ? primero + 65536u
+                              : max_d;
+            if (cap1 < (256u * 1024u))
+                cap1 = (256u * 1024u) < max_d ? (256u * 1024u) : max_d;
+            size_t cap2 = (max_d > (2u * 1024u * 1024u) &&
+                           primero <= max_d - (2u * 1024u * 1024u))
+                              ? primero + (2u * 1024u * 1024u)
+                              : max_d;
+            size_t caps[2] = {cap1, cap2};
+            for (int k = 0; k < 2; k++) {
+                if (k == 1 && caps[1] <= caps[0]) break;
+                size_t cap = caps[k];
+                uint8_t *prefix = a_malloc(cap);
+                if (!prefix) break;
+                int truncado = 0;
+                ptrdiff_t r = inflar_prefijo(raw, raw_n, prefix, cap, 0, &truncado);
+                if (r < 0) {
+                    free(prefix);
+                    break;
+                }
+                size_t prefix_n = (size_t)r;
+                if (!truncado) {
+                    d->objstm_decodificados++;
+                    datos = prefix;
+                    n = prefix_n;
+                    if (prefix_n <= PDF_OBJSTM_BYTES_MAX &&
+                        lru_insertar(d, numstm, prefix, prefix_n)) {
+                        propio = NULL;
+                    } else {
+                        propio = prefix;
+                    }
+                    goto parsear;
+                }
+                if (primero <= prefix_n) {
+                    long long off = -1, off_sig = -1;
+                    if (objstm_buscar_en_cabecera(d, prefix, primero, total, indice,
+                                                  numobjeto, &off, &off_sig) &&
+                        off >= 0 && (uint64_t)off <= (uint64_t)(prefix_n - primero)) {
+                        size_t inicio = primero + (size_t)off;
+                        size_t fin_obj = prefix_n;
+                        int tiene_fin = 0;
+                        if (off_sig >= 0 &&
+                            (uint64_t)off_sig <= (uint64_t)(prefix_n - primero)) {
+                            fin_obj = primero + (size_t)off_sig;
+                            tiene_fin = 1;
+                        }
+                        if (fin_obj < inicio || fin_obj > prefix_n) {
+                            fin_obj = prefix_n;
+                            tiene_fin = 0;
+                        }
+                        if (inicio < prefix_n) {
+                            ArenaMarca marca = arena_marca(&d->arena);
+                            Lector lv = {d, prefix, fin_obj, inicio, 0, 0, 0};
+                            PdfObj *o = leer_valor_lim(&lv, PDF_OBJSTM_OBJ_NODOS_MAX);
+                            int completo =
+                                (o != NULL && o->tipo != PDF_STREAM) &&
+                                (lv.pos < prefix_n ||
+                                 (tiene_fin && fin_obj < prefix_n && lv.pos <= fin_obj));
+                            if (completo) {
+                                free(prefix);
+                                return o;
+                            }
+                            arena_rollback(&d->arena, marca);
+                        }
+                    }
+                }
+                free(prefix);
+            }
+        }
+        datos = objstm_datos(d, numstm, &n, NULL, &propio);
+    }
+parsear:
     if (!datos || primero > n) goto fin;
 
     {
-        Lector l = {d, datos, primero, 0, 0, 0, 0};
-        long long num = -1, off = -1, off_sig = -1;
-        int fallo = 0;
-        for (size_t i = 0; i < total; i++) {
-            Token t1, t2;
-            if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) { fallo = 1; break; }
-            if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) { fallo = 1; break; }
-            if (i == (size_t)indice) {
-                num = t1.ent;
-                off = t2.ent;
-            }
-            if (i == (size_t)indice + 1) off_sig = t2.ent;
-        }
-        if (!fallo && num != numobjeto) {
-            // El índice de la xref no cuadra: se busca el número en la cabecera.
-            l.pos = 0;
-            off = -1;
-            off_sig = -1;
-            long long previsto = -1;
-            for (size_t i = 0; i < total; i++) {
-                Token t1, t2;
-                if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) { fallo = 1; break; }
-                if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) { fallo = 1; break; }
-                if (previsto == numobjeto) {
-                    off_sig = t2.ent;
-                    break;
-                }
-                if (t1.ent == numobjeto) {
-                    off = t2.ent;
-                    previsto = numobjeto;
-                }
-            }
-        }
-        if (fallo || off < 0 || (uint64_t)off > (uint64_t)(n - primero)) goto fin;
+        long long off = -1, off_sig = -1;
+        if (!objstm_buscar_en_cabecera(d, datos, primero, total, indice, numobjeto,
+                                      &off, &off_sig))
+            goto fin;
+        if (off < 0 || (uint64_t)off > (uint64_t)(n - primero)) goto fin;
         size_t inicio = primero + (size_t)off;
         size_t fin_obj = n;
         if (off_sig >= 0 && (uint64_t)off_sig <= (uint64_t)(n - primero))
@@ -3860,6 +3982,30 @@ static inline int clase_es_dict_any(const _Atomic uint8_t *clase_at, const uint8
     return clase ? clase_tiene(clase, num, 1) : 0;
 }
 
+static int objstm_prefijo_cubre_todo(const PdfDoc *d, uint32_t numstm, size_t n_n,
+                                     size_t first, const uint8_t *dst, size_t n,
+                                     uint32_t **buf_hijos, uint32_t *cap_hijos) {
+    if (first > n) return 0;
+    Lector l = {NULL, dst, n, 0, 0, 0, 0};
+    for (size_t i = 0; i < n_n; i++) {
+        Token t1, t2;
+        if (leer_token(&l, &t1) != 1 || t1.tipo != TK_NUM || !t1.entero) return 0;
+        if (leer_token(&l, &t2) != 1 || t2.tipo != TK_NUM || !t2.entero) return 0;
+        if (t1.ent <= 0 || (uint64_t)t1.ent >= (uint64_t)d->xref_n) return 0;
+        if (t2.ent < 0 || (uint64_t)t2.ent > (uint64_t)n - (uint64_t)first) return 0;
+        XrefEntrada xe = xref_obtener(d, (uint32_t)t1.ent);
+        if (xe.tipo != 2 || xe.objstm != numstm) return 0;
+        size_t inicio = first + (size_t)t2.ent;
+        Lector lv = {NULL, dst, n, inicio, 0, 0, 0};
+        NodoCrudo nc;
+        int parsed = analizar_nodo_crudo(&lv, &nc, buf_hijos, cap_hijos);
+        *buf_hijos = nc.hijos;
+        *cap_hijos = nc.cap_hijos;
+        if (!parsed || lv.pos >= n) return 0;
+    }
+    return 1;
+}
+
 static int indice_escanear(PdfDoc *d, Esqueleto *e, uint32_t numstm,
                            _Atomic uint8_t *clase_at, uint8_t *clase, size_t *vistos) {
     const PdfObj *stm = resolver_numero(d, (int)numstm);
@@ -3875,15 +4021,59 @@ static int indice_escanear(PdfDoc *d, Esqueleto *e, uint32_t numstm,
     if ((uint64_t)n_n > (uint64_t)PDF_OBJETOS_MAX) return 0;
     size_t n = 0;
     uint8_t *propio = NULL;
-    const uint8_t *datos = objstm_datos(d, numstm, &n, NULL, &propio);
-    if (!datos) return 0;
+    uint32_t *buf_hijos = NULL;
+    uint32_t cap_hijos = 0;
+    const uint8_t *datos = lru_buscar(d, numstm, &n);
+    if (!datos) {
+        const uint8_t *raw = NULL;
+        size_t raw_n = 0;
+        if (objstm_es_flate_directo(d, stm, &raw, &raw_n)) {
+            size_t max_d = PDF_DESCOMPRIMIDO_MAX;
+            size_t cap = (max_d > 65536u && (size_t)first <= max_d - 65536u)
+                             ? (size_t)first + 65536u
+                             : max_d;
+            if (cap < (256u * 1024u))
+                cap = (256u * 1024u) < max_d ? (256u * 1024u) : max_d;
+            uint8_t *prefix = a_malloc(cap);
+            if (prefix) {
+                int truncado = 0;
+                ptrdiff_t r = inflar_prefijo(raw, raw_n, prefix, cap, 0, &truncado);
+                if (r >= 0) {
+                    size_t prefix_n = (size_t)r;
+                    if (!truncado) {
+                        d->objstm_decodificados++;
+                        datos = prefix;
+                        n = prefix_n;
+                        if (prefix_n > PDF_OBJSTM_BYTES_MAX ||
+                            !lru_insertar(d, numstm, prefix, prefix_n))
+                            propio = prefix;
+                    } else if (objstm_prefijo_cubre_todo(d, numstm, (size_t)n_n,
+                                                         (size_t)first, prefix,
+                                                         prefix_n, &buf_hijos,
+                                                         &cap_hijos)) {
+                        datos = prefix;
+                        n = prefix_n;
+                        propio = prefix;
+                    } else {
+                        free(prefix);
+                    }
+                } else {
+                    free(prefix);
+                }
+            }
+        }
+        if (!datos) datos = objstm_datos(d, numstm, &n, NULL, &propio);
+    }
+    if (!datos) {
+        free(buf_hijos);
+        return 0;
+    }
     if ((uint64_t)first > (uint64_t)n) {
+        free(buf_hijos);
         free(propio);
         return 0;
     }
     Lector l = {d, datos, n, 0, 0, 0, 0};
-    uint32_t *buf_hijos = NULL;
-    uint32_t cap_hijos = 0;
     int ok_scan = 1;
     for (long long i = 0; i < n_n; i++) {
         Token t1, t2;
@@ -4706,12 +4896,21 @@ static void *trabajador_indice(void *arg) {
             cabecera_ok = (cmf & 0x0Fu) == 8 && ((cmf << 8) | flg) % 31 == 0 && !(flg & 0x20);
         }
         ptrdiff_t r = -1;
+        int truncado = 0;
         for (;;) {
-            r = inflar(ps->raw, ps->raw_n, dst, cap, 0);
-            if (r >= 0 || !cabecera_ok || cap >= tope_dst) break;
+            r = inflar_prefijo(ps->raw, ps->raw_n, dst, cap, 0, &truncado);
+            if (r >= 0) {
+                if (!truncado) break;
+                if (objstm_prefijo_cubre_todo(t->d, ps->numstm, ps->n_n, ps->first,
+                                              dst, (size_t)r, &buf_hijos, &cap_hijos))
+                    break;
+                if (cap >= tope_dst) { r = -1; break; }
+            } else if (!cabecera_ok || cap >= tope_dst) {
+                break;
+            }
             size_t nueva = cap > tope_dst / 2 ? tope_dst : cap * 2;
             uint8_t *p = a_realloc(dst, nueva);
-            if (!p) break;
+            if (!p) { r = -1; break; }
             dst = p;
             cap = nueva;
         }
@@ -5542,7 +5741,11 @@ uint8_t *pdf_stream(const PdfObj *o, size_t *n) {
     if (!o) return NULL;
     o = pdf_resolver(o->doc, o);
     if (!o || o->tipo != PDF_STREAM) return NULL;
-    return decodificar_flujo(o->doc, o, n);
+    const PdfObj *st = pdf_dict_get(o, "Subtype");
+    size_t piso = (st && nombre_es(pdf_nombre(st), "Form", NULL))
+                      ? ((size_t)768 << 20)
+                      : ((size_t)256 << 20);
+    return decodificar_flujo_piso(o->doc, o, n, piso);
 }
 
 const uint8_t *pdf_stream_crudo(const PdfObj *o, size_t *n) {

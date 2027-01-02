@@ -987,6 +987,66 @@ static void prueba_imagen_fuente_def(void) {
     pdf_cerrar(d);
 }
 
+static void prueba_jpx_decode_ignora(void) {
+    // Codestream J2K mínimo de 1x1 gris de 8 bits (muestra = 128 -> coef 0).
+    static const uint8_t j2k_1x1[82] = {
+        0xFF, 0x4F,                                      // SOC
+        0xFF, 0x51, 0x00, 0x29,                          // SIZ, Lsiz = 41
+        0x00, 0x00,                                      // Rsiz
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,  // Xsiz, Ysiz
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // XOsiz, YOsiz
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,  // XTsiz, YTsiz
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,  // XTOsiz, YTOsiz
+        0x00, 0x01,                                      // Csiz = 1
+        0x07, 0x01, 0x01,                                // 8b unsigned, 1x1
+        0xFF, 0x52, 0x00, 0x0C,                          // COD, Lcod = 12
+        0x00, 0x00, 0x00, 0x01, 0x00,                    // Scod, prog, layers, mct
+        0x00, 0x04, 0x04, 0x00, 0x01,                    // nl=0, 64x64, cbsty, 5-3
+        0xFF, 0x5C, 0x00, 0x04, 0x40, 0x40,              // QCD: guard=2, expn=8
+        0xFF, 0x90, 0x00, 0x0A, 0x00, 0x00,              // SOT, Lsot=10, Isot=0
+        0x00, 0x00, 0x00, 0x0F, 0x00, 0x01,              // Psot=15, TPsot=0, TNsot=1
+        0xFF, 0x93, 0x00,                                // SOD + paquete vacío
+        0xFF, 0xD9,                                      // EOC
+    };
+
+    Buf cs[2] = {{0}, {0}};
+    b_printf(&cs[0],
+             "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+             "/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode "
+             "/Decode [1 0] /Length %zu >>\nstream\n",
+             sizeof j2k_1x1);
+    b_datos(&cs[0], j2k_1x1, sizeof j2k_1x1);
+    b_texto(&cs[0], "\nendstream");
+
+    b_printf(&cs[1],
+             "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 "
+             "/ImageMask true /BitsPerComponent 1 /Filter /JPXDecode "
+             "/Decode [1 0] /Length %zu >>\nstream\n",
+             sizeof j2k_1x1);
+    b_datos(&cs[1], j2k_1x1, sizeof j2k_1x1);
+    b_texto(&cs[1], "\nendstream");
+
+    PdfDoc *d = abrir_pdf(cs, 2);
+    b_liberar(&cs[0]);
+    b_liberar(&cs[1]);
+    if (!d) return;
+
+    FuenteImagen f = {0};
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 1), &f) == A_OK);
+    COMPROBAR(f.mascara == 0);
+    COMPROBAR_IGUAL(f.n_decodifica, 0);
+    COMPROBAR(f.decodifica == NULL);
+    COMPROBAR(f.datos != NULL && f.n_datos == 1 && f.datos[0] == 128);
+    liberar_fuente(&f);
+
+    COMPROBAR(pdf_imagen_fuente(d, imagen_de(d, 2), &f) == A_OK);
+    COMPROBAR(f.mascara == 1);
+    COMPROBAR_IGUAL(f.n_decodifica, 2);
+    liberar_fuente(&f);
+
+    pdf_cerrar(d);
+}
+
 int main(void) {
     prueba_rgb_decode();
     prueba_indexed();
@@ -1004,6 +1064,7 @@ int main(void) {
     prueba_imagen_2x2_conserva_alto();
     prueba_devicen_veinte_y_predictor();
     prueba_imagen_fuente_def();
+    prueba_jpx_decode_ignora();
     printf("%d comprobaciones, %d fallos\n", comprobaciones, fallos);
     return fallos ? 1 : 0;
 }

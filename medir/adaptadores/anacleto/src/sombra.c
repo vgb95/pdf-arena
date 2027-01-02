@@ -2222,8 +2222,9 @@ static AEstado pintar_parches(Malla *m, const SombraDef *def, int tensor) {
     int anterior_valido = 0;
     malla_asegurar_sub(m);
     while (!lb.fin) {
-        int flag = (int)lb_leer(&lb, def->bits_flag);
-        if (lb.fin || flag > 3) break;
+        // ISO 32000-1 §8.7.4.5.7-8: solo cuentan los 2 bits bajos del flag.
+        int flag = (int)(lb_leer(&lb, def->bits_flag) & 3u);
+        if (lb.fin) break;
         int ncoord = flag ? nvert - 4 : nvert;
         int ncol = flag ? 2 : 4;
         for (int k = 0; k < ncoord; k++) leer_coord(&lb, def, nuevo[k]);

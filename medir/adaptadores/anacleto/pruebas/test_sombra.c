@@ -1458,6 +1458,45 @@ static void prueba_ncomp_cuarenta(void) {
     lienzo_libre(l);
 }
 
+static void prueba_parche_banderas(void) {
+    Lienzo *l = lienzo_nuevo(100, 100, 3);
+    FlujoBits f;
+    flujo_init(&f);
+    const double pts[12][2] = {
+        {0, 0},           {0, 100.0 / 3}, {0, 200.0 / 3}, {0, 100},
+        {100.0 / 3, 100}, {200.0 / 3, 100}, {100, 100},
+        {100, 200.0 / 3}, {100, 100.0 / 3}, {100, 0},
+        {200.0 / 3, 0},   {100.0 / 3, 0},
+    };
+    // Flag 252 (0xFC): sus 2 bits bajos valen 0 (ISO 32000-1 §8.7.4.5.7).
+    flujo_bits(&f, 252, 8);
+    for (int i = 0; i < 12; i++) {
+        flujo_bits(&f, (unsigned)lround(pts[i][0] * 255.0 / 100.0), 8);
+        flujo_bits(&f, (unsigned)lround(pts[i][1] * 255.0 / 100.0), 8);
+    }
+    static const unsigned col[4][3] = {
+        {0, 0, 128}, {0, 255, 128}, {255, 255, 128}, {255, 0, 128},
+    };
+    for (int i = 0; i < 4; i++)
+        for (int k = 0; k < 3; k++) flujo_bits(&f, col[i][k], 8);
+    SombraDef def = {0};
+    def.tipo = SOMBRA_PARCHE_COONS;
+    def.ncomp = 3;
+    def.datos = f.datos;
+    def.datos_len = flujo_bytes(&f);
+    def.bits_coord = 8;
+    def.bits_comp = 8;
+    def.bits_flag = 8;
+    def.vertices_parche = 12;
+    const double dec[10] = {0, 100, 0, 100, 0, 1, 0, 1, 0, 1};
+    memcpy(def.decode, dec, sizeof dec);
+    AEstado est = sombra_dibujar(l, &def, matriz_identidad(), (Rect){0, 0, 100, 100}, NULL, NULL);
+    COMPROBAR(est == A_OK, "parche flag 252 devolvió %d", (int)est);
+    comprobar_pixel(l, 25, 75, 65, 193, 128, 3);
+    comprobar_pixel(l, 50, 50, 129, 129, 128, 3);
+    lienzo_libre(l);
+}
+
 int main(void) {
     prueba_tipo1();
     prueba_tipo1_dominio();
@@ -1494,6 +1533,7 @@ int main(void) {
     prueba_axial_por_canal();
     prueba_malla_por_canal();
     prueba_parche_medio_punto();
+    prueba_parche_banderas();
     prueba_ncomp_cuarenta();
     if (fallos) {
         printf("%d fallos\n", fallos);

@@ -21,6 +21,13 @@ ptrdiff_t inflar(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int cru
 ptrdiff_t inflar_consumido(const uint8_t *src, size_t n, uint8_t *dst,
                            size_t cap, int crudo, size_t *consumido);
 
+// Igual que inflar(), pero si la salida alcanza 'cap' bytes antes de acabar el
+// stream DEFLATE, se detiene sin error, deja *truncado = 1 (si no es NULL) y
+// devuelve (ptrdiff_t)cap. Si el stream acaba dentro de 'cap', deja
+// *truncado = 0 y devuelve la longitud exacta.
+ptrdiff_t inflar_prefijo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap,
+                         int crudo, int *truncado);
+
 // Igual, repartiendo el trabajo en 'hilos' hilos cuando el stream es grande.
 // Da exactamente el mismo resultado que inflar().
 ptrdiff_t inflar_paralelo(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, int crudo, int hilos);
